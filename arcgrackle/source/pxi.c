@@ -402,7 +402,7 @@ void PxiRtcWrite(ULONG Value) {
 		UCHAR Cmd[5] = { CUDA_RTC_READ };
 		memcpy(&Cmd[1], &Data, sizeof(Data));
 		UCHAR Out[3];
-		PxiSendSyncRequest(CUDA_TYPE_CMD, &Cmd, sizeof(Cmd), false, Out, sizeof(Out), false);
+		PxiSendSyncRequest(CUDA_TYPE_CMD, Cmd, sizeof(Cmd), false, Out, sizeof(Out), false);
 		return;
 	}
 

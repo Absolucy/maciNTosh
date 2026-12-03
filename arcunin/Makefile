@@ -48,7 +48,7 @@ $(TARGET): $(OBJS)
 	@echo "  LINK      $@"
 	@$(CC) $(LDFLAGS) $(OBJS) $(LIBS) -o $@
 	@cp $(TARGET) $(TARGET:%.elf=%_unstripped.elf)
-	@strip $(TARGET)
+	@$(STRIP) $(TARGET)
 
 ifneq ($(LDSCRIPT),)
 $(TARGET): $(LDSCRIPT)
@@ -57,14 +57,17 @@ endif
 build/%.o: source/%.c
 	@echo "  COMPILE   $<"
 	@mkdir -p $(DEPDIR)
+	@mkdir -p build
 	@$(CC) $(CFLAGS) $(DEFINES) -Wp,-MMD,$(DEPDIR)/$(*F).d,-MQ,"$@",-MP -c $< -o $@
 
 build/%.o: source/%.s
 	@echo "  ASSEMBLE  $<"
+	@mkdir -p build
 	@$(CC) $(CFLAGS) $(DEFINES) $(ASFLAGS) -c $< -o $@
 
 build/%.o: source/%.S
 	@echo "  ASSEMBLE  $<"
+	@mkdir -p build
 	@$(CC) $(CFLAGS) $(DEFINES) $(ASFLAGS) -c $< -o $@
 
 clean:

@@ -18,6 +18,7 @@
 
 #include "arc.h"
 #include "runtime.h"
+#include "timer.h"
 
 #include "ide.h"
 #include "hdreg.h"
@@ -1489,14 +1490,14 @@ static void
 macio_ide_insw(struct ide_channel *chan,
 	       unsigned int port, unsigned char *addr, unsigned int count)
 {
-	MmioReadBuf16L((uint16_t*)(chan->mmio + (port << 4)), addr, count);
+	MmioReadBuf16L((uint16_t*)(chan->mmio + (port << 4)), (PUSHORT)addr, count);
 }
 
 static void
 macio_ide_outsw(struct ide_channel *chan,
 		unsigned int port, unsigned char *addr, unsigned int count)
 {
-	MmioWriteBuf16L((uint16_t*)(chan->mmio + (port << 4)), addr, count);
+	MmioWriteBuf16L((uint16_t*)(chan->mmio + (port << 4)), (PUSHORT)addr, count);
 }
 
 #define MACIO_IDE_OFFSET	0x00020000

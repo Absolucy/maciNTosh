@@ -39,6 +39,8 @@
 #include "types.h"
 #include "timer.h"
 
+void fatal(const char* ptr);
+
 #undef IN
 #undef OUT
 

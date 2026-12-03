@@ -20,6 +20,7 @@
 #include "hwdesc.h"
 
 #include "pxi.h"
+#include "timer.h"
 #include "usbheap.h"
 
 ULONG s_MacIoStart;
@@ -812,5 +813,4 @@ void ARC_NORETURN FwMain(PHW_DESCRIPTION Desc) {
 	ArcMain();
 	// should never reach here
 	while (1) {}
-	return 0;
 }

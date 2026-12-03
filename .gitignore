@@ -1,0 +1,13 @@
+build/
+.deps/
+*.o
+*.a
+*.elf
+*.map
+
+# Old World loader (Retro68) outputs
+arcloaderold_grackle/stage1.*
+
+# OldWorldIsoBuilder binary
+OldWorldIsoBuilder/oldiso
+OldWorldIsoBuilder/oldiso.exe

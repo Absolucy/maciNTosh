@@ -631,9 +631,9 @@ static void ArcPrintDevice(PDEVICE_ENTRY Device) {
 static void ArcPrintTreeImpl(PDEVICE_ENTRY Device) {
     if (Device == NULL) return;
 
-    for (PDEVICE_ENTRY Child = (PDEVICE_ENTRY)ArcGetChild(Device); Child != NULL; Child = (PDEVICE_ENTRY)ArcGetChild(Child)) {
+    for (PDEVICE_ENTRY Child = (PDEVICE_ENTRY)ArcGetChild(&Device->Component); Child != NULL; Child = (PDEVICE_ENTRY)ArcGetChild(&Child->Component)) {
         ArcPrintDevice(Child);
-        for (PDEVICE_ENTRY This = (PDEVICE_ENTRY)ArcGetPeer(Child); This != NULL; This = (PDEVICE_ENTRY)ArcGetPeer(This)) {
+        for (PDEVICE_ENTRY This = (PDEVICE_ENTRY)ArcGetPeer(&Child->Component); This != NULL; This = (PDEVICE_ENTRY)ArcGetPeer(&This->Component)) {
             ArcPrintDevice(This);
             if (This->Child != NULL) ArcPrintTreeImpl(This);
         }
@@ -770,7 +770,7 @@ void ArcInitRamDisk(ULONG ControllerKey, PVOID Pointer, ULONG Length);
 
 static ARC_STATUS ArcDiskInitRamdiskAfterLoad(PUCHAR Address, ULONG Length) {
     // Grab the root device.
-    PDEVICE_ENTRY Root = ArcGetChild(NULL);
+    PDEVICE_ENTRY Root = (PDEVICE_ENTRY)ArcGetChild(NULL);
     // Add the ramdisk controller and ensure it uses an unused key.
     PDEVICE_ENTRY RdControl = (PDEVICE_ENTRY)ArcAddChild(&Root->Component, &s_RamdiskController, NULL);
     if (RdControl == NULL) {
@@ -780,7 +780,7 @@ static ARC_STATUS ArcDiskInitRamdiskAfterLoad(PUCHAR Address, ULONG Length) {
     while (ArcConfigKeyExists(RdControl)) RdControl->Component.Key++;
     // Same, but for disk controller.
     // There is only one child of the rd controller, so no need to search for unused key.
-    PDEVICE_ENTRY RdDisk = ArcAddChild(&RdControl->Component, &s_RamdiskDisk, NULL);
+    PDEVICE_ENTRY RdDisk = (PDEVICE_ENTRY)ArcAddChild(&RdControl->Component, &s_RamdiskDisk, NULL);
     if (RdDisk == NULL) {
         printf("ArcAddChild(RamdiskController, RamdiskDisk) failed\r\n");
         return _EFAULT;
@@ -789,7 +789,7 @@ static ARC_STATUS ArcDiskInitRamdiskAfterLoad(PUCHAR Address, ULONG Length) {
     s_RamdiskResource.Descriptors[0].Memory.Length = Length;
     s_RamdiskResource.Descriptors[0].Memory.Start.LowPart = (ULONG)Address;
     s_RamdiskFdisk.ConfigurationDataLength = sizeof(s_RamdiskResource);
-    PDEVICE_ENTRY RdFdisk = ArcAddChild(&RdDisk->Component, &s_RamdiskFdisk, &s_RamdiskResource);
+    PDEVICE_ENTRY RdFdisk = (PDEVICE_ENTRY)ArcAddChild(&RdDisk->Component, &s_RamdiskFdisk, &s_RamdiskResource);
     if (RdFdisk == NULL) {
         printf("ArcAddChild(RamdiskDisk, RamdiskFdisk) failed\r\n");
         return _EFAULT;
