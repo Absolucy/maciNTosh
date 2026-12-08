@@ -4,6 +4,8 @@ build/
 *.a
 *.elf
 *.map
+*.sys
+*.dbg
 
 # Old World loader (Retro68) outputs
 arcloaderold_grackle/stage1.*
