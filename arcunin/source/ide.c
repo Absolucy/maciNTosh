@@ -299,9 +299,11 @@ static void
 ob_ide_write_registers(struct ide_drive *drive, struct ata_command *cmd)
 {
 	/*
-	 * we are _always_ polled
+	 * leave nIEN clear: firmware runs with MSR_EE=0, and NT's atapimio.sys
+	 * never writes Device Control on ATAPI-only channels, so leaving nIEN
+	 * set suppresses all CD-ROM interrupts after boot
 	 */
-	ob_ide_pio_writeb(drive, IDEREG_CONTROL, cmd->control | IDECON_NIEN);
+	ob_ide_pio_writeb(drive, IDEREG_CONTROL, cmd->control);
 
 	ob_ide_pio_writeb(drive, IDEREG_FEATURE, cmd->feature);
 	ob_ide_pio_writeb(drive, IDEREG_NSECTOR, cmd->nsector);
@@ -1253,9 +1255,9 @@ ob_ide_software_reset(struct ide_drive *drive)
 
 	//ob_ide_pio_writeb(drive, IDEREG_CONTROL, IDECON_NIEN);
 	//ob_ide_400ns_delay(drive);
-	ob_ide_pio_writeb(drive, IDEREG_CONTROL, IDECON_NIEN | IDECON_SRST);
+	ob_ide_pio_writeb(drive, IDEREG_CONTROL, IDECON_SRST);
 	ob_ide_400ns_delay(drive);
-	ob_ide_pio_writeb(drive, IDEREG_CONTROL, IDECON_NIEN);
+	ob_ide_pio_writeb(drive, IDEREG_CONTROL, 0);
 	ob_ide_400ns_delay(drive);
 
 	/*
