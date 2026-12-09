@@ -74,7 +74,13 @@
 
 // HcRhDescriptorA fields.
 #define OHCI_RHA_NDP_MASK           0x000000FFu
+#define OHCI_RHA_NOCP               (1u << 12)
 #define OHCI_RHA_POTPGT_SHIFT       24u
+
+// Controller errata flags (KeyLargo/Pangea/Lucent hardware workarounds).
+#define OHCI_ERRATA_NOCP            (1u << 0)
+#define OHCI_ERRATA_LONG_RESUME     (1u << 1)
+#define OHCI_ERRATA_HCCA_STALL      (1u << 2)
 
 // HcRhStatus bits.
 #define OHCI_RHS_LPSC               (1u << 16) // Write 1: SetGlobalPower
@@ -135,6 +141,7 @@
 #define OHCI_TD_CC_SHIFT            28u
 #define OHCI_TD_CC_MASK             (0xFu << 28)
 #define OHCI_TD_CC_NOERROR          0u
+#define OHCI_TD_CC_STALL            4u
 #define OHCI_TD_CC_DATA_UNDERRUN    9u
 #define OHCI_TD_CC_NOT_ACCESSED     0xFu
 
@@ -146,8 +153,12 @@
 #define DMA_OFF_CTRL_ED             0x110u //  16 B
 #define DMA_OFF_CTRL_TD(i)          (0x120u + ((i) * 16u)) // 6 TDs (96 B)
 #define DMA_OFF_CTRL_SETUP          0x180u //  32 B (8-byte USB SETUP packet)
+#define DMA_OFF_BULK_ED             0x1A0u //  16 B
+#define DMA_OFF_BULK_TD             0x1B0u //  16 B
+#define DMA_OFF_BULK_DUMMY_TD       0x1C0u //  16 B
 #define DMA_OFF_CTRL_DATA           0x200u // 1024 B (control transfer payload)
 #define DMA_CTRL_DATA_MAX           1024u
+#define DMA_BULK_CHUNK_MAX          PAGE_SIZE
 
 // 10 interrupt endpoint slots at 0x600..0xFFF (256 B each):
 //   +0x00: ED (16 B)
@@ -178,6 +189,8 @@ typedef struct _OHCI_INTR_SLOT {
     ULONG RequestLen;
     ULONG TailTdIndex;
     UCHAR TdBufIndex[DMA_INTR_TD_COUNT]; // Which data buffer each TD currently owns
+    BOOLEAN NeedsStallClear;
+    ULONG StallRetries;
     OHCI_INTR_CALLBACK Callback;
     PVOID CallbackContext;
 } OHCI_INTR_SLOT, *POHCI_INTR_SLOT;
@@ -191,13 +204,18 @@ typedef struct _OHCI_CONTROLLER {
     ULONG PciFunction;
     USHORT VendorId;
     USHORT DeviceId;
+    UCHAR RevisionId;
     UCHAR InterruptLine;
+    ULONG Errata;
 
     PHYSICAL_ADDRESS MmioPhys;
     PUCHAR MmioBase;
 
     PUCHAR DmaVirt;
     ULONG DmaPhys;
+    PUCHAR BulkBufVirt;
+    ULONG BulkBufPhys;
+    KMUTEX IoMutex;
 
     ULONG NumPorts;
     ULONG PowerOnDelayMs;
@@ -211,6 +229,8 @@ typedef struct _OHCI_CONTROLLER {
 
 // Endian-safe MMIO / DMA accessors (handles Mac99 big-endian bus + MSR_LE swizzling).
 BOOLEAN OhciBusIsLittleEndian(VOID);
+VOID OhciSetBootLog(BOOLEAN Enabled);
+VOID OhciBootLog(const CHAR *Fmt, ...);
 ULONG OhciRead32(PVOID Base, ULONG Offset);
 VOID OhciWrite32(PVOID Base, ULONG Offset, ULONG Value);
 VOID OhciDmaWriteBytes(PVOID DmaBase, ULONG Offset, const VOID *Src, ULONG Length);
@@ -237,6 +257,19 @@ NTSTATUS OhciControlTransfer(
     PULONG BytesTransferred
     );
 
+NTSTATUS OhciBulkTransfer(
+    POHCI_CONTROLLER Hc,
+    UCHAR DevAddr,
+    UCHAR Endpoint,
+    BOOLEAN DataIn,
+    USHORT MaxPacketSize,
+    PUCHAR DataToggle,
+    PVOID DataBuffer,
+    ULONG DataLength,
+    PULONG BytesTransferred,
+    BOOLEAN *StalledOut
+    );
+
 LONG OhciOpenIntrEndpoint(
     POHCI_CONTROLLER Hc,
     UCHAR DevAddr,
@@ -249,5 +282,7 @@ LONG OhciOpenIntrEndpoint(
     );
 
 VOID OhciCloseIntrEndpoint(POHCI_CONTROLLER Hc, LONG SlotIndex);
+VOID OhciClearIntrHalt(POHCI_CONTROLLER Hc, LONG SlotIndex);
 VOID OhciDrainDoneQueue(POHCI_CONTROLLER Hc);
+VOID OhciCheckHealth(POHCI_CONTROLLER Hc);
 VOID OhciScanRootHub(POHCI_CONTROLLER Hc, BOOLEAN ForceScan);

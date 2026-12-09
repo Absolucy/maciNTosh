@@ -1,5 +1,8 @@
 // USB 1.1 device enumeration, string decoding, hub port polling, and HID boot setup.
 #include "usb.h"
+#include "keyboard.h"
+#include "mouse.h"
+#include "usbms.h"
 
 static VOID UsbBuildSetup(
     UCHAR Setup[8],
@@ -112,6 +115,38 @@ static NTSTATUS UsbHidSetIdle(PUSB_DEVICE Dev, UCHAR InterfaceNum, UCHAR Duratio
         USB_HID_REQ_SET_IDLE,
         (USHORT)((USHORT)Duration << 8),
         InterfaceNum,
+        0
+        );
+    return OhciControlTransfer(
+        Dev->Controller, Dev->Address, Dev->LowSpeed, Dev->MaxPacketSize0,
+        setup, NULL, 0, FALSE, NULL
+        );
+}
+
+static NTSTATUS UsbHidSetReport(PUSB_DEVICE Dev, UCHAR InterfaceNum, UCHAR ReportType, UCHAR ReportId, const UCHAR *Data, USHORT Length) {
+    UCHAR setup[8];
+    UsbBuildSetup(
+        setup,
+        USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE,
+        USB_HID_REQ_SET_REPORT,
+        (USHORT)(((USHORT)ReportType << 8) | ReportId),
+        InterfaceNum,
+        Length
+        );
+    return OhciControlTransfer(
+        Dev->Controller, Dev->Address, Dev->LowSpeed, Dev->MaxPacketSize0,
+        setup, (PVOID)Data, Length, FALSE, NULL
+        );
+}
+
+static NTSTATUS UsbClearEndpointHalt(PUSB_DEVICE Dev, UCHAR EndpointAddress) {
+    UCHAR setup[8];
+    UsbBuildSetup(
+        setup,
+        USB_DIR_OUT | USB_TYPE_STANDARD | USB_RECIP_ENDPOINT,
+        USB_REQ_CLEAR_FEATURE,
+        USB_FEAT_ENDPOINT_HALT,
+        EndpointAddress,
         0
         );
     return OhciControlTransfer(
@@ -239,32 +274,40 @@ static VOID UsbHidOnReport(PVOID Context, const UCHAR *Data, ULONG Length) {
     hid->ReportCount++;
 
     if (hid->Kind == UsbHidKeyboard) {
-        UCHAR b[8];
-        ULONG copyLen = (Length < 8) ? Length : 8;
-        RtlZeroMemory(b, sizeof(b));
-        RtlCopyMemory(b, Data, copyLen);
-        RtlCopyMemory(hid->LastReport, b, sizeof(b));
+        USB_KBD_REPORT rep;
+        ULONG copyLen = (Length < sizeof(rep)) ? Length : sizeof(rep);
+        RtlZeroMemory(&rep, sizeof(rep));
+        RtlCopyMemory(&rep, Data, copyLen);
+        RtlCopyMemory(hid->LastReport, &rep, sizeof(rep));
 
-        DbgPrint(
-            "[macusb] KBD#%u (dev %u, \"%s\") report #%u (len=%u): mod=%02x res=%02x keys=%02x %02x %02x %02x %02x %02x\n",
-            dev->Controller->Index, dev->Address, dev->Product,
-            hid->ReportCount, Length,
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]
-            );
+        if (hid->ReportCount <= 5) {
+            DbgPrint(
+                "[macusb] KBD#%u (dev %u, \"%s\") report #%u (len=%u): mod=%02x keys=%02x %02x %02x %02x %02x %02x\n",
+                dev->Controller->Index, dev->Address, dev->Product,
+                hid->ReportCount, Length,
+                rep.Modifiers,
+                rep.KeyCode[0], rep.KeyCode[1], rep.KeyCode[2],
+                rep.KeyCode[3], rep.KeyCode[4], rep.KeyCode[5]
+                );
+        }
+        KbdReadComplete(&rep);
     } else if (hid->Kind == UsbHidMouse) {
-        UCHAR btn = (Length >= 1) ? Data[0] : 0;
-        SCHAR dx = (Length >= 2) ? (SCHAR)Data[1] : 0;
-        SCHAR dy = (Length >= 3) ? (SCHAR)Data[2] : 0;
-        SCHAR dz = (Length >= 4) ? (SCHAR)Data[3] : 0;
         ULONG copyLen = (Length < 8) ? Length : 8;
         RtlCopyMemory(hid->LastReport, Data, copyLen);
 
-        DbgPrint(
-            "[macusb] MOU#%u (dev %u, \"%s\") report #%u (len=%u): btn=%02x dx=%d dy=%d dz=%d\n",
-            dev->Controller->Index, dev->Address, dev->Product,
-            hid->ReportCount, Length,
-            btn, (LONG)dx, (LONG)dy, (LONG)dz
-            );
+        if (hid->ReportCount <= 5) {
+            UCHAR btn = (Length >= 1) ? Data[0] : 0;
+            SCHAR dx = (Length >= 2) ? (SCHAR)Data[1] : 0;
+            SCHAR dy = (Length >= 3) ? (SCHAR)Data[2] : 0;
+            SCHAR dz = (Length >= 4) ? (SCHAR)Data[3] : 0;
+            DbgPrint(
+                "[macusb] MOU#%u (dev %u, \"%s\") report #%u (len=%u): btn=%02x dx=%d dy=%d dz=%d\n",
+                dev->Controller->Index, dev->Address, dev->Product,
+                hid->ReportCount, Length,
+                btn, (LONG)dx, (LONG)dy, (LONG)dz
+                );
+        }
+        MouReadComplete(Data, Length);
     }
 }
 
@@ -320,6 +363,12 @@ static VOID UsbParseConfigAndBind(PUSB_DEVICE Dev, const UCHAR *CfgBuf, ULONG Cf
     UCHAR curIfaceNum = 0;
     BOOLEAN epBoundForIface = FALSE;
 
+    BOOLEAN inMassStorage = FALSE;
+    UCHAR msIfaceNum = 0;
+    UCHAR msBulkInEp = 0, msBulkOutEp = 0;
+    USHORT msBulkInMps = 0, msBulkOutMps = 0;
+    BOOLEAN msBound = FALSE;
+
     while (pos + 2 <= CfgLen) {
         UCHAR len = CfgBuf[pos];
         UCHAR type = CfgBuf[pos + 1];
@@ -333,6 +382,11 @@ static VOID UsbParseConfigAndBind(PUSB_DEVICE Dev, const UCHAR *CfgBuf, ULONG Cf
             inBootHid = FALSE;
             curKind = UsbHidNone;
             epBoundForIface = FALSE;
+            inMassStorage = FALSE;
+            msBulkInEp = 0;
+            msBulkOutEp = 0;
+            msBulkInMps = 0;
+            msBulkOutMps = 0;
 
             DbgPrint(
                 "[macusb]   iface %u alt=%u eps=%u class=%02x.%02x.%02x\n",
@@ -356,6 +410,12 @@ static VOID UsbParseConfigAndBind(PUSB_DEVICE Dev, const UCHAR *CfgBuf, ULONG Cf
                     curKind = UsbHidMouse;
                     curIfaceNum = iface->bInterfaceNumber;
                 }
+            } else if (iface->bAlternateSetting == 0 &&
+                !msBound &&
+                iface->bInterfaceClass == USB_CLASS_MASS_STORAGE &&
+                iface->bInterfaceProtocol == USB_MSC_PROTO_BULK_ONLY) {
+                inMassStorage = TRUE;
+                msIfaceNum = iface->bInterfaceNumber;
             }
         } else if (type == USB_DESC_ENDPOINT && len >= sizeof(USB_ENDPOINT_DESCRIPTOR)) {
             const USB_ENDPOINT_DESCRIPTOR *ep =
@@ -372,6 +432,20 @@ static VOID UsbParseConfigAndBind(PUSB_DEVICE Dev, const UCHAR *CfgBuf, ULONG Cf
                 mps,
                 ep->bInterval
                 );
+
+            if (inMassStorage && !msBound && epType == 2u) {
+                if (isIn && msBulkInEp == 0) {
+                    msBulkInEp = ep->bEndpointAddress;
+                    msBulkInMps = (mps != 0) ? mps : 64u;
+                } else if (!isIn && msBulkOutEp == 0) {
+                    msBulkOutEp = ep->bEndpointAddress;
+                    msBulkOutMps = (mps != 0) ? mps : 64u;
+                }
+                if (msBulkInEp != 0 && msBulkOutEp != 0) {
+                    msBound = TRUE;
+                    UsbMsAttachDevice(Dev, msIfaceNum, msBulkInEp, msBulkInMps, msBulkOutEp, msBulkOutMps);
+                }
+            }
 
             if (inBootHid && !epBoundForIface && isIn && epType == 3u) {
                 if (Dev->NumHidInterfaces < USB_MAX_HID_INTERFACES) {
@@ -394,10 +468,20 @@ static VOID UsbParseConfigAndBind(PUSB_DEVICE Dev, const UCHAR *CfgBuf, ULONG Cf
                         DbgPrint("[macusb]   WARN: SET_PROTOCOL(boot) on dev %u iface %u failed (%08x)\n",
                             Dev->Address, curIfaceNum, st);
                     }
-                    st = UsbHidSetIdle(Dev, curIfaceNum, 0);
-                    if (!NT_SUCCESS(st)) {
-                        DbgPrint("[macusb]   WARN: SET_IDLE(0) on dev %u iface %u failed (%08x)\n",
-                            Dev->Address, curIfaceNum, st);
+                    // Some non-Apple keyboards drop key-release reports under SET_IDLE(0);
+                    // match Mac OS 9's 24 ms (6 * 4 ms) idle rate on 3rd-party keyboards.
+                    {
+                        UCHAR idleDuration = 0;
+                        if (curKind == UsbHidKeyboard &&
+                            Dev->VendorId != 0x05ACu &&
+                            Dev->VendorId != 0x0627u) {
+                            idleDuration = 6u;
+                        }
+                        st = UsbHidSetIdle(Dev, curIfaceNum, idleDuration);
+                        if (!NT_SUCCESS(st)) {
+                            DbgPrint("[macusb]   WARN: SET_IDLE(%u) on dev %u iface %u failed (%08x)\n",
+                                idleDuration, Dev->Address, curIfaceNum, st);
+                        }
                     }
 
                     reqLen = (curKind == UsbHidKeyboard) ? 8u : (ULONG)hid->MaxPacketSize;
@@ -466,49 +550,66 @@ UCHAR UsbEnumerateDevice(
     PUSB_DEVICE dev;
     NTSTATUS status;
 
-    // Step 1: Read first 8 bytes of Device Descriptor at address 0 to get bMaxPacketSize0.
-    RtlZeroMemory(devDescPrefix, sizeof(devDescPrefix));
-    status = UsbGetDescriptor(
-        Hc, 0, LowSpeed, 8,
-        USB_DIR_IN | USB_TYPE_STANDARD | USB_RECIP_DEVICE,
-        USB_DESC_DEVICE, 0, 0,
-        devDescPrefix, 8, &got
-        );
-    if (NT_SUCCESS(status) && got >= 8 && devDescPrefix[7] != 0) {
-        mps0 = devDescPrefix[7];
-    } else {
-        DbgPrint("[macusb] OHCI#%u hub=%u port=%u: initial GET_DESCRIPTOR(8) failed (%08x, got=%u)\n",
-            Hc->Index, ParentHubAddr, ParentPort, status, got);
-        return 0;
-    }
-
-    // Step 2: Assign unique USB device address.
+    // Steps 1-3: Address-0 GET_DESCRIPTOR(8), SET_ADDRESS, and full GET_DESCRIPTOR(18).
+    // Retry with progressive settle delays for slow USB 1.1 devices, NEC hubs, and Philips chips.
     newAddr = UsbAllocAddress(Hc);
     if (newAddr == 0) {
         DbgPrint("[macusb] OHCI#%u no free USB addresses\n", Hc->Index);
         return 0;
     }
 
-    status = UsbSetAddress(Hc, LowSpeed, mps0, newAddr);
-    if (!NT_SUCCESS(status)) {
-        DbgPrint("[macusb] OHCI#%u hub=%u port=%u: SET_ADDRESS(%u) failed (%08x)\n",
-            Hc->Index, ParentHubAddr, ParentPort, newAddr, status);
-        return 0;
-    }
-    OhciSleepMs(15); // USB spec >= 2 ms SetAddress recovery
+    {
+        static const ULONG kBackoffMs[3] = { 20u, 50u, 100u };
+        ULONG attempt;
+        BOOLEAN gotDevDesc = FALSE;
 
-    // Step 3: Read full 18-byte Device Descriptor at new address.
-    RtlZeroMemory(&devDesc, sizeof(devDesc));
-    status = UsbGetDescriptor(
-        Hc, newAddr, LowSpeed, mps0,
-        USB_DIR_IN | USB_TYPE_STANDARD | USB_RECIP_DEVICE,
-        USB_DESC_DEVICE, 0, 0,
-        &devDesc, sizeof(devDesc), &got
-        );
-    if (!NT_SUCCESS(status) || got < sizeof(devDesc)) {
-        DbgPrint("[macusb] OHCI#%u dev %u: GET_DESCRIPTOR(Device, 18) failed (%08x, got=%u)\n",
-            Hc->Index, newAddr, status, got);
-        return 0;
+        for (attempt = 0; attempt < 3; attempt++) {
+            if (attempt > 0) {
+                OhciSleepMs(kBackoffMs[attempt]);
+            }
+
+            RtlZeroMemory(devDescPrefix, sizeof(devDescPrefix));
+            got = 0;
+            status = UsbGetDescriptor(
+                Hc, 0, LowSpeed, 8,
+                USB_DIR_IN | USB_TYPE_STANDARD | USB_RECIP_DEVICE,
+                USB_DESC_DEVICE, 0, 0,
+                devDescPrefix, 8, &got
+                );
+            if (!NT_SUCCESS(status) || got < 8 || devDescPrefix[7] == 0) {
+                DbgPrint("[macusb] OHCI#%u hub=%u port=%u: GET_DESCRIPTOR(8) try %u failed (%08x, got=%u)\n",
+                    Hc->Index, ParentHubAddr, ParentPort, attempt + 1, status, got);
+                continue;
+            }
+            mps0 = devDescPrefix[7];
+
+            status = UsbSetAddress(Hc, LowSpeed, mps0, newAddr);
+            if (!NT_SUCCESS(status)) {
+                DbgPrint("[macusb] OHCI#%u hub=%u port=%u: SET_ADDRESS(%u) try %u failed (%08x)\n",
+                    Hc->Index, ParentHubAddr, ParentPort, newAddr, attempt + 1, status);
+                continue;
+            }
+            OhciSleepMs(15);
+
+            RtlZeroMemory(&devDesc, sizeof(devDesc));
+            got = 0;
+            status = UsbGetDescriptor(
+                Hc, newAddr, LowSpeed, mps0,
+                USB_DIR_IN | USB_TYPE_STANDARD | USB_RECIP_DEVICE,
+                USB_DESC_DEVICE, 0, 0,
+                &devDesc, sizeof(devDesc), &got
+                );
+            if (NT_SUCCESS(status) && got >= sizeof(devDesc)) {
+                gotDevDesc = TRUE;
+                break;
+            }
+            DbgPrint("[macusb] OHCI#%u dev %u: GET_DESCRIPTOR(18) try %u failed (%08x, got=%u)\n",
+                Hc->Index, newAddr, attempt + 1, status, got);
+        }
+
+        if (!gotDevDesc) {
+            return 0;
+        }
     }
 
     dev = (PUSB_DEVICE)ExAllocatePoolWithTag(NonPagedPool, sizeof(USB_DEVICE), 'BSUM');
@@ -546,15 +647,12 @@ UCHAR UsbEnumerateDevice(
     UsbGetStringAscii(dev, devDesc.iManufacturer, langId, dev->Manufacturer, sizeof(dev->Manufacturer));
     UsbGetStringAscii(dev, devDesc.iProduct, langId, dev->Product, sizeof(dev->Product));
 
-    DbgPrint(
-        "[macusb] OHCI#%u dev %u (hub=%u port=%u %s): %04x:%04x USB %x.%02x class=%02x.%02x.%02x mps0=%u mfg=\"%s\" prod=\"%s\"\n",
-        Hc->Index, dev->Address, ParentHubAddr, ParentPort,
+    OhciBootLog(
+        "[macusb] OHCI#%u dev %u p%u %s %04x:%04x \"%s\"\r\n",
+        Hc->Index, dev->Address, ParentPort,
         LowSpeed ? "LS" : "FS",
         dev->VendorId, dev->ProductId,
-        (dev->BcdUsb >> 8) & 0xFFu, dev->BcdUsb & 0xFFu,
-        dev->DeviceClass, dev->DeviceSubClass, dev->DeviceProtocol,
-        dev->MaxPacketSize0,
-        dev->Manufacturer, dev->Product
+        dev->Product
         );
 
     if (devDesc.bNumConfigurations == 0) {
@@ -639,7 +737,14 @@ VOID UsbDetachDevice(POHCI_CONTROLLER Hc, UCHAR DevAddr) {
         }
     }
 
+    UsbMsDetachDevice(dev);
+
     for (i = 0; i < dev->NumHidInterfaces; i++) {
+        if (dev->HidInterfaces[i].Kind == UsbHidKeyboard) {
+            KbdReleaseAll();
+        } else if (dev->HidInterfaces[i].Kind == UsbHidMouse) {
+            MouReleaseAll();
+        }
         if (dev->HidInterfaces[i].IntrSlot >= 0) {
             OhciCloseIntrEndpoint(Hc, dev->HidInterfaces[i].IntrSlot);
             dev->HidInterfaces[i].IntrSlot = -1;
@@ -648,6 +753,49 @@ VOID UsbDetachDevice(POHCI_CONTROLLER Hc, UCHAR DevAddr) {
 
     Hc->Devices[DevAddr] = NULL;
     ExFreePool(dev);
+}
+
+VOID UsbRecoverStalledEndpoints(POHCI_CONTROLLER Hc) {
+    ULONG s;
+    for (s = 0; s < OHCI_MAX_INTR_SLOTS; s++) {
+        POHCI_INTR_SLOT slot = &Hc->IntrSlots[s];
+        PUSB_DEVICE dev;
+        NTSTATUS st;
+
+        if (!slot->InUse || !slot->NeedsStallClear) {
+            continue;
+        }
+        slot->NeedsStallClear = FALSE;
+        if (slot->StallRetries >= 8u) {
+            continue;
+        }
+        slot->StallRetries++;
+
+        dev = (slot->DevAddr < OHCI_MAX_USB_DEVICES) ? Hc->Devices[slot->DevAddr] : NULL;
+        if (dev == NULL) {
+            continue;
+        }
+
+        st = UsbClearEndpointHalt(dev, (UCHAR)(0x80u | slot->Endpoint));
+        OhciClearIntrHalt(Hc, (LONG)s);
+        DbgPrint("[macusb] OHCI#%u cleared stall on dev %u ep 0x%02x (try %u, status=%08x)\n",
+            Hc->Index, slot->DevAddr, 0x80u | slot->Endpoint, slot->StallRetries, st);
+    }
+}
+
+VOID UsbSetAllKeyboardLeds(POHCI_CONTROLLER Hc, UCHAR LedMask) {
+    ULONG d, i;
+    for (d = 1; d < OHCI_MAX_USB_DEVICES; d++) {
+        PUSB_DEVICE dev = Hc->Devices[d];
+        if (dev == NULL) {
+            continue;
+        }
+        for (i = 0; i < dev->NumHidInterfaces; i++) {
+            if (dev->HidInterfaces[i].Kind == UsbHidKeyboard) {
+                UsbHidSetReport(dev, dev->HidInterfaces[i].InterfaceNumber, 2u, 0u, &LedMask, 1u);
+            }
+        }
+    }
 }
 
 VOID UsbPollHubs(POHCI_CONTROLLER Hc) {

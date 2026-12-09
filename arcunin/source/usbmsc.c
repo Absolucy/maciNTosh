@@ -176,11 +176,18 @@ wrap_cbw (cbw_t *cbw, int datalen, cbw_direction dir, const u8 *cmd,
 	cbw->bCBWCBLength = cmdlen;
 }
 
-static void
+static int
 get_csw (endpoint_t *ep, csw_t *csw)
 {
-	if (ep->dev->controller->bulk (ep, sizeof (csw_t), (u8 *) csw, 1))
+	memset (csw, 0, sizeof (*csw));
+	if (ep->dev->controller->bulk (ep, sizeof (csw_t), (u8 *) csw, 1)) {
 		clear_stall (ep);
+		if (ep->dev->controller->bulk (ep, sizeof (csw_t), (u8 *) csw, 1)) {
+			clear_stall (ep);
+			return 1;
+		}
+	}
+	return 0;
 }
 
 static int
@@ -200,29 +207,32 @@ execute_command (usbdev_t *dev, cbw_direction dir, const u8 *cb, int cblen,
 		reset_transport (dev);
 		return 1;
 	}
-	mdelay (10);
+	mdelay (5);
 	if (buflen > 0) {
 		if (dir == cbw_direction_data_in) {
 			if (dev->controller->
 			    bulk (MSC_INST (dev)->bulk_in, buflen, buf, 0)) {
-				clear_stall (MSC_INST (dev)->bulk_in);
+				reset_transport (dev);
 				return 1;
 			}
 		} else {
 			if (dev->controller->
 			    bulk (MSC_INST (dev)->bulk_out, buflen, buf, 0)) {
-				clear_stall (MSC_INST (dev)->bulk_out);
+				reset_transport (dev);
 				return 1;
 			}
 		}
 	}
-	get_csw (MSC_INST (dev)->bulk_in, &csw);
+	if (get_csw (MSC_INST (dev)->bulk_in, &csw)) {
+		reset_transport (dev);
+		return 1;
+	}
 	if (always_succeed == 1) {
 		// return success, regardless of message
 		return 0;
 	}
-	if (csw.bCSWStatus == 2) {
-		// phase error, reset transport
+	if (csw.dCSWSignature != csw_signature || csw.bCSWStatus == 2) {
+		// invalid CSW or phase error, reset transport
 		reset_transport (dev);
 		return 1;
 	}
@@ -230,8 +240,10 @@ execute_command (usbdev_t *dev, cbw_direction dir, const u8 *cb, int cblen,
 		// no error, exit
 		return 0;
 	}
-	// error "check condition" or reserved error
-	request_sense (dev);
+	// error "check condition" or reserved error (avoid infinite recursion if REQUEST_SENSE itself failed)
+	if (cb[0] != 0x03) {
+		request_sense (dev);
+	}
 	return 1;
 }
 
@@ -312,13 +324,14 @@ readwrite_blocks (usbdev_t *dev, int start, int n, cbw_direction dir, u8 *buf)
 static int
 request_sense (usbdev_t *dev)
 {
-	u8 buf[19];
+	u8 buf[18];
 	cmdblock6_t cb;
 	memset (&cb, 0, sizeof (cb));
 	cb.command = 0x3;
+	cb.lun = sizeof (buf);
 
 	return execute_command (dev, cbw_direction_data_in, (u8 *) &cb,
-				sizeof (cb), buf, 19);
+				sizeof (cb), buf, sizeof (buf));
 }
 
 static int

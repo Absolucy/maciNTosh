@@ -1509,6 +1509,22 @@ const IDE_CHANNEL* ob_ide_get_first_channel(void) {
 	return (const IDE_CHANNEL*)s_channels_head;
 }
 
+// nIEN stays clear after firmware commands (see ob_ide_write_registers), so a
+// drive can still hold INTRQ when NT starts. Reading Status drops it.
+// Logs each drive's status through Report.
+void ob_ide_ack_interrupts(void (*Report)(int channel, int unit, unsigned char status)) {
+	for (struct ide_channel* chan = s_channels_head; chan != NULL; chan = chan->next) {
+		if (!chan->present) continue;
+		for (int unit = 0; unit < 2; unit++) {
+			struct ide_drive* drive = &chan->drives[unit];
+			if (!drive->present) continue;
+			ob_ide_select_drive(drive);
+			unsigned char status = ob_ide_pio_readb(drive, IDEREG_STATUS);
+			if (Report != NULL) Report(chan->channel, unit, status);
+		}
+	}
+}
+
 static unsigned char
 macio_ide_inb(struct ide_channel *chan, unsigned int port)
 {

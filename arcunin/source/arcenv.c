@@ -12,6 +12,9 @@
 #include "arcdisk.h"
 #include "arcio.h"
 #include "arcfs.h"
+#include "usblog.h"
+#include "processor.h"
+#include "probe.h"
 
 enum {
 	SIZE_OF_ENV = ARC_ENV_VARS_SIZE,
@@ -116,6 +119,13 @@ PCHAR ArcEnvGetDevice(PCHAR Key) {
 }
 
 static PCHAR ArcGetEnvVar(PCHAR Key) {
+	if (Key != NULL && (strcmp(Key, "ICACHEMODE") == 0 || strcmp(Key, "DCACHEMODE") == 0)) {
+		ULONG l2cr = 0;
+		__asm__ __volatile__("mfspr %0, 1017" : "=r"(l2cr));
+		UsbLogPrintf("ENV %s L2CR=%08x HID0=%08x\n", Key, l2cr, mfhid0());
+		UsbLogFlush();
+		if (strcmp(Key, "DCACHEMODE") == 0) ProbeOnDcacheMode();
+	}
 	ULONG OffsetKey, OffsetVal;
 	if (ARC_FAIL(EnvFindVar(Key, &OffsetKey, &OffsetVal))) return NULL;
 

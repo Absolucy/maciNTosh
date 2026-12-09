@@ -1,6 +1,10 @@
-// Mac99 OHCI USB driver entry point and polling thread.
+// Mac99 OHCI USB driver entry point, IRP dispatch, and polling thread.
 #include "ohci.h"
 #include "usb.h"
+#include "keyboard.h"
+#include "mouse.h"
+#include "ramdisk.h"
+#include "usbms.h"
 
 #define RUNTIME_BLOCK (*(PULONG **)(0x8000403C))
 
@@ -8,6 +12,66 @@ static OHCI_CONTROLLER g_Controllers[OHCI_MAX_CONTROLLERS];
 static ULONG g_ControllerCount = 0;
 static volatile BOOLEAN g_StopPolling = FALSE;
 static PVOID g_PollThreadObject = NULL;
+
+static NTSTATUS MacUsbCreateClose(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+    (VOID)DeviceObject;
+    Irp->IoStatus.Status = STATUS_SUCCESS;
+    Irp->IoStatus.Information = 0;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS MacUsbInternalDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+    if (DeviceObject == KbdDeviceObject) {
+        return KbdIoctl(DeviceObject, Irp);
+    }
+    if (DeviceObject == MouDeviceObject) {
+        return MouIoctl(DeviceObject, Irp);
+    }
+    Irp->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
+    Irp->IoStatus.Information = 0;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return STATUS_INVALID_DEVICE_REQUEST;
+}
+
+static NTSTATUS MacUsbRead(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+    if (DeviceObject == RamdiskDeviceObject) {
+        return RamdiskRead(DeviceObject, Irp);
+    }
+    if (UsbMsIsDevice(DeviceObject)) {
+        return UsbMsReadWrite(DeviceObject, Irp);
+    }
+    Irp->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
+    Irp->IoStatus.Information = 0;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return STATUS_INVALID_DEVICE_REQUEST;
+}
+
+static NTSTATUS MacUsbWrite(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+    if (DeviceObject == RamdiskDeviceObject) {
+        return RamdiskWrite(DeviceObject, Irp);
+    }
+    if (UsbMsIsDevice(DeviceObject)) {
+        return UsbMsReadWrite(DeviceObject, Irp);
+    }
+    Irp->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
+    Irp->IoStatus.Information = 0;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return STATUS_INVALID_DEVICE_REQUEST;
+}
+
+static NTSTATUS MacUsbDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+    if (DeviceObject == RamdiskDeviceObject) {
+        return RamdiskIoctl(DeviceObject, Irp);
+    }
+    if (UsbMsIsDevice(DeviceObject)) {
+        return UsbMsDeviceControl(DeviceObject, Irp);
+    }
+    Irp->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
+    Irp->IoStatus.Information = 0;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return STATUS_INVALID_DEVICE_REQUEST;
+}
 
 static VOID MacUsbPollThread(PVOID Context) {
     ULONG tick = 0;
@@ -17,17 +81,24 @@ static VOID MacUsbPollThread(PVOID Context) {
 
     while (!g_StopPolling) {
         ULONG i;
+        UCHAR pendingLeds = 0;
+        BOOLEAN updateLeds = KbdConsumePendingLeds(&pendingLeds);
+
         for (i = 0; i < g_ControllerCount; i++) {
             POHCI_CONTROLLER hc = &g_Controllers[i];
             if (hc->MmioBase == NULL || hc->DmaVirt == NULL) {
                 continue;
             }
 
-            // Drain completed interrupt IN transfers every 10 ms.
             OhciDrainDoneQueue(hc);
+            UsbRecoverStalledEndpoints(hc);
 
-            // Check root hub & external hubs for hotplug every ~200 ms.
+            if (updateLeds) {
+                UsbSetAllKeyboardLeds(hc, pendingLeds);
+            }
+
             if ((tick % 20u) == 0) {
+                OhciCheckHealth(hc);
                 OhciScanRootHub(hc, FALSE);
                 UsbPollHubs(hc);
             }
@@ -51,10 +122,15 @@ static VOID MacUsbUnload(PDRIVER_OBJECT DriverObject) {
         g_PollThreadObject = NULL;
     }
 
+    UsbMsShutdown();
     for (i = 0; i < g_ControllerCount; i++) {
         OhciShutdownController(&g_Controllers[i]);
     }
     g_ControllerCount = 0;
+
+    RamdiskShutdown();
+    MouShutdown();
+    KbdShutdown();
     DbgPrint("[macusb] unloaded\n");
 }
 
@@ -65,15 +141,9 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     HANDLE threadHandle = NULL;
     NTSTATUS status;
 
-    (VOID)RegistryPath;
-
     __asm__ __volatile__("mfspr %0, 535" : "=r"(ibat3l));
-    DbgPrint(
-        "[macusb] DriverEntry: IBAT3L=%08x (bus=%s) rtBlock=%p\n",
-        ibat3l,
-        OhciBusIsLittleEndian() ? "LE" : "BE",
-        rtBlock
-        );
+    OhciSetBootLog(TRUE);
+    OhciBootLog("\r\n[macusb] start IBAT3L=%08x\r\n", ibat3l);
     if (rtBlock != NULL) {
         DbgPrint(
             "[macusb] runtime: emu=%u decr=%08x cuda=%u no_adb=%u\n",
@@ -85,27 +155,43 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     }
 
     DriverObject->DriverUnload = MacUsbUnload;
+    DriverObject->MajorFunction[IRP_MJ_CREATE] = MacUsbCreateClose;
+    DriverObject->MajorFunction[IRP_MJ_CLOSE] = MacUsbCreateClose;
+    DriverObject->MajorFunction[IRP_MJ_INTERNAL_DEVICE_CONTROL] = MacUsbInternalDeviceControl;
+    DriverObject->MajorFunction[IRP_MJ_READ] = MacUsbRead;
+    DriverObject->MajorFunction[IRP_MJ_WRITE] = MacUsbWrite;
+    DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = MacUsbDeviceControl;
+
+    // Expose ARC firmware's drivers.img ramdisk if no floppy device exists yet.
+    RamdiskInit(DriverObject);
 
     g_ControllerCount = OhciDiscoverControllers(g_Controllers, OHCI_MAX_CONTROLLERS);
-    DbgPrint("[macusb] discovered %u OHCI controller(s)\n", g_ControllerCount);
+    OhciBootLog("[macusb] found %u OHCI\r\n", g_ControllerCount);
 
     if (g_ControllerCount == 0) {
-        return STATUS_NO_SUCH_DEVICE;
+        OhciSetBootLog(FALSE);
+        return (RamdiskDeviceObject != NULL) ? STATUS_SUCCESS : STATUS_NO_SUCH_DEVICE;
     }
+
+    // Create keyboard/mouse port devices and start mass-storage worker before scanning USB.
+    KbdInit(DriverObject, RegistryPath);
+    MouInit(DriverObject, RegistryPath);
+    UsbMsInit(DriverObject);
 
     for (i = 0; i < g_ControllerCount; i++) {
         status = OhciInitController(&g_Controllers[i]);
         if (!NT_SUCCESS(status)) {
-            DbgPrint("[macusb] OHCI#%u init failed (%08x)\n", i, status);
+            OhciBootLog("[macusb] OHCI#%u init fail %08x\r\n", i, status);
             continue;
         }
 
-        // Initial root-hub and external-hub scan right at boot.
         OhciScanRootHub(&g_Controllers[i], TRUE);
         UsbPollHubs(&g_Controllers[i]);
-        // Second pass catches devices behind a newly enumerated external hub.
         UsbPollHubs(&g_Controllers[i]);
     }
+
+    OhciBootLog("[macusb] init done\r\n");
+    OhciSetBootLog(FALSE);
 
     status = PsCreateSystemThread(
         &threadHandle,

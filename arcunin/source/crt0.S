@@ -76,8 +76,8 @@ after_invalidate_tlb:
 	isync
 	
 	// set DBAT0 and IBAT0:
-	// 0x8000_0000 + 256MB => physical 0x0000_0000 (cached, r+w)
-	li		r3,2
+	// 0x8000_0000 + 256MB => physical 0x0000_0000 (cached, coherent M=1, r+w)
+	li		r3,0x12
 	lis		r4,0x8000
 	ori		r4,r4,0x1fff
 	mtspr	IBAT0L,r3

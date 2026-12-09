@@ -9,6 +9,7 @@
 #include "arcmem.h"
 #include "processor.h"
 #include "runtime.h"
+#include "usblog.h"
 
 enum {
 	MEM_CHUNK_COUNT = 20
@@ -38,6 +39,10 @@ void sync_before_exec(const void* p, ULONG len)
 static ULONG s_BootMemPages = 0;
 
 static void ArcFlushAllCaches(void) {
+	if (UsbLogIsActive()) {
+		UsbLogPrintf("FLUSH_CACHES\n");
+		UsbLogFlush();
+	}
 	// Flush only the first 8MB.
 	ULONG Start = 0x80000000;
 	ULONG Length = 0x800000;

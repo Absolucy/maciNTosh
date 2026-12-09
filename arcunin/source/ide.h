@@ -235,5 +235,6 @@ ULONG ob_ide_write_blocks(PIDE_DRIVE drive, PVOID buffer, ULONG sector, ULONG co
 bool ob_ide_eject(PIDE_DRIVE drive);
 
 const IDE_CHANNEL* ob_ide_get_first_channel(void);
+void ob_ide_ack_interrupts(void (*Report)(int channel, int unit, unsigned char status));
 
 #endif

@@ -39,6 +39,7 @@
 #include "usb.h"
 #include "usbohci_private.h"
 #include "usbohci.h"
+#include "usblog.h"
 #include "usbheap.h"
 
 #define printk(...)
@@ -305,6 +306,11 @@ ohci_init (void *bar)
 	WRITE_OPREG(OHCI_INST (controller)->opreg->HcControl, __cpu_to_le32((READ_OPREG(OHCI_INST(controller), HcControl)
 								& ~HostControllerFunctionalStateMask) | USBOperational));
 
+	// KeyLargo OHCI erratum (from Apple USBOpenHCIDriver): set NoOverCurrentProtection
+	// after HostControllerReset so floating overcurrent pins do not trip port power.
+	WRITE_OPREG(OHCI_INST(controller)->opreg->HcRhDescriptorA,
+		READ_OPREG(OHCI_INST(controller), HcRhDescriptorA) | __cpu_to_le32(NoOverCurrentProtection));
+
 	mdelay(100);
 
 	controller->devices[0]->controller = controller;
@@ -337,7 +343,20 @@ ohci_start (hci_t *controller)
 static void
 ohci_stop (hci_t *controller)
 {
-// TODO: turn off all operation of OHCI
+	if (!controller || !OHCI_INST(controller)) return;
+	ohci_t *ohci = OHCI_INST(controller);
+	WRITE_OPREG(ohci->opreg->HcInterruptDisable, __cpu_to_le32(~0u));
+	WRITE_OPREG(ohci->opreg->HcControl, 0);
+	WRITE_OPREG(ohci->opreg->HcInterruptStatus, __cpu_to_le32(~0u));
+	__asm__ __volatile__("sync");
+	mdelay(2);
+}
+
+void UsbStopAllControllers(void) {
+	extern hci_t *usb_hcs;
+	for (hci_t *hc = usb_hcs; hc != NULL; hc = hc->next) {
+		if (hc->stop) hc->stop(hc);
+	}
 }
 
 static void DumpHex(const void* data, size_t size) {
@@ -394,46 +413,22 @@ wait_for_ed(usbdev_t* dev, ed_t* head, int pages)
 	/* TOTEST: how long to wait?
 	 *         give 2s per TD (2 pages) plus another 2s for now
 	 */
+	int timed_out = 0;
 	int timeout = pages * 1000 + 2000;
 	while (((__le32_to_cpu(head->head_pointer) & ~3) != __le32_to_cpu(head->tail_pointer)) &&
 		!(__le32_to_cpu(head->head_pointer) & 1) &&
 		((__le32_to_cpu((((td_t*)phys_to_virt(__le32_to_cpu(head->head_pointer) & ~3)))->config)
 			& TD_CC_MASK) >= TD_CC_NOACCESS) && timeout--) {
-		/* don't log every ms */
-		if (!(timeout % 1000)) {
-			// no timeout, keep waiting forever if need be
-			//timeout = 1999;
-#if 0
-			printf("intst: %x; ctrl: %x; cmdst: %x; current: %x; head: %x -> %x, tail: %x, condition: %x\r\n",
-				READ_OPREG(OHCI_INST(dev->controller), HcInterruptStatus),
-				READ_OPREG(OHCI_INST(dev->controller), HcControl),
-				READ_OPREG(OHCI_INST(dev->controller), HcCommandStatus),
-				READ_OPREG(OHCI_INST(dev->controller), HcControlHeadED),
-				__le32_to_cpu(head->head_pointer),
-				__le32_to_cpu(((td_t*)phys_to_virt(__le32_to_cpu(head->head_pointer) & ~3))->next_td),
-				__le32_to_cpu(head->tail_pointer),
-				(__le32_to_cpu(((td_t*)phys_to_virt(__le32_to_cpu(head->head_pointer) & ~3))->config) & TD_CC_MASK) >> TD_CC_SHIFT);
-#endif
+		if ((READ_OPREG(OHCI_INST(dev->controller), HcInterruptStatus) & UnrecoverableError) != 0) {
+			break;
 		}
 		mdelay(1);
 	}
-	if (timeout < 0)
+	if (timeout < 0) {
+		timed_out = 1;
 		usb_debug("Error: ohci: endpoint "
 			"descriptor processing timed out.\n");
-
-#if 0
-	printf("intst: %x; ctrl: %x; cmdst: %x; current: %x; config:%x, head:%x, tail:%x, next:%x\r\n",
-		READ_OPREG(OHCI_INST(dev->controller), HcInterruptStatus),
-		READ_OPREG(OHCI_INST(dev->controller), HcControl),
-		READ_OPREG(OHCI_INST(dev->controller), HcCommandStatus),
-		READ_OPREG(OHCI_INST(dev->controller), HcControlHeadED),
-		__le32_to_cpu(head->config),
-		__le32_to_cpu(head->head_pointer),
-		__le32_to_cpu(head->tail_pointer),
-		__le32_to_cpu(head->next_ed));
-#endif
-
-	//DumpHex((void*)((ULONG)head & 0xffffff00), 0x100);
+	}
 
 	if ((__le32_to_cpu(head->head_pointer) & ~3) >= 0x10000000) {
 		printf("CONTROLLER CLOBBERED THE ED\r\n");
@@ -441,33 +436,46 @@ wait_for_ed(usbdev_t* dev, ed_t* head, int pages)
 		while (1);
 	}
 
-	if ((__le32_to_cpu(head->head_pointer) & 1) != 0 && (READ_OPREG(OHCI_INST(dev->controller), HcInterruptStatus) & WritebackDoneHead) != 0) {
-		u32 phys_done_queue = MmioRead32L(&(OHCI_INST(dev->controller))->hcca->HccaDoneHead) & ~1;
-
-		u32 i = 0;
-		while (phys_done_queue) {
-			td_t* halted_td = (td_t*)phys_to_virt(__le32_to_cpu(phys_done_queue));
-			phys_done_queue = __le32_to_cpu(halted_td->next_td);
-			usb_debug("HALTED(%d) - td: %x; config: %x, condition: %x, ptr: %x, end: %x, next: %x\n", i, halted_td,
-				halted_td->config,
-				(halted_td->config & TD_CC_MASK) >> TD_CC_SHIFT,
-				halted_td->current_buffer_pointer,
-				halted_td->buffer_end,
-				halted_td->next_td);
-			i++;
-		}
+	u32 hp = __le32_to_cpu(head->head_pointer);
+	u32 tp = __le32_to_cpu(head->tail_pointer);
+	u32 ist = READ_OPREG(OHCI_INST(dev->controller), HcInterruptStatus);
+	u32 td_cc = 0;
+	u32 done_cbp = 0, done_be = 0;
+	if ((hp & ~3) != tp) {
+		td_t* curr_td = (td_t*)phys_to_virt(hp & ~3);
+		td_cc = (__le32_to_cpu(curr_td->config) & TD_CC_MASK) >> TD_CC_SHIFT;
+		done_cbp = __le32_to_cpu(curr_td->current_buffer_pointer);
+		done_be = __le32_to_cpu(curr_td->buffer_end);
 	}
-
-	if ((__le32_to_cpu(head->head_pointer) & ~3) != __le32_to_cpu(head->tail_pointer)) {
-		td_t* curr_td = (td_t*)phys_to_virt(__le32_to_cpu(head->head_pointer) & ~3);
-		//DumpHex((void*)((ULONG)curr_td & 0xffffff00), 0x100);
+	if ((ist & WritebackDoneHead) != 0) {
+		u32 pq = MmioRead32L(&(OHCI_INST(dev->controller))->hcca->HccaDoneHead) & ~1;
+		while (pq) {
+			td_t* dtd = (td_t*)phys_to_virt(pq);
+			u32 c = (__le32_to_cpu(dtd->config) & TD_CC_MASK) >> TD_CC_SHIFT;
+			if (c != 0) {
+				td_cc = c;
+				done_cbp = __le32_to_cpu(dtd->current_buffer_pointer);
+				done_be = __le32_to_cpu(dtd->buffer_end);
+			}
+			pq = __le32_to_cpu(dtd->next_td);
+		}
 	}
 
 	/* Clear the done queue. */
 	ohci_process_done_queue(OHCI_INST(dev->controller), 1);
 
-	if (__le32_to_cpu(head->head_pointer) & 1) {
-		usb_debug("HALTED!\n");
+	int failed = (timed_out || (hp & 1) || ((ist & UnrecoverableError) != 0) ||
+		((hp & ~3) != tp && td_cc != 0 && td_cc != 9));
+	if (failed) {
+		static int s_errPrints = 0;
+		UsbLogPrintf("OHCI_ERR d=%u cfg=%08x hp=%08x tp=%08x cc=%u cbp=%08x be=%08x ist=%08x to=%d\n",
+			dev->address, __le32_to_cpu(head->config), hp, tp, td_cc, done_cbp, done_be, ist, timed_out);
+		if (s_errPrints < 8) {
+			s_errPrints++;
+			printf("[USB] d=%u cc=%u ist=%x to=%d\r\n",
+				dev->address, td_cc, ist, timed_out);
+			mdelay(1000);
+		}
 		return 1;
 	}
 	return 0;
@@ -515,8 +523,9 @@ ohci_control (usbdev_t *dev, direction_t dir, int drlen, void *devreq, int dalen
 	ULONG alignment = dalen & 7;
 	if (alignment != 0) alignment = 8 - alignment;
 	ULONG dalen_aligned = dalen + alignment;
-	data = aligned_malloc(dalen_aligned, 0x20);
-	if (data == NULL) return -1;
+	u8 *allocData = aligned_malloc(dalen_aligned, (dalen_aligned > 64) ? 0x1000 : 0x40);
+	if (allocData == NULL) return -1;
+	data = allocData;
 	// Endian swap the data to the new buffer if this is a write.
 	if (dir == OUT) {
 		memcpy(data, origData, dalen);
@@ -542,8 +551,8 @@ ohci_control (usbdev_t *dev, direction_t dir, int drlen, void *devreq, int dalen
 	if (dalen != 0) pages = (last_page - first_page) + 1;
 
 	/* First TD. */
-	td_t *const first_td;
-        ofmem_posix_memalign((void **)&first_td, 0x100, sizeof(td_t));
+	td_t *first_td = NULL;
+	ofmem_posix_memalign((void **)&first_td, 0x100, sizeof(td_t));
 	memset((void *)first_td, 0, sizeof(*first_td));
 	cur = first_td;
 
@@ -557,7 +566,7 @@ ohci_control (usbdev_t *dev, direction_t dir, int drlen, void *devreq, int dalen
 
 	while (pages > 0) {
 		/* One more TD. */
-		td_t *const next;
+		td_t *next = NULL;
 		ofmem_posix_memalign((void **)&next, 0x100, sizeof(td_t));
 		memset((void *)next, 0, sizeof(*next));
 		/* Linked to the previous. */
@@ -565,7 +574,7 @@ ohci_control (usbdev_t *dev, direction_t dir, int drlen, void *devreq, int dalen
 		/* Advance to the new TD. */
 		cur = next;
 
-		cur->config = __cpu_to_le32((dir == IN ? TD_DIRECTION_IN : TD_DIRECTION_OUT) |
+		cur->config = __cpu_to_le32((dir == IN ? (TD_DIRECTION_IN | (1u << 18)) : TD_DIRECTION_OUT) |
 			TD_DELAY_INTERRUPT_NOINTR |
 			TD_TOGGLE_FROM_ED |
 			TD_CC_NOACCESS);
@@ -595,7 +604,7 @@ ohci_control (usbdev_t *dev, direction_t dir, int drlen, void *devreq, int dalen
 	if (origLen != 0) pages = (last_page - first_page) + 1;
 
 	/* One more TD. */
-	td_t *const next_td;
+	td_t *next_td = NULL;
 	ofmem_posix_memalign((void **)&next_td, 0x100, sizeof(td_t));
 	memset((void *)next_td, 0, sizeof(*next_td));
 	/* Linked to the previous. */
@@ -611,7 +620,7 @@ ohci_control (usbdev_t *dev, direction_t dir, int drlen, void *devreq, int dalen
 	cur->buffer_end = 0;
 
 	/* Final dummy TD. */
-	td_t *const final_td;
+	td_t *final_td = NULL;
 	ofmem_posix_memalign((void **)&final_td, 0x100, sizeof(td_t));
 	memset((void *)final_td, 0, sizeof(*final_td));
 	/* Linked to the previous. */
@@ -641,6 +650,8 @@ ohci_control (usbdev_t *dev, direction_t dir, int drlen, void *devreq, int dalen
 	ohci_process_done_queue(OHCI_INST(dev->controller), 0);
 	
 	/* activate schedule */
+	__asm__ __volatile__("sync");
+	WRITE_OPREG(OHCI_INST(dev->controller)->opreg->HcControlCurrentED, 0);
 	WRITE_OPREG(OHCI_INST(dev->controller)->opreg->HcControlHeadED, __cpu_to_le32(virt_to_phys(head)));
 	WRITE_OPREG(OHCI_INST(dev->controller)->opreg->HcControl, READ_OPREG(OHCI_INST(dev->controller), HcControl) | __cpu_to_le32(ControlListEnable));
 	WRITE_OPREG(OHCI_INST(dev->controller)->opreg->HcInterruptStatus, __cpu_to_le32((1u << 30) | 0x7F));
@@ -652,6 +663,8 @@ ohci_control (usbdev_t *dev, direction_t dir, int drlen, void *devreq, int dalen
 	mdelay(4);
 	WRITE_OPREG(OHCI_INST(dev->controller)->opreg->HcControl, READ_OPREG(OHCI_INST(dev->controller), HcControl) & __cpu_to_le32(~ControlListEnable));
 	mdelay(1);
+	WRITE_OPREG(OHCI_INST(dev->controller)->opreg->HcControlHeadED, 0);
+	WRITE_OPREG(OHCI_INST(dev->controller)->opreg->HcControlCurrentED, 0);
 
 	/* free memory */
 	ohci_free_ed(head);
@@ -659,14 +672,12 @@ ohci_control (usbdev_t *dev, direction_t dir, int drlen, void *devreq, int dalen
 	// If this is a successful read, endian swap the data in place and then copy it back to the passed-in buffer.
 	//printf("end: dir=%s, fail=%d, len=%x(%x)\r\n", s_directions[dir], failure, origLen, dalen_aligned);
 	if (dir == IN && failure == 0) {
-		//DumpHex(data, origLen);
-		endian_swap64(data, dalen_aligned);
-		//DumpHex(data, origLen);
-		memcpy(origData, data, origLen);
+		endian_swap64(allocData, dalen_aligned);
+		memcpy(origData, allocData, origLen);
 	}
 
 	// free data
-	aligned_free(data);
+	aligned_free(allocData);
 	aligned_free(devreq);
 
 	return failure;
@@ -688,7 +699,11 @@ ohci_bulk (endpoint_t *ep, int dalen, u8 *data, int finalize)
 	ULONG alignment = dalen & 7;
 	if (alignment != 0) alignment = 8 - alignment;
 	ULONG dalen_aligned = dalen + alignment;
-	data = aligned_malloc(dalen_aligned, 0x20);
+	/* Page-align bulk buffers so every OHCI TD boundary is an exact multiple of MaxPacketSize
+	 * (real KeyLargo OHCI hardware raises DataOverrun/CC=8 on non-MPS-aligned intermediate TDs). */
+	u8 *allocData = aligned_malloc(dalen_aligned, 0x1000);
+	if (allocData == NULL) return -1;
+	data = allocData;
 	// Endian swap the data to the new buffer if this is a write.
 	if (ep->direction == OUT) {
 		memcpy(data, origData, dalen);
@@ -707,7 +722,7 @@ ohci_bulk (endpoint_t *ep, int dalen, u8 *data, int finalize)
 	}
 
 	/* First TD. */
-	td_t *const first_td;
+	td_t *first_td = NULL;
 	ofmem_posix_memalign((void **)&first_td, sizeof(td_t) * 2, sizeof(td_t));
 	memset((void *)first_td, 0, sizeof(*first_td));
 	cur = next = first_td;
@@ -715,7 +730,7 @@ ohci_bulk (endpoint_t *ep, int dalen, u8 *data, int finalize)
 	for (i = 0; i < td_count; ++i) {
 		/* Advance to next TD. */
 		cur = next;
-		cur->config = __cpu_to_le32((ep->direction == IN ? TD_DIRECTION_IN : TD_DIRECTION_OUT) |
+		cur->config = __cpu_to_le32((ep->direction == IN ? (TD_DIRECTION_IN | (1u << 18)) : TD_DIRECTION_OUT) |
                         TD_DELAY_INTERRUPT_NOINTR |
                         TD_TOGGLE_FROM_ED |
                         TD_CC_NOACCESS);
@@ -726,24 +741,25 @@ ohci_bulk (endpoint_t *ep, int dalen, u8 *data, int finalize)
 			cur->current_buffer_pointer = 0;
 			cur->buffer_end = 0;
 			/* assert((pages == 0) && finalize); */
-		}
-		int consumed = (4096 - ((unsigned long)data % 4096));
-		if (consumed >= dalen) {
-			// end of data is within same page
-			cur->buffer_end = __cpu_to_le32(virt_to_phys(data + dalen - 1));
-			dalen = 0;
-			/* assert(pages == finalize); */
 		} else {
-			dalen -= consumed;
-			data += consumed;
-			pages--;
-			int second_page_size = dalen;
-			if (dalen > 4096) {
-				second_page_size = 4096;
+			int consumed = (4096 - ((unsigned long)data % 4096));
+			if (consumed >= dalen) {
+				// end of data is within same page
+				cur->buffer_end = __cpu_to_le32(virt_to_phys(data + dalen - 1));
+				dalen = 0;
+				/* assert(pages == finalize); */
+			} else {
+				dalen -= consumed;
+				data += consumed;
+				pages--;
+				int second_page_size = dalen;
+				if (dalen > 4096) {
+					second_page_size = 4096;
+				}
+				cur->buffer_end = __cpu_to_le32(virt_to_phys(data + second_page_size - 1));
+				dalen -= second_page_size;
+				data += second_page_size;
 			}
-			cur->buffer_end = __cpu_to_le32(virt_to_phys(data + second_page_size - 1));
-			dalen -= second_page_size;
-			data += second_page_size;
 		}
 		/* One more TD. */
 		ofmem_posix_memalign((void **)&next, sizeof(td_t) * 2, sizeof(td_t));
@@ -782,6 +798,8 @@ ohci_bulk (endpoint_t *ep, int dalen, u8 *data, int finalize)
 	ohci_process_done_queue(OHCI_INST(ep->dev->controller), 0);
 	
 	/* activate schedule */
+	__asm__ __volatile__("sync");
+	WRITE_OPREG(OHCI_INST(ep->dev->controller)->opreg->HcBulkCurrentED, 0);
 	WRITE_OPREG(OHCI_INST(ep->dev->controller)->opreg->HcBulkHeadED, __cpu_to_le32(virt_to_phys(head)));
 	WRITE_OPREG(OHCI_INST(ep->dev->controller)->opreg->HcControl, READ_OPREG(OHCI_INST(ep->dev->controller), HcControl) | __cpu_to_le32(BulkListEnable));
 	WRITE_OPREG(OHCI_INST(ep->dev->controller)->opreg->HcInterruptStatus, __cpu_to_le32((1u << 30) | 0x7F));
@@ -792,25 +810,22 @@ ohci_bulk (endpoint_t *ep, int dalen, u8 *data, int finalize)
 	mdelay(4);
 	WRITE_OPREG(OHCI_INST(ep->dev->controller)->opreg->HcControl, READ_OPREG(OHCI_INST(ep->dev->controller), HcControl) & __cpu_to_le32(~BulkListEnable));
 	mdelay(1);
+	WRITE_OPREG(OHCI_INST(ep->dev->controller)->opreg->HcBulkHeadED, 0);
+	WRITE_OPREG(OHCI_INST(ep->dev->controller)->opreg->HcBulkCurrentED, 0);
 
 	ep->toggle = __le32_to_cpu(head->head_pointer) & ED_TOGGLE;
 
 	/* free memory */
 	ohci_free_ed(head);
 
-	if (failure) {
-		/* try cleanup */
-		clear_stall(ep);
-	}
-
 	// If this is a successful read, endian swap the data in place and then copy it back to the passed-in buffer.
 	if (ep->direction == IN && failure == 0) {
-		endian_swap64(data, dalen_aligned);
-		memcpy(origData, data, origLen);
+		endian_swap64(allocData, dalen_aligned);
+		memcpy(origData, allocData, origLen);
 	}
 
 	// free data
-	aligned_free(data);
+	aligned_free(allocData);
 
 	return failure;
 }

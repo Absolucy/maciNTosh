@@ -30,17 +30,23 @@
 #define USB_DESC_HID                0x21u
 #define USB_DESC_HUB                0x29u
 
-// USB classes / HID boot protocol constants.
+// USB classes / HID boot & Mass Storage constants.
 #define USB_CLASS_HID               0x03u
+#define USB_CLASS_MASS_STORAGE      0x08u
 #define USB_CLASS_HUB               0x09u
 #define USB_HID_SUBCLASS_BOOT       0x01u
 #define USB_HID_PROTO_KEYBOARD      0x01u
 #define USB_HID_PROTO_MOUSE         0x02u
+#define USB_MSC_PROTO_BULK_ONLY     0x50u
 
 // HID class requests.
+#define USB_HID_REQ_SET_REPORT      0x09u
 #define USB_HID_REQ_SET_IDLE        0x0Au
 #define USB_HID_REQ_SET_PROTOCOL    0x0Bu
 #define USB_HID_PROTOCOL_BOOT       0x00u
+
+// Standard feature selectors.
+#define USB_FEAT_ENDPOINT_HALT      0x00u
 
 // Hub class port features & status bits.
 #define USB_HUB_FEAT_PORT_RESET     0x04u
@@ -174,3 +180,5 @@ UCHAR UsbEnumerateDevice(
 
 VOID UsbDetachDevice(POHCI_CONTROLLER Hc, UCHAR DevAddr);
 VOID UsbPollHubs(POHCI_CONTROLLER Hc);
+VOID UsbRecoverStalledEndpoints(POHCI_CONTROLLER Hc);
+VOID UsbSetAllKeyboardLeds(POHCI_CONTROLLER Hc, UCHAR LedMask);
