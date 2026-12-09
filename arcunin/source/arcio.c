@@ -11,7 +11,6 @@
 #include "arcio.h"
 #include "arcfs.h"
 #include "coff.h"
-#include "usblog.h"
 
 enum {
 	ARC_DEVICE_PATH_SIZE = 64
@@ -157,10 +156,6 @@ static ARC_STATUS ArcWrite(ULONG FileId, PVOID Buffer, ULONG Length, PU32LE Coun
 	ULONG LocalCount;
 	Status = File->DeviceEntryTable->Write(FileId, Buffer, Length, &LocalCount);
 	if (ARC_SUCCESS(Status)) Count->v = LocalCount;
-	if (FileId > 1 && UsbLogIsActive()) {
-		UsbLogPrintf("ARC_WR fid=%u len=%u st=%u\n", FileId, Length, Status);
-		UsbLogFlush();
-	}
 	return Status;
 }
 
@@ -206,15 +201,9 @@ static ARC_STATUS ArcClose(ULONG FileId) {
 	ARC_STATUS Status = ArcIoEnsurePermissions(File, false, false);
 	if (ARC_FAIL(Status)) return Status;
 
-	bool IsRaw = (File->DeviceId == FILE_IS_RAW_DEVICE);
 	// Closing a device?
-	if (IsRaw) {
-		Status = ArcCloseDeviceImpl(File, FileId);
-		if (FileId > 1 && UsbLogIsActive()) {
-			UsbLogPrintf("CLOSE raw fid=%u st=%u\n", FileId, Status);
-			UsbLogFlush();
-		}
-		return Status;
+	if (File->DeviceId == FILE_IS_RAW_DEVICE) {
+		return ArcCloseDeviceImpl(File, FileId);
 	}
 
 	// Closing a file.
@@ -230,12 +219,7 @@ static ARC_STATUS ArcClose(ULONG FileId) {
 	Status = ArcIoEnsurePermissions(Device, false, false);
 	if (ARC_FAIL(Status)) return Status;
 	if (Device->DeviceId != FILE_IS_RAW_DEVICE) return _EACCES;
-	Status = ArcCloseDeviceImpl(Device, DeviceId);
-	if (FileId > 1 && UsbLogIsActive()) {
-		UsbLogPrintf("CLOSE file fid=%u st=%u\n", FileId, Status);
-		UsbLogFlush();
-	}
-	return Status;
+	return ArcCloseDeviceImpl(Device, DeviceId);
 }
 
 static PCHAR ArcOpenGetFileName(PCHAR OpenPath) {
@@ -356,10 +340,6 @@ static ARC_STATUS ArcOpen(PCHAR OpenPath, OPEN_MODE OpenMode, PU32LE FileId) {
 	if (*FileName == 0) {
 		// Caller wants the raw device, so give it to them.
 		FileId->v = DeviceId;
-		if (DeviceId > 1 && UsbLogIsActive()) {
-			UsbLogPrintf("OPEN %s m=%u -> 0 fid=%u\n", OpenPath, OpenMode, DeviceId);
-			UsbLogFlush();
-		}
 		return _ESUCCESS;
 	}
 
@@ -391,19 +371,11 @@ static ARC_STATUS ArcOpen(PCHAR OpenPath, OPEN_MODE OpenMode, PU32LE FileId) {
 	if (ARC_FAIL(Status)) {
 		//FsUnmountForDevice(DeviceId);
 		ArcCloseDeviceImpl(Device, DeviceId);
-		if (UsbLogIsActive()) {
-			UsbLogPrintf("OPEN %s m=%u -> err=%u\n", OpenPath, OpenMode, Status);
-			UsbLogFlush();
-		}
 		return Status;
 	}
 	FileEntry->Flags.Open = 1;
 
 	FileId->v = LocalFileId;
-	if (UsbLogIsActive()) {
-		UsbLogPrintf("OPEN %s m=%u -> 0 fid=%u\n", OpenPath, OpenMode, LocalFileId);
-		UsbLogFlush();
-	}
 	return Status;
 }
 

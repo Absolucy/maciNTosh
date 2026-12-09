@@ -25,7 +25,6 @@
 #include <stdio.h>
 #include <unistd.h>
 #include "arc.h"
-#include "probe_blob.h"
 
 #define SDR1_HTABORG_MASK 0xffff0000
 #define SEGR_BASE		0x400		/* segment number range to use, must be synced with crt0.s  */
@@ -263,15 +262,7 @@ dsi_exception(void)
     hash_page(dar, phys, mode);
 #endif
     // map a bat for virt:phys 1:1
-    if (dar < 0x90000000) {
-        // Runs in real mode: the probe blob is read by physical address, and its
-        // entry is a link-time constant, so no global is touched here.
-        if (*(volatile ULONG*)(PB_PHYS + PB_MAGIC) == PB_MAGIC_VALUE) {
-            extern char ProbeExcEntry[], ProbeBlobStart[];
-            ((void (*)(ULONG))(PB_PHYS + (ULONG)ProbeExcEntry - (ULONG)ProbeBlobStart))(0x300);
-        }
-        while (1); // infinite loop for any vaddr outside of the valid range
-    }
+    if (dar < 0x90000000) while (1); // infinite loop for any vaddr outside of the valid range
     map_bat(dar);
 }
 

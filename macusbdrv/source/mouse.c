@@ -19,12 +19,12 @@ static const USHORT sc_UsbToPs2ButtonDown[3] = {
 };
 
 PDEVICE_OBJECT MouDeviceObject = NULL;
+static KSPIN_LOCK s_MouLock;
 static CONNECT_DATA s_ClassConnection;
 static LONG s_EnableCount = 0;
 static MOUSE_INPUT_DATA s_InputData;
-static UCHAR s_OldButtons = 0;
 
-VOID MouReadComplete(const UCHAR *Report, ULONG Length) {
+VOID MouReadComplete(PUCHAR OldButtons, const UCHAR *Report, ULONG Length) {
     PMOUSE_INPUT_DATA inputEnd = &s_InputData + 1;
     UCHAR buttons, buttonsDelta;
     SCHAR dx, dy, wheel;
@@ -33,7 +33,10 @@ VOID MouReadComplete(const UCHAR *Report, ULONG Length) {
     KIRQL oldIrql;
     ULONG elementsRead = 0;
 
-    if (s_EnableCount <= 0 || s_ClassConnection.ClassService == NULL || Length < 3) {
+    if (OldButtons == NULL || Report == NULL || Length < 3) {
+        return;
+    }
+    if (s_EnableCount <= 0 || s_ClassConnection.ClassService == NULL) {
         return;
     }
 
@@ -42,7 +45,9 @@ VOID MouReadComplete(const UCHAR *Report, ULONG Length) {
     dy = (SCHAR)Report[2];
     wheel = (Length >= 4) ? (SCHAR)Report[3] : 0;
 
-    buttonsDelta = (UCHAR)(buttons ^ s_OldButtons);
+    KeAcquireSpinLock(&s_MouLock, &oldIrql);
+
+    buttonsDelta = (UCHAR)(buttons ^ *OldButtons);
     RtlZeroMemory(&s_InputData, sizeof(s_InputData));
 
     for (bit = 0; bit < 3; bit++) {
@@ -55,7 +60,7 @@ VOID MouReadComplete(const UCHAR *Report, ULONG Length) {
             s_InputData.ButtonFlags |= sc_UsbToPs2ButtonUp[bit];
         }
     }
-    s_OldButtons = buttons;
+    *OldButtons = buttons;
 
     s_InputData.LastX = (LONG)dx;
     s_InputData.LastY = (LONG)dy;
@@ -64,24 +69,22 @@ VOID MouReadComplete(const UCHAR *Report, ULONG Length) {
         s_InputData.ButtonData = (USHORT)(SHORT)((LONG)wheel * 120);
     }
 
-    if (s_InputData.ButtonFlags == 0 && s_InputData.LastX == 0 && s_InputData.LastY == 0) {
-        return;
+    if (s_InputData.ButtonFlags != 0 || s_InputData.LastX != 0 || s_InputData.LastY != 0) {
+        onMouseInput = (PSERVICE_CALLBACK_ROUTINE)s_ClassConnection.ClassService;
+        onMouseInput(
+            s_ClassConnection.ClassDeviceObject,
+            &s_InputData,
+            inputEnd,
+            &elementsRead
+            );
     }
 
-    onMouseInput = (PSERVICE_CALLBACK_ROUTINE)s_ClassConnection.ClassService;
-    KeRaiseIrql(DISPATCH_LEVEL, &oldIrql);
-    onMouseInput(
-        s_ClassConnection.ClassDeviceObject,
-        &s_InputData,
-        inputEnd,
-        &elementsRead
-        );
-    KeLowerIrql(oldIrql);
+    KeReleaseSpinLock(&s_MouLock, oldIrql);
 }
 
-VOID MouReleaseAll(VOID) {
+VOID MouReleaseAll(PUCHAR OldButtons) {
     UCHAR empty[4] = { 0, 0, 0, 0 };
-    MouReadComplete(empty, sizeof(empty));
+    MouReadComplete(OldButtons, empty, sizeof(empty));
 }
 
 static NTSTATUS MoupIoctl(PDEVICE_OBJECT Device, PIRP Irp) {
@@ -161,9 +164,9 @@ NTSTATUS MouInit(PDRIVER_OBJECT Driver, PUNICODE_STRING RegistryPath) {
         return STATUS_SHARING_VIOLATION;
     }
 
+    KeInitializeSpinLock(&s_MouLock);
     RtlZeroMemory(&s_ClassConnection, sizeof(s_ClassConnection));
     RtlZeroMemory(&s_InputData, sizeof(s_InputData));
-    s_OldButtons = 0;
 
     for (i = 0; i < POINTER_PORTS_MAXIMUM; i++) {
         CHAR ntName[64];

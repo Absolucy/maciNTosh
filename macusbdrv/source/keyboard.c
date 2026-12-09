@@ -117,8 +117,8 @@ static const ULONG sc_UsbToPs2VenTable[] = {
 };
 
 PDEVICE_OBJECT KbdDeviceObject = NULL;
+static KSPIN_LOCK s_KbdLock;
 static CONNECT_DATA s_ClassConnection;
-static USB_KBD_REPORT s_OldReport;
 static ULONG s_ModifierState = 0;
 static KEYBOARD_INPUT_DATA s_InputData;
 static KEYBOARD_SCAN_STATE s_ScanState = ScanNormal;
@@ -127,6 +127,7 @@ static LONG s_EnableCount = 0;
 static volatile BOOLEAN s_LedDirty = FALSE;
 static volatile UCHAR s_PendingLeds = 0;
 
+// Caller must hold s_KbdLock (already at DISPATCH_LEVEL).
 static VOID KbdpSendToClass(const UCHAR *Ps2ScanCodes, ULONG Length) {
     PKEYBOARD_INPUT_DATA inputEnd = &s_InputData + 1;
     ULONG index;
@@ -162,17 +163,14 @@ static VOID KbdpSendToClass(const UCHAR *Ps2ScanCodes, ULONG Length) {
         if (s_EnableCount > 0 && s_ClassConnection.ClassService != NULL) {
             PSERVICE_CALLBACK_ROUTINE onKbdInput =
                 (PSERVICE_CALLBACK_ROUTINE)s_ClassConnection.ClassService;
-            KIRQL oldIrql;
             ULONG elementsRead = 0;
 
-            KeRaiseIrql(DISPATCH_LEVEL, &oldIrql);
             onKbdInput(
                 s_ClassConnection.ClassDeviceObject,
                 &s_InputData,
                 inputEnd,
                 &elementsRead
                 );
-            KeLowerIrql(oldIrql);
         }
         s_InputData.Flags = 0;
     }
@@ -285,13 +283,17 @@ static VOID KbdpUsbToPs2(const UCHAR *Buffer, ULONG Length, UCHAR ModifiersChang
     }
 }
 
-VOID KbdReadComplete(const USB_KBD_REPORT *Report) {
+VOID KbdReadComplete(PUSB_KBD_REPORT OldReport, const USB_KBD_REPORT *Report) {
     BOOLEAN reportIsDifferent = FALSE;
     UCHAR modifiersDown = 0, modifiersUp = 0;
     UCHAR keysDown[6], keysUp[6];
     UCHAR indexDown = 0, indexUp = 0;
     UCHAR i, j;
+    KIRQL oldIrql;
 
+    if (OldReport == NULL || Report == NULL) {
+        return;
+    }
     if (s_EnableCount <= 0 || s_ClassConnection.ClassService == NULL) {
         return;
     }
@@ -299,25 +301,22 @@ VOID KbdReadComplete(const USB_KBD_REPORT *Report) {
         return;
     }
 
-    if (Report->Modifiers != s_OldReport.Modifiers) {
+    KeAcquireSpinLock(&s_KbdLock, &oldIrql);
+
+    if (Report->Modifiers != OldReport->Modifiers) {
         reportIsDifferent = TRUE;
-        modifiersDown = (UCHAR)(Report->Modifiers & ~s_OldReport.Modifiers);
-        modifiersUp = (UCHAR)(~Report->Modifiers & s_OldReport.Modifiers);
+        modifiersDown = (UCHAR)(Report->Modifiers & ~OldReport->Modifiers);
+        modifiersUp = (UCHAR)(~Report->Modifiers & OldReport->Modifiers);
     }
 
+    // Boot keyboards do not always left-pack KeyCode[6], so scan all 6 slots.
     for (i = 0; i < 6; i++) {
-        UCHAR oldKey = s_OldReport.KeyCode[i];
+        UCHAR oldKey = OldReport->KeyCode[i];
         BOOLEAN inNew = FALSE;
-        if (oldKey == 0) {
-            break;
-        }
         if (oldKey < 0x04) {
             continue;
         }
         for (j = 0; j < 6; j++) {
-            if (Report->KeyCode[j] == 0) {
-                break;
-            }
             if (Report->KeyCode[j] == oldKey) {
                 inNew = TRUE;
                 break;
@@ -332,17 +331,11 @@ VOID KbdReadComplete(const USB_KBD_REPORT *Report) {
     for (i = 0; i < 6; i++) {
         UCHAR newKey = Report->KeyCode[i];
         BOOLEAN inOld = FALSE;
-        if (newKey == 0) {
-            break;
-        }
         if (newKey < 0x04) {
             continue;
         }
         for (j = 0; j < 6; j++) {
-            if (s_OldReport.KeyCode[j] == 0) {
-                break;
-            }
-            if (s_OldReport.KeyCode[j] == newKey) {
+            if (OldReport->KeyCode[j] == newKey) {
                 inOld = TRUE;
                 break;
             }
@@ -353,19 +346,19 @@ VOID KbdReadComplete(const USB_KBD_REPORT *Report) {
         }
     }
 
-    if (!reportIsDifferent) {
-        return;
+    if (reportIsDifferent) {
+        KbdpUsbToPs2(keysUp, indexUp, modifiersUp, CONVERT_TYPE_KEY_UP);
+        KbdpUsbToPs2(keysDown, indexDown, modifiersDown, CONVERT_TYPE_KEY_DOWN);
+        RtlCopyMemory(OldReport, Report, sizeof(*OldReport));
     }
 
-    KbdpUsbToPs2(keysUp, indexUp, modifiersUp, CONVERT_TYPE_KEY_UP);
-    KbdpUsbToPs2(keysDown, indexDown, modifiersDown, CONVERT_TYPE_KEY_DOWN);
-    RtlCopyMemory(&s_OldReport, Report, sizeof(s_OldReport));
+    KeReleaseSpinLock(&s_KbdLock, oldIrql);
 }
 
-VOID KbdReleaseAll(VOID) {
+VOID KbdReleaseAll(PUSB_KBD_REPORT OldReport) {
     USB_KBD_REPORT empty;
     RtlZeroMemory(&empty, sizeof(empty));
-    KbdReadComplete(&empty);
+    KbdReadComplete(OldReport, &empty);
 }
 
 BOOLEAN KbdConsumePendingLeds(PUCHAR LedsOut) {
@@ -506,8 +499,8 @@ NTSTATUS KbdInit(PDRIVER_OBJECT Driver, PUNICODE_STRING RegistryPath) {
         return STATUS_SHARING_VIOLATION;
     }
 
+    KeInitializeSpinLock(&s_KbdLock);
     RtlZeroMemory(&s_ClassConnection, sizeof(s_ClassConnection));
-    RtlZeroMemory(&s_OldReport, sizeof(s_OldReport));
     RtlZeroMemory(&s_InputData, sizeof(s_InputData));
     RtlZeroMemory(&s_Indicators, sizeof(s_Indicators));
 

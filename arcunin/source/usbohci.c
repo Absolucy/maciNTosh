@@ -39,7 +39,6 @@
 #include "usb.h"
 #include "usbohci_private.h"
 #include "usbohci.h"
-#include "usblog.h"
 #include "usbheap.h"
 
 #define printk(...)
@@ -467,15 +466,8 @@ wait_for_ed(usbdev_t* dev, ed_t* head, int pages)
 	int failed = (timed_out || (hp & 1) || ((ist & UnrecoverableError) != 0) ||
 		((hp & ~3) != tp && td_cc != 0 && td_cc != 9));
 	if (failed) {
-		static int s_errPrints = 0;
-		UsbLogPrintf("OHCI_ERR d=%u cfg=%08x hp=%08x tp=%08x cc=%u cbp=%08x be=%08x ist=%08x to=%d\n",
-			dev->address, __le32_to_cpu(head->config), hp, tp, td_cc, done_cbp, done_be, ist, timed_out);
-		if (s_errPrints < 8) {
-			s_errPrints++;
-			printf("[USB] d=%u cc=%u ist=%x to=%d\r\n",
-				dev->address, td_cc, ist, timed_out);
-			mdelay(1000);
-		}
+		usb_debug("OHCI error d=%u hp=%08x tp=%08x cc=%u cbp=%08x be=%08x ist=%08x to=%d\n",
+			dev->address, hp, tp, td_cc, done_cbp, done_be, ist, timed_out);
 		return 1;
 	}
 	return 0;

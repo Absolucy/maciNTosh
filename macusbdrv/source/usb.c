@@ -278,7 +278,6 @@ static VOID UsbHidOnReport(PVOID Context, const UCHAR *Data, ULONG Length) {
         ULONG copyLen = (Length < sizeof(rep)) ? Length : sizeof(rep);
         RtlZeroMemory(&rep, sizeof(rep));
         RtlCopyMemory(&rep, Data, copyLen);
-        RtlCopyMemory(hid->LastReport, &rep, sizeof(rep));
 
         if (hid->ReportCount <= 5) {
             DbgPrint(
@@ -290,11 +289,8 @@ static VOID UsbHidOnReport(PVOID Context, const UCHAR *Data, ULONG Length) {
                 rep.KeyCode[3], rep.KeyCode[4], rep.KeyCode[5]
                 );
         }
-        KbdReadComplete(&rep);
+        KbdReadComplete((PUSB_KBD_REPORT)hid->LastReport, &rep);
     } else if (hid->Kind == UsbHidMouse) {
-        ULONG copyLen = (Length < 8) ? Length : 8;
-        RtlCopyMemory(hid->LastReport, Data, copyLen);
-
         if (hid->ReportCount <= 5) {
             UCHAR btn = (Length >= 1) ? Data[0] : 0;
             SCHAR dx = (Length >= 2) ? (SCHAR)Data[1] : 0;
@@ -307,7 +303,7 @@ static VOID UsbHidOnReport(PVOID Context, const UCHAR *Data, ULONG Length) {
                 btn, (LONG)dx, (LONG)dy, (LONG)dz
                 );
         }
-        MouReadComplete(Data, Length);
+        MouReadComplete(&hid->LastReport[0], Data, Length);
     }
 }
 
@@ -485,8 +481,8 @@ static VOID UsbParseConfigAndBind(PUSB_DEVICE Dev, const UCHAR *CfgBuf, ULONG Cf
                     }
 
                     reqLen = (curKind == UsbHidKeyboard) ? 8u : (ULONG)hid->MaxPacketSize;
-                    if (reqLen > 8u) {
-                        reqLen = 8u;
+                    if (reqLen > DMA_INTR_BUF_SIZE) {
+                        reqLen = DMA_INTR_BUF_SIZE;
                     }
 
                     slot = OhciOpenIntrEndpoint(
@@ -740,14 +736,14 @@ VOID UsbDetachDevice(POHCI_CONTROLLER Hc, UCHAR DevAddr) {
     UsbMsDetachDevice(dev);
 
     for (i = 0; i < dev->NumHidInterfaces; i++) {
-        if (dev->HidInterfaces[i].Kind == UsbHidKeyboard) {
-            KbdReleaseAll();
-        } else if (dev->HidInterfaces[i].Kind == UsbHidMouse) {
-            MouReleaseAll();
-        }
         if (dev->HidInterfaces[i].IntrSlot >= 0) {
             OhciCloseIntrEndpoint(Hc, dev->HidInterfaces[i].IntrSlot);
             dev->HidInterfaces[i].IntrSlot = -1;
+        }
+        if (dev->HidInterfaces[i].Kind == UsbHidKeyboard) {
+            KbdReleaseAll((PUSB_KBD_REPORT)dev->HidInterfaces[i].LastReport);
+        } else if (dev->HidInterfaces[i].Kind == UsbHidMouse) {
+            MouReleaseAll(&dev->HidInterfaces[i].LastReport[0]);
         }
     }
 
@@ -760,12 +756,13 @@ VOID UsbRecoverStalledEndpoints(POHCI_CONTROLLER Hc) {
     for (s = 0; s < OHCI_MAX_INTR_SLOTS; s++) {
         POHCI_INTR_SLOT slot = &Hc->IntrSlots[s];
         PUSB_DEVICE dev;
-        NTSTATUS st;
+        UCHAR errCc;
 
-        if (!slot->InUse || !slot->NeedsStallClear) {
+        if (!slot->InUse || !slot->NeedsRecovery) {
             continue;
         }
-        slot->NeedsStallClear = FALSE;
+        slot->NeedsRecovery = FALSE;
+        errCc = slot->LastErrorCc;
         if (slot->StallRetries >= 8u) {
             continue;
         }
@@ -776,10 +773,20 @@ VOID UsbRecoverStalledEndpoints(POHCI_CONTROLLER Hc) {
             continue;
         }
 
-        st = UsbClearEndpointHalt(dev, (UCHAR)(0x80u | slot->Endpoint));
-        OhciClearIntrHalt(Hc, (LONG)s);
-        DbgPrint("[macusb] OHCI#%u cleared stall on dev %u ep 0x%02x (try %u, status=%08x)\n",
-            Hc->Index, slot->DevAddr, 0x80u | slot->Endpoint, slot->StallRetries, st);
+        if (errCc == OHCI_TD_CC_STALL) {
+            NTSTATUS st = UsbClearEndpointHalt(dev, (UCHAR)(0x80u | slot->Endpoint));
+            if (NT_SUCCESS(st)) {
+                OhciClearIntrHalt(Hc, (LONG)s, TRUE);
+            }
+            DbgPrint("[macusb] OHCI#%u cleared stall on dev %u ep 0x%02x (try %u, status=%08x)\n",
+                Hc->Index, slot->DevAddr, 0x80u | slot->Endpoint, slot->StallRetries, st);
+        } else {
+            // Transient bus/CRC/toggle error: clear ED HALT without resetting data toggle
+            // or blocking the poll thread on a 1s control timeout if the device was unplugged.
+            OhciClearIntrHalt(Hc, (LONG)s, FALSE);
+            DbgPrint("[macusb] OHCI#%u unhalted dev %u ep 0x%02x after CC=%u (try %u)\n",
+                Hc->Index, slot->DevAddr, 0x80u | slot->Endpoint, errCc, slot->StallRetries);
+        }
     }
 }
 

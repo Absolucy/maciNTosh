@@ -97,14 +97,16 @@ static VOID MacUsbPollThread(PVOID Context) {
                 UsbSetAllKeyboardLeds(hc, pendingLeds);
             }
 
-            if ((tick % 20u) == 0) {
+            if ((tick % 100u) == 0) {
                 OhciCheckHealth(hc);
                 OhciScanRootHub(hc, FALSE);
+            }
+            if ((tick % 200u) == 100u) {
                 UsbPollHubs(hc);
             }
         }
         tick++;
-        OhciSleepMs(10);
+        OhciSleepMs(5);
     }
 
     DbgPrint("[macusb] polling thread exiting\n");

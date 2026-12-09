@@ -22,11 +22,8 @@
 #include "pxi.h"
 #include "timer.h"
 #include "usbheap.h"
-#include "usblog.h"
-#include "processor.h"
 
 ULONG s_MacIoStart;
-static HW_DESCRIPTION s_HwDesc;
 
 void ArcFwSetup(void);
 
@@ -219,10 +216,6 @@ static void PrintDevices(ULONG DiskCount, ULONG CdromCount) {
 	// then syspart
 	PCHAR SysPart = s_BootEntries.SystemPartition;
 	if (SysPart[0] != 0) printf(" System partition: %s\r\n", SysPart);
-	printf(" RAM:%uMB PVR:%08x Log:%s\r\n",
-		s_HwDesc.MemoryLength / (1024 * 1024),
-		mfpvr(),
-		UsbLogIsActive() ? "USB@820000" : "OFF");
 }
 
 static bool s_RamdiskLoaded = false;
@@ -289,24 +282,6 @@ static void ArcMain() {
 	ArcIoInit();
 	ArcDiskInit();
 	ArcTimeInit();
-
-	if (UsbLogIsActive()) {
-		UsbLogPrintf("HW RAM=%uMB (%08x) PVR=%08x HID0=%08x\n",
-			s_HwDesc.MemoryLength / (1024 * 1024), s_HwDesc.MemoryLength, mfpvr(), mfhid0());
-		UsbLogPrintf("HW FB=%08x %ux%u stride=%u flags=%08x dec=%u\n",
-			s_HwDesc.FrameBufferBase, s_HwDesc.FrameBufferWidth, s_HwDesc.FrameBufferHeight,
-			s_HwDesc.FrameBufferStride, s_HwDesc.MrFlags, s_HwDesc.DecrementerFrequency);
-		UsbLogPrintf("HW MACIO=%08x OHCI=%08x,%08x ATA6=%08x,%08x\n",
-			s_HwDesc.MacIoStart, s_HwDesc.UsbOhciStart[0], s_HwDesc.UsbOhciStart[1],
-			s_HwDesc.MioAta6Start[0], s_HwDesc.MioAta6Start[1]);
-		PMEMORY_DESCRIPTOR Md = Api->MemoryRoutine(NULL);
-		int idx = 0;
-		while (Md != NULL) {
-			UsbLogPrintf("MEM[%d] base=%08x pages=%08x type=%u\n", idx++, Md->BasePage, Md->PageCount, Md->MemoryType);
-			Md = Api->MemoryRoutine(Md);
-		}
-		UsbLogFlush();
-	}
 
 	// Load environment from HD if possible.
 	ArcEnvLoad();
@@ -693,8 +668,6 @@ static void ArcMain() {
 		}
 
 		// Run the executable.
-		UsbLogPrintf("EXEC %s\n", PathName);
-		UsbLogFlush();
 		ArcClearScreen();
 		ARC_STATUS Status = Api->ExecuteRoutine(PathName, ArgCount, LoadArgv, LoadEnvp);
 
@@ -748,7 +721,6 @@ void ARC_NORETURN FwMain(PHW_DESCRIPTION Desc) {
 	// Copy HW_DESCRIPTION down to stack to avoid it from potentially getting overwritten by init code.
 	HW_DESCRIPTION StackDesc;
 	memcpy(&StackDesc, Desc, sizeof(StackDesc));
-	memcpy(&s_HwDesc, Desc, sizeof(s_HwDesc));
 	Desc = &StackDesc;
 
 	// Initialise the console. We know where it is. Just convert it from physical address to our BAT mapping.

@@ -1,5 +1,4 @@
 // Mac99 OHCI PCI discovery, MMIO bring-up, DMA management, and polled transfers.
-#include <stdarg.h>
 #include <stdio.h>
 #include "ohci.h"
 #include "usb.h"
@@ -7,64 +6,77 @@
 NTSYSAPI VOID NTAPI HalDisplayString(PUCHAR String);
 
 static BOOLEAN g_BootLogEnabled = FALSE;
+static LONG g_BusLittleEndian = -1;
 
 VOID OhciSetBootLog(BOOLEAN Enabled) {
     g_BootLogEnabled = Enabled;
 }
 
-VOID OhciBootLog(const CHAR *Fmt, ...) {
-    CHAR buf[192];
-    va_list ap;
-    va_start(ap, Fmt);
-    _vsnprintf(buf, sizeof(buf) - 1, Fmt, ap);
-    va_end(ap);
-    buf[sizeof(buf) - 1] = '\0';
-    DbgPrint("%s", buf);
+VOID OhciBootLogStr(const CHAR *Msg) {
+    DbgPrint("%s", Msg);
     if (g_BootLogEnabled) {
-        HalDisplayString((PUCHAR)buf);
+        HalDisplayString((PUCHAR)Msg);
     }
 }
 
 // Check IBAT3L bit 0 (set by halunin.dll on Uni-North big-endian bus systems;
-// clear on little-endian host bridges like Grackle/Bandit).
+// clear on little-endian host bridges like Grackle/Bandit). Cached after first read.
 BOOLEAN OhciBusIsLittleEndian(VOID) {
-    ULONG ibat3l;
-    __asm__ __volatile__("mfspr %0, 535" : "=r"(ibat3l));
-    return (BOOLEAN)((ibat3l & 1u) == 0);
+    if (g_BusLittleEndian < 0) {
+        ULONG ibat3l;
+        __asm__ __volatile__("mfspr %0, 535" : "=r"(ibat3l));
+        g_BusLittleEndian = ((ibat3l & 1u) == 0) ? 1 : 0;
+    }
+    return (BOOLEAN)(g_BusLittleEndian != 0);
 }
 
 ULONG OhciRead32(PVOID Base, ULONG Offset) {
     ULONG addr = (ULONG)Base + Offset;
     ULONG val;
     if (OhciBusIsLittleEndian()) {
-        __asm__ __volatile__("lwz %0, 0(%1) ; sync" : "=r"(val) : "b"(addr));
+        __asm__ __volatile__("lwz %0, 0(%1) ; sync" : "=r"(val) : "b"(addr) : "memory");
         return val;
     }
     addr ^= 4u;
-    __asm__ __volatile__("lwbrx %0, 0, %1 ; sync" : "=r"(val) : "r"(addr));
+    __asm__ __volatile__("lwbrx %0, 0, %1 ; sync" : "=r"(val) : "r"(addr) : "memory");
     return val;
 }
 
 VOID OhciWrite32(PVOID Base, ULONG Offset, ULONG Value) {
     ULONG addr = (ULONG)Base + Offset;
     if (OhciBusIsLittleEndian()) {
-        __asm__ __volatile__("stw %0, 0(%1) ; eieio" : : "r"(Value), "b"(addr));
+        __asm__ __volatile__("stw %0, 0(%1) ; eieio" : : "r"(Value), "b"(addr) : "memory");
         return;
     }
     addr ^= 4u;
-    __asm__ __volatile__("stwbrx %0, 0, %1 ; eieio" : : "r"(Value), "r"(addr));
+    __asm__ __volatile__("stwbrx %0, 0, %1 ; eieio" : : "r"(Value), "r"(addr) : "memory");
 }
 
 VOID OhciDmaWriteBytes(PVOID DmaBase, ULONG Offset, const VOID *Src, ULONG Length) {
     const UCHAR *s = (const UCHAR *)Src;
     ULONG base = (ULONG)DmaBase + Offset;
-    ULONG i;
+    ULONG i = 0;
+
     if (OhciBusIsLittleEndian()) {
-        for (i = 0; i < Length; i++) {
+        if ((((ULONG)s | base) & 3u) == 0) {
+            for (; i + 4u <= Length; i += 4u) {
+                ULONG w = *(const ULONG *)(s + i);
+                ULONG addr = base + i;
+                __asm__ __volatile__("stw %0, 0(%1)" : : "r"(w), "b"(addr));
+            }
+        }
+        for (; i < Length; i++) {
             *(volatile UCHAR *)(base + i) = s[i];
         }
     } else {
-        for (i = 0; i < Length; i++) {
+        if ((((ULONG)s | base) & 3u) == 0) {
+            for (; i + 4u <= Length; i += 4u) {
+                ULONG w = *(const ULONG *)(s + i);
+                ULONG addr = (base + i) ^ 4u;
+                __asm__ __volatile__("stwbrx %0, 0, %1" : : "r"(w), "r"(addr));
+            }
+        }
+        for (; i < Length; i++) {
             ULONG addr = (base + i) ^ 7u;
             UCHAR b = s[i];
             __asm__ __volatile__("stb %0, 0(%1)" : : "r"(b), "b"(addr));
@@ -76,14 +88,31 @@ VOID OhciDmaWriteBytes(PVOID DmaBase, ULONG Offset, const VOID *Src, ULONG Lengt
 VOID OhciDmaReadBytes(PVOID Dst, PVOID DmaBase, ULONG Offset, ULONG Length) {
     UCHAR *d = (UCHAR *)Dst;
     ULONG base = (ULONG)DmaBase + Offset;
-    ULONG i;
+    ULONG i = 0;
+
     __asm__ __volatile__("sync" ::: "memory");
     if (OhciBusIsLittleEndian()) {
-        for (i = 0; i < Length; i++) {
+        if ((((ULONG)d | base) & 3u) == 0) {
+            for (; i + 4u <= Length; i += 4u) {
+                ULONG w;
+                ULONG addr = base + i;
+                __asm__ __volatile__("lwz %0, 0(%1)" : "=r"(w) : "b"(addr));
+                *(ULONG *)(d + i) = w;
+            }
+        }
+        for (; i < Length; i++) {
             d[i] = *(volatile UCHAR *)(base + i);
         }
     } else {
-        for (i = 0; i < Length; i++) {
+        if ((((ULONG)d | base) & 3u) == 0) {
+            for (; i + 4u <= Length; i += 4u) {
+                ULONG w;
+                ULONG addr = (base + i) ^ 4u;
+                __asm__ __volatile__("lwbrx %0, 0, %1" : "=r"(w) : "r"(addr));
+                *(ULONG *)(d + i) = w;
+            }
+        }
+        for (; i < Length; i++) {
             ULONG addr = (base + i) ^ 7u;
             d[i] = *(volatile UCHAR *)addr;
         }
@@ -91,13 +120,29 @@ VOID OhciDmaReadBytes(PVOID Dst, PVOID DmaBase, ULONG Offset, ULONG Length) {
 }
 
 VOID OhciDmaZero(PVOID DmaBase, ULONG Offset, ULONG Length) {
-    ULONG i;
-    for (i = 0; i + 4u <= Length; i += 4u) {
-        OhciWrite32(DmaBase, Offset + i, 0);
+    ULONG base = (ULONG)DmaBase + Offset;
+    ULONG i = 0;
+    BOOLEAN le = OhciBusIsLittleEndian();
+
+    if ((base & 3u) == 0) {
+        ULONG zero = 0;
+        if (le) {
+            for (; i + 4u <= Length; i += 4u) {
+                ULONG addr = base + i;
+                __asm__ __volatile__("stw %0, 0(%1)" : : "r"(zero), "b"(addr));
+            }
+        } else {
+            for (; i + 4u <= Length; i += 4u) {
+                ULONG addr = (base + i) ^ 4u;
+                __asm__ __volatile__("stwbrx %0, 0, %1" : : "r"(zero), "r"(addr));
+            }
+        }
     }
     if (i < Length) {
-        UCHAR zero[4] = { 0, 0, 0, 0 };
-        OhciDmaWriteBytes(DmaBase, Offset + i, zero, Length - i);
+        UCHAR z[4] = { 0, 0, 0, 0 };
+        OhciDmaWriteBytes(DmaBase, Offset + i, z, Length - i);
+    } else {
+        __asm__ __volatile__("eieio" ::: "memory");
     }
 }
 
@@ -368,6 +413,12 @@ NTSTATUS OhciInitController(POHCI_CONTROLLER Hc) {
     }
     if ((OhciRead32(Hc->MmioBase, OHCI_REG_CMD_STATUS) & OHCI_CMD_HCR) != 0) {
         DbgPrint("[macusb] OHCI#%u HostControllerReset timed out!\n", Hc->Index);
+        MmFreeNonCachedMemory(Hc->BulkBufVirt, PAGE_SIZE);
+        Hc->BulkBufVirt = NULL;
+        Hc->BulkBufPhys = 0;
+        MmFreeNonCachedMemory(Hc->DmaVirt, PAGE_SIZE);
+        Hc->DmaVirt = NULL;
+        Hc->DmaPhys = 0;
         return STATUS_IO_TIMEOUT;
     }
 
@@ -480,6 +531,27 @@ VOID OhciShutdownController(POHCI_CONTROLLER Hc) {
 }
 
 static VOID OhciDrainDoneQueueLocked(POHCI_CONTROLLER Hc);
+
+// Wait for Start-of-Frame so the HC drops any cached ED pointer, and drain
+// HcDoneHead/HccaDoneHead completely before static Control/Bulk TDs are reused.
+static VOID OhciWaitSofAndDrainLocked(POHCI_CONTROLLER Hc) {
+    ULONG pass;
+    for (pass = 0; pass < 3u; pass++) {
+        ULONG wait;
+        OhciWrite32(Hc->MmioBase, OHCI_REG_INTR_STATUS, OHCI_INTR_SF);
+        for (wait = 0; wait < 40u; wait++) {
+            if ((OhciRead32(Hc->MmioBase, OHCI_REG_INTR_STATUS) & OHCI_INTR_SF) != 0) {
+                break;
+            }
+            KeStallExecutionProcessor(50);
+        }
+        OhciDrainDoneQueueLocked(Hc);
+        if (OhciRead32(Hc->MmioBase, OHCI_REG_DONE_HEAD) == 0 &&
+            (OhciRead32(Hc->MmioBase, OHCI_REG_INTR_STATUS) & OHCI_INTR_WDH) == 0) {
+            break;
+        }
+    }
+}
 
 NTSTATUS OhciControlTransfer(
     POHCI_CONTROLLER Hc,
@@ -607,15 +679,12 @@ NTSTATUS OhciControlTransfer(
         }
     }
 
-    // Stop control list before inspecting/reusing the static control ED/TDs.
+    // Stop control list and wait for SOF + full DoneHead drain before reusing static TDs.
     ctrl = OhciRead32(Hc->MmioBase, OHCI_REG_CONTROL);
     OhciWrite32(Hc->MmioBase, OHCI_REG_CONTROL, ctrl & ~OHCI_CTRL_CLE);
-    KeStallExecutionProcessor(200);
+    OhciWaitSofAndDrainLocked(Hc);
     OhciWrite32(Hc->MmioBase, OHCI_REG_CONTROL_HEAD_ED, 0);
     OhciWrite32(Hc->MmioBase, OHCI_REG_CONTROL_CURRENT_ED, 0);
-
-    // Drain done queue (preserves any completed interrupt TDs too).
-    OhciDrainDoneQueueLocked(Hc);
 
     headP = OhciRead32(Hc->DmaVirt, DMA_OFF_CTRL_ED + OHCI_ED_HEADP);
     if ((headP & OHCI_ED_HEADP_HALTED) != 0) {
@@ -772,11 +841,9 @@ NTSTATUS OhciBulkTransfer(
 
         ctrl = OhciRead32(Hc->MmioBase, OHCI_REG_CONTROL);
         OhciWrite32(Hc->MmioBase, OHCI_REG_CONTROL, ctrl & ~OHCI_CTRL_BLE);
-        KeStallExecutionProcessor(200);
+        OhciWaitSofAndDrainLocked(Hc);
         OhciWrite32(Hc->MmioBase, OHCI_REG_BULK_HEAD_ED, 0);
         OhciWrite32(Hc->MmioBase, OHCI_REG_BULK_CURRENT_ED, 0);
-
-        OhciDrainDoneQueueLocked(Hc);
 
         headP = OhciRead32(Hc->DmaVirt, DMA_OFF_BULK_ED + OHCI_ED_HEADP);
         if (DataToggle != NULL) {
@@ -890,9 +957,9 @@ static VOID OhciRebuildPeriodicChain(POHCI_CONTROLLER Hc) {
         }
     }
 
-    // Install into every 8th HCCA slot (~8 ms polling interval).
+    // Install into every 4th HCCA slot (~4 ms polling interval for smooth mouse tracking).
     for (i = 0; i < 32; i++) {
-        ULONG entry = ((i & 7u) == 0) ? headPhys : OhciDmaPhysAt(Hc, DMA_OFF_PERIODIC_DUMMY_ED);
+        ULONG entry = ((i & 3u) == 0) ? headPhys : OhciDmaPhysAt(Hc, DMA_OFF_PERIODIC_DUMMY_ED);
         OhciWrite32(Hc->DmaVirt, DMA_OFF_HCCA + OHCI_HCCA_INTR_TABLE(i), entry);
     }
 }
@@ -913,6 +980,8 @@ LONG OhciOpenIntrEndpoint(
     ULONG slotOff, edOff, dummyOff;
     POHCI_INTR_SLOT slot;
 
+    KeWaitForSingleObject(&Hc->IoMutex, Executive, KernelMode, FALSE, NULL);
+
     for (i = 0; i < OHCI_MAX_INTR_SLOTS; i++) {
         if (!Hc->IntrSlots[i].InUse) {
             slotIdx = (LONG)i;
@@ -920,6 +989,7 @@ LONG OhciOpenIntrEndpoint(
         }
     }
     if (slotIdx < 0) {
+        KeReleaseMutex(&Hc->IoMutex, FALSE);
         DbgPrint("[macusb] OHCI#%u no free interrupt endpoint slots\n", Hc->Index);
         return -1;
     }
@@ -971,6 +1041,7 @@ LONG OhciOpenIntrEndpoint(
 
     OhciRebuildPeriodicChain(Hc);
     Hc->ActiveIntrMask |= (1u << (ULONG)slotIdx);
+    KeReleaseMutex(&Hc->IoMutex, FALSE);
 
     DbgPrint("[macusb] OHCI#%u opened intr slot %d: dev=%u ep=%u IN mps=%u req=%u %s\n",
         Hc->Index, slotIdx, DevAddr, Endpoint & 0x0Fu, MaxPacketSize, RequestLen,
@@ -983,7 +1054,10 @@ VOID OhciCloseIntrEndpoint(POHCI_CONTROLLER Hc, LONG SlotIndex) {
     if (SlotIndex < 0 || SlotIndex >= OHCI_MAX_INTR_SLOTS) {
         return;
     }
+
+    KeWaitForSingleObject(&Hc->IoMutex, Executive, KernelMode, FALSE, NULL);
     if (!Hc->IntrSlots[SlotIndex].InUse) {
+        KeReleaseMutex(&Hc->IoMutex, FALSE);
         return;
     }
 
@@ -992,46 +1066,59 @@ VOID OhciCloseIntrEndpoint(POHCI_CONTROLLER Hc, LONG SlotIndex) {
         OhciRead32(Hc->DmaVirt, edOff + OHCI_ED_FLAGS) | OHCI_ED_SKIP);
 
     Hc->IntrSlots[SlotIndex].InUse = FALSE;
+    Hc->IntrSlots[SlotIndex].Callback = NULL;
+    Hc->IntrSlots[SlotIndex].CallbackContext = NULL;
     Hc->ActiveIntrMask &= ~(1u << (ULONG)SlotIndex);
     OhciRebuildPeriodicChain(Hc);
-    OhciSleepMs(2);
-    OhciDrainDoneQueue(Hc);
+    OhciWaitSofAndDrainLocked(Hc);
+    KeReleaseMutex(&Hc->IoMutex, FALSE);
 }
 
-VOID OhciClearIntrHalt(POHCI_CONTROLLER Hc, LONG SlotIndex) {
-    ULONG edOff, headP;
+VOID OhciClearIntrHalt(POHCI_CONTROLLER Hc, LONG SlotIndex, BOOLEAN ResetToggle) {
+    ULONG edOff, headP, clearMask;
     if (SlotIndex < 0 || SlotIndex >= OHCI_MAX_INTR_SLOTS) {
         return;
     }
+
+    KeWaitForSingleObject(&Hc->IoMutex, Executive, KernelMode, FALSE, NULL);
     if (!Hc->IntrSlots[SlotIndex].InUse) {
+        KeReleaseMutex(&Hc->IoMutex, FALSE);
         return;
     }
 
     edOff = OhciSlotOffset((ULONG)SlotIndex) + DMA_INTR_OFF_ED;
     headP = OhciRead32(Hc->DmaVirt, edOff + OHCI_ED_HEADP);
-    OhciWrite32(Hc->DmaVirt, edOff + OHCI_ED_HEADP,
-        headP & ~(OHCI_ED_HEADP_HALTED | OHCI_ED_HEADP_TOGGLE));
+    clearMask = OHCI_ED_HEADP_HALTED | (ResetToggle ? OHCI_ED_HEADP_TOGGLE : 0u);
+    OhciWrite32(Hc->DmaVirt, edOff + OHCI_ED_HEADP, headP & ~clearMask);
+    KeReleaseMutex(&Hc->IoMutex, FALSE);
 }
 
 VOID OhciCheckHealth(POHCI_CONTROLLER Hc) {
-    ULONG intrStatus = OhciRead32(Hc->MmioBase, OHCI_REG_INTR_STATUS);
-    BOOLEAN ue = (BOOLEAN)((intrStatus & OHCI_INTR_UE) != 0);
+    ULONG intrStatus;
+    BOOLEAN ue;
     BOOLEAN hccaStalled = FALSE;
     ULONG hwFrame = 0, hccaFrame = 0;
 
+    KeWaitForSingleObject(&Hc->IoMutex, Executive, KernelMode, FALSE, NULL);
+
+    intrStatus = OhciRead32(Hc->MmioBase, OHCI_REG_INTR_STATUS);
+    ue = (BOOLEAN)((intrStatus & OHCI_INTR_UE) != 0);
+
     if ((Hc->Errata & OHCI_ERRATA_HCCA_STALL) != 0) {
+        USHORT diff;
         hwFrame = OhciRead32(Hc->MmioBase, OHCI_REG_FM_NUMBER) & 0xFFFFu;
         hccaFrame = OhciRead32(Hc->DmaVirt, DMA_OFF_HCCA + OHCI_HCCA_FRAME_NUMBER) & 0xFFFFu;
-        if (hwFrame >= 6u && hwFrame > hccaFrame + 5u) {
+        diff = (USHORT)(hwFrame - hccaFrame);
+        if (diff > 5u && diff < 0x8000u) {
             hccaStalled = TRUE;
         }
     }
 
     if (!ue && !hccaStalled) {
+        KeReleaseMutex(&Hc->IoMutex, FALSE);
         return;
     }
 
-    KeWaitForSingleObject(&Hc->IoMutex, Executive, KernelMode, FALSE, NULL);
     DbgPrint(
         "[macusb] OHCI#%u recovery triggered (UE=%u hccaStall=%u hwFm=%04x hccaFm=%04x)\n",
         Hc->Index, ue ? 1u : 0u, hccaStalled ? 1u : 0u, hwFrame, hccaFrame
@@ -1088,7 +1175,7 @@ static VOID OhciDrainDoneQueueLocked(POHCI_CONTROLLER Hc) {
     }
 
     // Must read HccaDoneHead BEFORE clearing WDH in HcInterruptStatus!
-    donePhys = OhciRead32(Hc->DmaVirt, DMA_OFF_HCCA + OHCI_HCCA_DONE_HEAD) & ~1u;
+    donePhys = OhciRead32(Hc->DmaVirt, DMA_OFF_HCCA + OHCI_HCCA_DONE_HEAD) & OHCI_ED_PTR_MASK;
     OhciWrite32(Hc->DmaVirt, DMA_OFF_HCCA + OHCI_HCCA_DONE_HEAD, 0);
     OhciWrite32(Hc->MmioBase, OHCI_REG_INTR_STATUS, OHCI_INTR_WDH);
 
@@ -1166,9 +1253,8 @@ static VOID OhciDrainDoneQueueLocked(POHCI_CONTROLLER Hc) {
         } else {
             DbgPrint("[macusb] OHCI#%u intr slot %u dev=%u TD error CC=%u\n",
                 Hc->Index, slotIdx, slot->DevAddr, cc);
-            if (cc == OHCI_TD_CC_STALL) {
-                slot->NeedsStallClear = TRUE;
-            }
+            slot->LastErrorCc = (UCHAR)cc;
+            slot->NeedsRecovery = TRUE;
         }
 
         // Recycle completed TD as the new dummy tail TD, and turn old dummy TD into active TD.
@@ -1182,7 +1268,7 @@ static VOID OhciDrainDoneQueueLocked(POHCI_CONTROLLER Hc) {
         edOff = OhciSlotOffset(slotIdx) + DMA_INTR_OFF_ED;
         OhciWrite32(Hc->DmaVirt, edOff + OHCI_ED_TAILP, OhciDmaPhysAt(Hc, off));
         if ((OhciRead32(Hc->DmaVirt, edOff + OHCI_ED_HEADP) & OHCI_ED_HEADP_HALTED) != 0) {
-            slot->NeedsStallClear = TRUE;
+            slot->NeedsRecovery = TRUE;
         }
     }
 }

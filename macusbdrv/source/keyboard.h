@@ -16,8 +16,8 @@ extern PDEVICE_OBJECT KbdDeviceObject;
 NTSTATUS KbdInit(PDRIVER_OBJECT Driver, PUNICODE_STRING RegistryPath);
 VOID KbdShutdown(VOID);
 NTSTATUS KbdIoctl(PDEVICE_OBJECT Device, PIRP Irp);
-VOID KbdReadComplete(const USB_KBD_REPORT *Report);
-VOID KbdReleaseAll(VOID);
+VOID KbdReadComplete(PUSB_KBD_REPORT OldReport, const USB_KBD_REPORT *Report);
+VOID KbdReleaseAll(PUSB_KBD_REPORT OldReport);
 
 // Called from USB polling thread to fetch any pending LED update from kbdclass.
 BOOLEAN KbdConsumePendingLeds(PUCHAR LedsOut);

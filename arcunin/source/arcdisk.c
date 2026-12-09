@@ -17,8 +17,6 @@
 #include "usbmsc.h"
 #include "usbdisk.h"
 #include "ide.h"
-#include "usblog.h"
-#include "probe.h"
 
 // ARC firmware support for disks:
 // USB mass storage, and IDE
@@ -403,14 +401,10 @@ static ARC_STATUS UsbDiskRead(PARC_FILE_TABLE FileEntry, ULONG StartSector, ULON
 	for (int attempt = 0; attempt < 3; attempt++) {
 		int LowError = readwrite_blocks(MountEntry->Mount, StartSector, CountSectors, cbw_direction_data_in, Buffer);
 		if (LowError == 0) {
-			ProbeCrcRead(MountEntry->Mount, StartSector, CountSectors, Buffer);
 			return _ESUCCESS;
 		}
-		printf("[USB RD FAIL] lba=%u cnt=%u try=%d\r\n", StartSector, CountSectors, attempt + 1);
-		UsbLogPrintf("USB_RD_FAIL lba=%u cnt=%u try=%d\n", StartSector, CountSectors, attempt + 1);
 		mdelay(50);
 	}
-	UsbLogFlush();
 	return _EIO;
 }
 
@@ -510,8 +504,6 @@ static ARC_STATUS UsbDiskWrite(PARC_FILE_TABLE FileEntry, ULONG StartSector, ULO
 	if (MountEntry == NULL) return _EBADF;
 
 	int LowError = readwrite_blocks(MountEntry->Mount, StartSector, CountSectors, cbw_direction_data_out, Buffer);
-	UsbLogPrintf("USB_WR lba=%u cnt=%u err=%d\n", StartSector, CountSectors, LowError);
-	UsbLogFlush();
 	if (LowError != 0) return _EIO;
 	return _ESUCCESS;
 }
@@ -698,23 +690,13 @@ static ARC_STATUS IdeMount(PCHAR MountPath, MOUNT_OPERATION Operation) { return 
 
 
 static ARC_STATUS IdeRead(PARC_FILE_TABLE FileEntry, ULONG StartSector, ULONG CountSectors, PVOID Buffer) {
-	PIDE_DRIVE Drive = FileEntry->u.DiskContext.IdeDrive;
-	bool Success = ob_ide_read_blocks(Drive, Buffer, StartSector, CountSectors) == CountSectors;
-	if (!Success) {
-		UsbLogPrintf("IDE_RD_ERR ch=%d u=%d lba=%u cnt=%u\n",
-			Drive ? (int)Drive->channel->channel : -1, Drive ? (int)Drive->unit : -1, StartSector, CountSectors);
-		UsbLogFlush();
-		return _EIO;
-	}
+	bool Success = ob_ide_read_blocks(FileEntry->u.DiskContext.IdeDrive, Buffer, StartSector, CountSectors) == CountSectors;
+	if (!Success) return _EIO;
 	return _ESUCCESS;
 }
 
 static ARC_STATUS IdeWrite(PARC_FILE_TABLE FileEntry, ULONG StartSector, ULONG CountSectors, PVOID Buffer) {
-	PIDE_DRIVE Drive = FileEntry->u.DiskContext.IdeDrive;
-	bool Success = ob_ide_write_blocks(Drive, Buffer, StartSector, CountSectors) == CountSectors;
-	UsbLogPrintf("IDE_WR ch=%d u=%d lba=%u cnt=%u ok=%d\n",
-		Drive ? (int)Drive->channel->channel : -1, Drive ? (int)Drive->unit : -1, StartSector, CountSectors, Success ? 1 : 0);
-	UsbLogFlush();
+	bool Success = ob_ide_write_blocks(FileEntry->u.DiskContext.IdeDrive, Buffer, StartSector, CountSectors) == CountSectors;
 	if (!Success) return _EIO;
 	return _ESUCCESS;
 }
@@ -1002,33 +984,6 @@ void ArcDiskInit() {
 
 	s_CountCdrom = CdromCount;
 	s_CountDisk = DiskCount;
-
-	// Activate raw USB sector logging past the 400 MiB installer image (LBA 820000).
-	for (int i = 0; i < sizeof(s_MountTable) / sizeof(s_MountTable[0]); i++) {
-		if (s_MountTable[i].Mount != NULL && UsbLogInit(s_MountTable[i].Mount)) {
-			break;
-		}
-	}
-	if (UsbLogIsActive()) {
-		ProbeDumpRoms();
-		for (const IDE_CHANNEL* ch = ob_ide_get_first_channel(); ch != NULL; ch = (const IDE_CHANNEL*)ch->next) {
-			if (!ch->present) continue;
-			for (int u = 0; u < 2; u++) {
-				const IDE_DRIVE* d = &ch->drives[u];
-				if (!d->present) continue;
-				UsbLogPrintf("IDE ch=%d u=%d type=%d media=%d bs=%u sec=%u model=%s\n",
-					ch->channel, u, d->type, d->media, d->bs, (ULONG)d->sectors, d->model);
-			}
-		}
-		for (int i = 0; i < sizeof(s_MountTable) / sizeof(s_MountTable[0]); i++) {
-			PUSB_DEVICE_MOUNT_ENTRY e = &s_MountTable[i];
-			if (e->Mount == NULL) continue;
-			device_descriptor_t* dd = (device_descriptor_t*)e->Mount->descriptor;
-			UsbLogPrintf("USB addr=%u vid=%04x pid=%04x bs=%u blks=%u\n",
-				e->Address, dd->idVendor, dd->idProduct, e->SectorSize, MSC_INST(e->Mount)->numblocks);
-		}
-		UsbLogFlush();
-	}
 
 	// Now all drives are known, initialise the driver ramdisk if present.
 	ArcDiskInitRamdisk();

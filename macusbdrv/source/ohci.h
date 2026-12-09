@@ -3,6 +3,7 @@
 
 #define DEVL 1
 #include <ntddk.h>
+#include <stdio.h>
 
 // Maximum OHCI controllers, root/hub ports, USB devices, and interrupt endpoints.
 #define OHCI_MAX_CONTROLLERS    4
@@ -189,7 +190,8 @@ typedef struct _OHCI_INTR_SLOT {
     ULONG RequestLen;
     ULONG TailTdIndex;
     UCHAR TdBufIndex[DMA_INTR_TD_COUNT]; // Which data buffer each TD currently owns
-    BOOLEAN NeedsStallClear;
+    BOOLEAN NeedsRecovery;
+    UCHAR LastErrorCc;
     ULONG StallRetries;
     OHCI_INTR_CALLBACK Callback;
     PVOID CallbackContext;
@@ -230,7 +232,15 @@ typedef struct _OHCI_CONTROLLER {
 // Endian-safe MMIO / DMA accessors (handles Mac99 big-endian bus + MSR_LE swizzling).
 BOOLEAN OhciBusIsLittleEndian(VOID);
 VOID OhciSetBootLog(BOOLEAN Enabled);
-VOID OhciBootLog(const CHAR *Fmt, ...);
+VOID OhciBootLogStr(const CHAR *Msg);
+
+// Format via NT's MSVC-compiled _snprintf directly so we never hit the GCC vs MS PPC va_list mismatch.
+#define OhciBootLog(fmt, ...) do { \
+    CHAR _oblBuf[192]; \
+    _snprintf(_oblBuf, sizeof(_oblBuf) - 1, fmt, ##__VA_ARGS__); \
+    _oblBuf[sizeof(_oblBuf) - 1] = '\0'; \
+    OhciBootLogStr(_oblBuf); \
+} while (0)
 ULONG OhciRead32(PVOID Base, ULONG Offset);
 VOID OhciWrite32(PVOID Base, ULONG Offset, ULONG Value);
 VOID OhciDmaWriteBytes(PVOID DmaBase, ULONG Offset, const VOID *Src, ULONG Length);
@@ -282,7 +292,7 @@ LONG OhciOpenIntrEndpoint(
     );
 
 VOID OhciCloseIntrEndpoint(POHCI_CONTROLLER Hc, LONG SlotIndex);
-VOID OhciClearIntrHalt(POHCI_CONTROLLER Hc, LONG SlotIndex);
+VOID OhciClearIntrHalt(POHCI_CONTROLLER Hc, LONG SlotIndex, BOOLEAN ResetToggle);
 VOID OhciDrainDoneQueue(POHCI_CONTROLLER Hc);
 VOID OhciCheckHealth(POHCI_CONTROLLER Hc);
 VOID OhciScanRootHub(POHCI_CONTROLLER Hc, BOOLEAN ForceScan);

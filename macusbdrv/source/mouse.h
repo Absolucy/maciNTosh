@@ -10,5 +10,5 @@ extern PDEVICE_OBJECT MouDeviceObject;
 NTSTATUS MouInit(PDRIVER_OBJECT Driver, PUNICODE_STRING RegistryPath);
 VOID MouShutdown(VOID);
 NTSTATUS MouIoctl(PDEVICE_OBJECT Device, PIRP Irp);
-VOID MouReadComplete(const UCHAR *Report, ULONG Length);
-VOID MouReleaseAll(VOID);
+VOID MouReadComplete(PUCHAR OldButtons, const UCHAR *Report, ULONG Length);
+VOID MouReleaseAll(PUCHAR OldButtons);

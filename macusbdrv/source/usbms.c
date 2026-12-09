@@ -36,6 +36,8 @@
 #define CBW_SIZE                31u
 #define CSW_SIZE                13u
 
+// Natural alignment keeps both structs 4-byte aligned on PPC (avoiding unaligned
+// lwz under MSR_LE=1) while matching the exact 31-byte CBW / 13-byte CSW wire layout.
 typedef struct _USBMS_CBW {
     ULONG Signature;
     ULONG Tag;
@@ -52,6 +54,9 @@ typedef struct _USBMS_CSW {
     ULONG DataResidue;
     UCHAR Status;
 } USBMS_CSW;
+
+typedef char UsbMsCheckCbwLayout[(__builtin_offsetof(USBMS_CBW, Cb) == 15) ? 1 : -1];
+typedef char UsbMsCheckCswLayout[(__builtin_offsetof(USBMS_CSW, Status) == 12) ? 1 : -1];
 
 typedef struct _USBMS_TARGET {
     BOOLEAN InUse;
@@ -790,7 +795,7 @@ static NTSTATUS UsbMsCreateLunDevice(PUSBMS_TARGET Target, UCHAR Lun) {
 
     status = UsbMsInquiry(Target, Lun, inq);
     if (!NT_SUCCESS(status)) {
-        DbgPrint("[macusb] USBMS dev %u lun %u: INQUIRY failed (%08x)\n",
+        OhciBootLog("[macusb] USBMS dev %u lun %u: INQUIRY fail %08x\r\n",
             Target->UsbDev->Address, Lun, status);
         return status;
     }
@@ -798,14 +803,14 @@ static NTSTATUS UsbMsCreateLunDevice(PUSBMS_TARGET Target, UCHAR Lun) {
 
     status = UsbMsTestUnitReady(Target, Lun);
     if (!NT_SUCCESS(status)) {
-        DbgPrint("[macusb] USBMS dev %u lun %u: not ready (%08x)\n",
+        OhciBootLog("[macusb] USBMS dev %u lun %u: TUR fail %08x\r\n",
             Target->UsbDev->Address, Lun, status);
         return status;
     }
 
     status = UsbMsReadCapacity(Target, Lun, &sectorCount, &sectorSize);
     if (!NT_SUCCESS(status) || sectorCount == 0 || (sectorSize != 512u && sectorSize != 2048u)) {
-        DbgPrint("[macusb] USBMS dev %u lun %u: bad capacity (%08x, cnt=%u sz=%u)\n",
+        OhciBootLog("[macusb] USBMS dev %u lun %u: cap fail %08x cnt=%u sz=%u\r\n",
             Target->UsbDev->Address, Lun, status, sectorCount, sectorSize);
         return STATUS_IO_DEVICE_ERROR;
     }
@@ -853,6 +858,7 @@ static NTSTATUS UsbMsCreateLunDevice(PUSBMS_TARGET Target, UCHAR Lun) {
         ext->SectorShift = UsbMsLog2(sectorSize);
         ext->SectorCount = sectorCount;
 
+        devObj->Flags &= ~DO_DEVICE_INITIALIZING;
         cfgInfo->CdRomCount++;
 
         {
@@ -937,6 +943,7 @@ static NTSTATUS UsbMsCreateLunDevice(PUSBMS_TARGET Target, UCHAR Lun) {
         ext->SectorShift = UsbMsLog2(sectorSize);
         ext->SectorCount = sectorCount;
 
+        devObj->Flags &= ~DO_DEVICE_INITIALIZING;
         cfgInfo->DiskCount++;
 
         OhciBootLog("[macusb] USBMS hd%u (%u MB)\r\n",
@@ -991,6 +998,7 @@ static NTSTATUS UsbMsCreateLunDevice(PUSBMS_TARGET Target, UCHAR Lun) {
                 partExt->PartitionNumber = p + 1;
                 partExt->PartitionType = pi->PartitionType;
                 partExt->RecognizedPartition = pi->RecognizedPartition;
+                partDev->Flags &= ~DO_DEVICE_INITIALIZING;
                 ext->Partitions[p] = partExt;
 
                 DbgPrint("[macusb]   Partition%u: type=%02x start=%u len=%u KB\n",
@@ -999,6 +1007,41 @@ static NTSTATUS UsbMsCreateLunDevice(PUSBMS_TARGET Target, UCHAR Lun) {
                     (ULONG)(pi->PartitionLength.QuadPart >> 10));
             }
             ExFreePool(layout);
+        }
+
+        // Superfloppy fallback (no MBR): expose whole removable disk as Partition1.
+        if (ext->PartitionCount == 0) {
+            PDEVICE_OBJECT partDev = NULL;
+            _snprintf(ntName, sizeof(ntName), "\\Device\\Harddisk%u\\Partition1", diskNum);
+            RtlInitString(&ntNameStr, ntName);
+            if (NT_SUCCESS(RtlAnsiStringToUnicodeString(&ntNameUs, &ntNameStr, TRUE))) {
+                if (NT_SUCCESS(IoCreateDevice(
+                        s_DriverObject,
+                        sizeof(USBMS_PART_EXT),
+                        &ntNameUs,
+                        FILE_DEVICE_DISK,
+                        FILE_REMOVABLE_MEDIA,
+                        FALSE,
+                        &partDev))) {
+                    PUSBMS_PART_EXT partExt = (PUSBMS_PART_EXT)partDev->DeviceExtension;
+                    partDev->Flags |= DO_DIRECT_IO;
+                    partDev->AlignmentRequirement = FILE_BYTE_ALIGNMENT;
+                    partDev->StackSize = 1;
+                    RtlZeroMemory(partExt, sizeof(*partExt));
+                    partExt->Signature = SIGNATURE_USBMS_PART;
+                    partExt->DeviceObject = partDev;
+                    partExt->Disk = ext;
+                    partExt->StartingOffset.QuadPart = 0;
+                    partExt->PartitionLength.QuadPart = (LONGLONG)((ULONGLONG)sectorCount << ext->SectorShift);
+                    partExt->PartitionNumber = 1;
+                    partExt->PartitionType = PARTITION_FAT_16;
+                    partExt->RecognizedPartition = TRUE;
+                    partDev->Flags &= ~DO_DEVICE_INITIALIZING;
+                    ext->Partitions[0] = partExt;
+                    ext->PartitionCount = 1;
+                }
+                RtlFreeUnicodeString(&ntNameUs);
+            }
         }
     }
 
@@ -1077,7 +1120,9 @@ VOID UsbMsDetachDevice(PUSB_DEVICE Dev) {
     for (i = 0; i < USBMS_MAX_DEVICES; i++) {
         if (s_Targets[i].InUse && s_Targets[i].UsbDev == Dev) {
             s_Targets[i].Detached = TRUE;
+            KeWaitForSingleObject(&s_Targets[i].TargetMutex, Executive, KernelMode, FALSE, NULL);
             s_Targets[i].UsbDev = NULL;
+            KeReleaseMutex(&s_Targets[i].TargetMutex, FALSE);
             DbgPrint("[macusb] USBMS target %u detached\n", i);
         }
     }
@@ -1128,5 +1173,23 @@ VOID UsbMsShutdown(VOID) {
         KeWaitForSingleObject(s_WorkerThread, Executive, KernelMode, FALSE, NULL);
         ObDereferenceObject(s_WorkerThread);
         s_WorkerThread = NULL;
+    }
+    for (;;) {
+        KIRQL oldIrql;
+        PLIST_ENTRY entry = NULL;
+        KeAcquireSpinLock(&s_QueueLock, &oldIrql);
+        if (!IsListEmpty(&s_IrpQueue)) {
+            entry = RemoveHeadList(&s_IrpQueue);
+        }
+        KeReleaseSpinLock(&s_QueueLock, oldIrql);
+        if (entry == NULL) {
+            break;
+        }
+        {
+            PIRP irp = CONTAINING_RECORD(entry, IRP, Tail.Overlay.ListEntry);
+            irp->IoStatus.Status = STATUS_DEVICE_NOT_CONNECTED;
+            irp->IoStatus.Information = 0;
+            IoCompleteRequest(irp, IO_NO_INCREMENT);
+        }
     }
 }
