@@ -32,19 +32,55 @@ typedef struct _R128_TIMING {
 
 static const R128_TIMING s_Timings[] = {
     // 640x480 @ 60 Hz (25.175 MHz)
-    { 640,  480,  60,  2518,  800,  656,  96, TRUE,  525,  490, 2, TRUE  },
+    { 640,  480,  60,  2518,  800,  656,  96, TRUE,   525,  490, 2, TRUE  },
+    // 640x480 @ 75 Hz (31.500 MHz)
+    { 640,  480,  75,  3150,  840,  656,  64, TRUE,   500,  481, 3, TRUE  },
     // 800x600 @ 60 Hz (40.000 MHz)
-    { 800,  600,  60,  4000, 1056,  840, 128, FALSE, 628,  601, 4, FALSE },
+    { 800,  600,  60,  4000, 1056,  840, 128, FALSE,  628,  601, 4, FALSE },
+    // 800x600 @ 75 Hz (49.500 MHz)
+    { 800,  600,  75,  4950, 1056,  816,  80, FALSE,  625,  601, 3, FALSE },
     // 1024x768 @ 60 Hz (65.000 MHz) - native on most 15" LCDs/CRTs
-    { 1024, 768,  60,  6500, 1344, 1048, 136, TRUE,  806,  771, 6, TRUE  },
+    { 1024, 768,  60,  6500, 1344, 1048, 136, TRUE,   806,  771, 6, TRUE  },
     // 1024x768 @ 75 Hz (78.750 MHz, 60.0 kHz H) - VESA 75 Hz & slot-loading iMac G3 CRT
-    { 1024, 768,  75,  7875, 1312, 1040,  96, FALSE, 800,  769, 3, FALSE },
+    { 1024, 768,  75,  7875, 1312, 1040,  96, FALSE,  800,  769, 3, FALSE },
+    // 1152x864 @ 75 Hz (108.000 MHz)
+    { 1152, 864,  75, 10800, 1600, 1216, 128, FALSE,  900,  865, 3, FALSE },
+    // 1280x960 @ 60 Hz (108.000 MHz)
+    { 1280, 960,  60, 10800, 1800, 1376, 112, FALSE, 1000,  961, 3, FALSE },
     // 1280x1024 @ 60 Hz (108.000 MHz)
     { 1280, 1024, 60, 10800, 1688, 1328, 112, FALSE, 1066, 1025, 3, FALSE },
+    // 1280x1024 @ 75 Hz (135.000 MHz)
+    { 1280, 1024, 75, 13500, 1688, 1296, 144, FALSE, 1066, 1025, 3, FALSE },
+    // 1600x1200 @ 60 Hz (162.000 MHz)
+    { 1600, 1200, 60, 16200, 2160, 1664, 192, FALSE, 1250, 1201, 3, FALSE },
 };
 
 #define R128_NUM_TIMINGS (sizeof(s_Timings) / sizeof(s_Timings[0]))
-#define R128_NUM_MODES   (R128_NUM_TIMINGS * 2u) // 32bpp and 16bpp per resolution
+#define R128_NUM_MODES   (R128_NUM_TIMINGS * 3u) // 32bpp, 16bpp, and 8bpp per resolution
+
+typedef struct _R128_BOOT_STATE {
+    BOOLEAN Valid;
+    ULONG CrtcGenCntl;
+    ULONG CrtcExtCntl;
+    ULONG DacCntl;
+    ULONG CrtcHTotalDisp;
+    ULONG CrtcHSyncStrtWid;
+    ULONG CrtcVTotalDisp;
+    ULONG CrtcVSyncStrtWid;
+    ULONG CrtcOffset;
+    ULONG CrtcOffsetCntl;
+    ULONG CrtcPitch;
+    ULONG DdaConfig;
+    ULONG DdaOnOff;
+    ULONG ConfigCntl;
+    ULONG SurfaceCntl;
+    ULONG ClockCntlIndex;
+    ULONG PpllCntl;
+    ULONG PpllRefDiv;
+    ULONG PpllDiv[4];
+    ULONG HTotalCntl;
+    ULONG VclkEcpCntl;
+} R128_BOOT_STATE, *PR128_BOOT_STATE;
 
 typedef struct _R128_DEVICE_EXT {
     USHORT VendorId;
@@ -61,6 +97,8 @@ typedef struct _R128_DEVICE_EXT {
     PUCHAR MmioBase;
     BOOLEAN BusIsLittleEndian;
     BOOLEAN IsPro;
+    BOOLEAN ModeWasSet;
+    R128_BOOT_STATE BootState;
     ULONG RefClk10k;    // Crystal frequency in 10 kHz (2950 = 29.50 MHz on Mac99)
     ULONG XClk10k;      // Memory/engine clock in 10 kHz
     ULONG PllMin10k;
@@ -202,19 +240,20 @@ static VOID R128ProbeClocks(PR128_DEVICE_EXT Ext) {
 }
 
 static VOID R128BuildModeTable(PR128_DEVICE_EXT Ext) {
+    static const ULONG kBpps[3] = { 32u, 16u, 8u };
     ULONG t, idx = 0;
 
     for (t = 0; t < R128_NUM_TIMINGS; t++) {
         const R128_TIMING *tm = &s_Timings[t];
         ULONG d;
-        for (d = 0; d < 2; d++) {
-            ULONG bpp = (d == 0) ? 32u : 16u;
+        for (d = 0; d < 3u; d++) {
+            ULONG bpp = kBpps[d];
             ULONG stride = tm->Width * (bpp / 8u);
             ULONG fbBytes = stride * tm->Height;
             PVIDEO_MODE_INFORMATION m;
 
-            // Leave 64 KB offscreen headroom at the top of VRAM.
-            if (fbBytes + 0x10000u > Ext->VramSize) {
+            // Leave 64 KB offscreen headroom at the top of mapped VRAM (hardware cursor lives here).
+            if (fbBytes + 0x10000u > Ext->VramApertureSize) {
                 continue;
             }
 
@@ -239,13 +278,21 @@ static VOID R128BuildModeTable(PR128_DEVICE_EXT Ext) {
                 m->RedMask = 0x00FF0000u;
                 m->GreenMask = 0x0000FF00u;
                 m->BlueMask = 0x000000FFu;
-            } else {
+            } else if (bpp == 16u) {
                 m->NumberRedBits = 5;
                 m->NumberGreenBits = 6;
                 m->NumberBlueBits = 5;
                 m->RedMask = 0x0000F800u;
                 m->GreenMask = 0x000007E0u;
                 m->BlueMask = 0x0000001Fu;
+            } else {
+                m->AttributeFlags |= VIDEO_MODE_PALETTE_DRIVEN | VIDEO_MODE_MANAGED_PALETTE;
+                m->NumberRedBits = 8;
+                m->NumberGreenBits = 8;
+                m->NumberBlueBits = 8;
+                m->RedMask = 0;
+                m->GreenMask = 0;
+                m->BlueMask = 0;
             }
 
             m->VideoMemoryBitmapWidth = tm->Width;
@@ -432,11 +479,141 @@ static VOID R128Init2DEngine(PR128_DEVICE_EXT Ext, ULONG PitchPixels) {
 
     R128Write32(Ext, R128_DEFAULT_OFFSET, 0);
     R128Write32(Ext, R128_DEFAULT_PITCH, PitchPixels >> 3);
+    R128Write32(Ext, R128_AUX_SC_CNTL, 0);
     R128Write32(Ext, R128_DEFAULT_SC_BOTTOM_RIGHT, 0x1FFF1FFFu);
     R128Write32(Ext, R128_SC_TOP_LEFT, 0x00000000u);
     R128Write32(Ext, R128_SC_BOTTOM_RIGHT, 0x1FFF1FFFu);
     R128Write32(Ext, R128_DP_WRITE_MASK, 0xFFFFFFFFu);
     R128Write32(Ext, R128_DP_CNTL, R128_DST_X_LEFT_TO_RIGHT | R128_DST_Y_TOP_TO_BOTTOM);
+    // R128MmioWrite32 always delivers native LE 32-bit words, so disable hardware host-BE swapping.
+    R128Write32(Ext, R128_DP_DATATYPE, R128Read32(Ext, R128_DP_DATATYPE) & ~R128_HOST_BIG_ENDIAN_EN);
+}
+
+static VOID R128SaveBootState(PR128_DEVICE_EXT Ext) {
+    PR128_BOOT_STATE bs = &Ext->BootState;
+    ULONG crtcGen;
+
+    VideoPortZeroMemory(bs, sizeof(*bs));
+    if (Ext->MmioBase == NULL) {
+        return;
+    }
+
+    crtcGen = R128Read32(Ext, R128_CRTC_GEN_CNTL);
+    if ((crtcGen & R128_CRTC_EN) == 0) {
+        return;
+    }
+
+    bs->CrtcGenCntl = crtcGen;
+    bs->CrtcExtCntl = R128Read32(Ext, R128_CRTC_EXT_CNTL);
+    bs->DacCntl = R128Read32(Ext, R128_DAC_CNTL);
+    bs->CrtcHTotalDisp = R128Read32(Ext, R128_CRTC_H_TOTAL_DISP);
+    bs->CrtcHSyncStrtWid = R128Read32(Ext, R128_CRTC_H_SYNC_STRT_WID);
+    bs->CrtcVTotalDisp = R128Read32(Ext, R128_CRTC_V_TOTAL_DISP);
+    bs->CrtcVSyncStrtWid = R128Read32(Ext, R128_CRTC_V_SYNC_STRT_WID);
+    bs->CrtcOffset = R128Read32(Ext, R128_CRTC_OFFSET);
+    bs->CrtcOffsetCntl = R128Read32(Ext, R128_CRTC_OFFSET_CNTL);
+    bs->CrtcPitch = R128Read32(Ext, R128_CRTC_PITCH);
+    bs->DdaConfig = R128Read32(Ext, R128_DDA_CONFIG);
+    bs->DdaOnOff = R128Read32(Ext, R128_DDA_ON_OFF);
+    bs->ConfigCntl = R128Read32(Ext, R128_CONFIG_CNTL);
+    bs->SurfaceCntl = R128Read32(Ext, R128_SURFACE_CNTL);
+
+    bs->ClockCntlIndex = R128Read32(Ext, R128_CLOCK_CNTL_INDEX);
+    bs->PpllCntl = R128ReadPll(Ext, R128_PLL_PPLL_CNTL);
+    bs->PpllRefDiv = R128ReadPll(Ext, R128_PLL_PPLL_REF_DIV);
+    bs->PpllDiv[0] = R128ReadPll(Ext, R128_PLL_PPLL_DIV_0);
+    bs->PpllDiv[1] = R128ReadPll(Ext, R128_PLL_PPLL_DIV_1);
+    bs->PpllDiv[2] = R128ReadPll(Ext, R128_PLL_PPLL_DIV_2);
+    bs->PpllDiv[3] = R128ReadPll(Ext, R128_PLL_PPLL_DIV_3);
+    bs->HTotalCntl = R128ReadPll(Ext, R128_PLL_HTOTAL_CNTL);
+    bs->VclkEcpCntl = R128ReadPll(Ext, R128_PLL_VCLK_ECP_CNTL);
+    R128Write32(Ext, R128_CLOCK_CNTL_INDEX, bs->ClockCntlIndex);
+
+    bs->Valid = TRUE;
+}
+
+// Restore Open Firmware / arcunin boot display mode so HAL bugcheck screens render cleanly.
+static VOID R128RestoreBootState(PR128_DEVICE_EXT Ext) {
+    PR128_BOOT_STATE bs = &Ext->BootState;
+    ULONG i, ppllCntl;
+
+    if (Ext->MmioBase == NULL || !bs->Valid || !Ext->ModeWasSet) {
+        return;
+    }
+
+    // Bounded wait for any in-flight 2D commands + pixel cache flush.
+    for (i = 0; i < 4000u; i++) {
+        if ((R128Read32(Ext, R128_GUI_STAT) & R128_GUI_ACTIVE) == 0) {
+            break;
+        }
+    }
+    R128Write32(Ext, R128_PC_NGUI_CTLSTAT,
+        R128Read32(Ext, R128_PC_NGUI_CTLSTAT) | R128_PC_FLUSH_ALL);
+    for (i = 0; i < 2000u; i++) {
+        if ((R128Read32(Ext, R128_PC_NGUI_CTLSTAT) & R128_PC_BUSY) == 0) {
+            break;
+        }
+    }
+
+    // Blank CRTC and turn off hardware cursor while reprogramming timings and aperture swapping.
+    R128Write32(Ext, R128_CRTC_EXT_CNTL, bs->CrtcExtCntl | R128_CRTC_DISPLAY_DIS);
+    R128Write32(Ext, R128_CRTC_GEN_CNTL, bs->CrtcGenCntl & ~R128_CRTC_CUR_EN);
+    R128Write32(Ext, R128_CRTC_H_TOTAL_DISP, bs->CrtcHTotalDisp);
+    R128Write32(Ext, R128_CRTC_H_SYNC_STRT_WID, bs->CrtcHSyncStrtWid);
+    R128Write32(Ext, R128_CRTC_V_TOTAL_DISP, bs->CrtcVTotalDisp);
+    R128Write32(Ext, R128_CRTC_V_SYNC_STRT_WID, bs->CrtcVSyncStrtWid);
+    R128Write32(Ext, R128_CRTC_PITCH, bs->CrtcPitch);
+    R128Write32(Ext, R128_CRTC_OFFSET, bs->CrtcOffset);
+    R128Write32(Ext, R128_CRTC_OFFSET_CNTL, bs->CrtcOffsetCntl);
+
+    // Restore original PPLL state and divider selection.
+    ppllCntl = bs->PpllCntl | R128_PPLL_RESET | R128_PPLL_ATOMIC_UPDATE_EN;
+    ppllCntl &= ~R128_PPLL_SLEEP;
+    R128WritePll(Ext, R128_PLL_PPLL_CNTL, ppllCntl);
+
+    R128PllWaitUpdate(Ext);
+    R128WritePll(Ext, R128_PLL_PPLL_REF_DIV, bs->PpllRefDiv & ~R128_PPLL_ATOMIC_UPDATE_R);
+    R128PllLatchUpdate(Ext);
+
+    for (i = 0; i < 4u; i++) {
+        R128PllWaitUpdate(Ext);
+        R128WritePll(Ext, (UCHAR)(R128_PLL_PPLL_DIV_0 + i), bs->PpllDiv[i]);
+        R128PllLatchUpdate(Ext);
+    }
+
+    R128PllWaitUpdate(Ext);
+    R128WritePll(Ext, R128_PLL_HTOTAL_CNTL, bs->HTotalCntl);
+    R128PllLatchUpdate(Ext);
+
+    R128PllWaitUpdate(Ext);
+    R128Write32(Ext, R128_CLOCK_CNTL_INDEX, bs->ClockCntlIndex);
+    R128WritePll(Ext, R128_PLL_PPLL_CNTL,
+        bs->PpllCntl & ~(R128_PPLL_RESET | R128_PPLL_SLEEP |
+                         R128_PPLL_ATOMIC_UPDATE_EN | R128_PPLL_VGA_ATOMIC_UPDATE_EN));
+    R128WritePll(Ext, R128_PLL_VCLK_ECP_CNTL, bs->VclkEcpCntl);
+    R128Write32(Ext, R128_CLOCK_CNTL_INDEX, bs->ClockCntlIndex);
+
+    R128Write32(Ext, R128_DDA_CONFIG, bs->DdaConfig);
+    R128Write32(Ext, R128_DDA_ON_OFF, bs->DdaOnOff);
+    R128Write32(Ext, R128_CONFIG_CNTL, bs->ConfigCntl);
+    R128Write32(Ext, R128_SURFACE_CNTL, bs->SurfaceCntl);
+    R128Write32(Ext, R128_DAC_CNTL, bs->DacCntl);
+    R128LoadGammaLut(Ext, 32u);
+    R128Write32(Ext, R128_CRTC_EXT_CNTL, bs->CrtcExtCntl);
+
+    Ext->ModeWasSet = FALSE;
+}
+
+static BOOLEAN R128ResetHw(
+    PVOID HwDeviceExtension,
+    ULONG Columns,
+    ULONG Rows
+    )
+{
+    (VOID)Columns;
+    (VOID)Rows;
+    R128RestoreBootState((PR128_DEVICE_EXT)HwDeviceExtension);
+    return TRUE;
 }
 
 static VP_STATUS R128SetMode(PR128_DEVICE_EXT Ext, ULONG ModeIndex) {
@@ -453,7 +630,13 @@ static VP_STATUS R128SetMode(PR128_DEVICE_EXT Ext, ULONG ModeIndex) {
     mode = &Ext->Modes[ModeIndex];
     tm = &s_Timings[Ext->ModeTimingIdx[ModeIndex]];
     bpp = mode->BitsPerPlane;
-    pixWidthBits = (bpp == 32u) ? R128_CRTC_PIX_WIDTH_32BPP : R128_CRTC_PIX_WIDTH_16BPP;
+    if (bpp == 32u) {
+        pixWidthBits = R128_CRTC_PIX_WIDTH_32BPP;
+    } else if (bpp == 16u) {
+        pixWidthBits = R128_CRTC_PIX_WIDTH_16BPP;
+    } else {
+        pixWidthBits = R128_CRTC_PIX_WIDTH_8BPP;
+    }
 
     // Clear overlay/overscan/interrupts that may interfere with mode setting.
     R128Write32(Ext, R128_OVR_CLR, 0);
@@ -513,6 +696,7 @@ static VP_STATUS R128SetMode(PR128_DEVICE_EXT Ext, ULONG ModeIndex) {
     R128Init2DEngine(Ext, tm->Width);
 
     Ext->CurrentMode = ModeIndex;
+    Ext->ModeWasSet = TRUE;
     return NO_ERROR;
 }
 
@@ -630,6 +814,9 @@ static VP_STATUS R128FindAdapter(
         return ERROR_NOT_ENOUGH_MEMORY;
     }
 
+    // Snapshot Open Firmware / arcunin display state before any mode switch so BSODs remain readable.
+    R128SaveBootState(ext);
+
     vramSize = R128Read32(ext, R128_CONFIG_MEMSIZE) & 0x1FFFFFFFu;
     if (vramSize < 0x00400000u || vramSize > 0x04000000u) {
         vramSize = 0x01000000u; // Default 16 MB
@@ -734,6 +921,11 @@ static BOOLEAN R128StartIO(
         break;
 
     case IOCTL_VIDEO_RESET_DEVICE:
+        // Keep mode switches flicker-free (R128ResetHw handles full boot-mode restore on BSOD/HAL takeover).
+        if (ext->MmioBase != NULL) {
+            R128Write32(ext, R128_CRTC_GEN_CNTL,
+                R128Read32(ext, R128_CRTC_GEN_CNTL) & ~R128_CRTC_CUR_EN);
+        }
         status = NO_ERROR;
         break;
 
@@ -790,7 +982,31 @@ static BOOLEAN R128StartIO(
         break;
 
     case IOCTL_VIDEO_SET_COLOR_REGISTERS:
-        status = NO_ERROR;
+        if (RequestPacket->InputBufferLength < sizeof(VIDEO_CLUT)) {
+            status = ERROR_INSUFFICIENT_BUFFER;
+        } else {
+            PVIDEO_CLUT clut = (PVIDEO_CLUT)RequestPacket->InputBuffer;
+            ULONG count = clut->NumEntries;
+            ULONG first = clut->FirstEntry;
+            ULONG needed = FIELD_OFFSET(VIDEO_CLUT, LookupTable) + count * sizeof(ULONG);
+            if (count == 0) {
+                status = NO_ERROR;
+            } else if (RequestPacket->InputBufferLength < needed || first + count > 256u) {
+                status = ERROR_INVALID_PARAMETER;
+            } else {
+                const VIDEO_CLUTDATA *entries = (const VIDEO_CLUTDATA *)(
+                    (const UCHAR *)clut + FIELD_OFFSET(VIDEO_CLUT, LookupTable));
+                ULONG i;
+                R128Write32(ext, R128_PALETTE_INDEX, first);
+                for (i = 0; i < count; i++) {
+                    ULONG r = entries[i].Red;
+                    ULONG g = entries[i].Green;
+                    ULONG b = entries[i].Blue;
+                    R128Write32(ext, R128_PALETTE_DATA, (r << 16) | (g << 8) | b);
+                }
+                status = NO_ERROR;
+            }
+        }
         break;
 
     case IOCTL_R128_GET_HW_INFO:
@@ -826,6 +1042,7 @@ ULONG DriverEntry(PVOID Context1, PVOID Context2) {
     initData.HwFindAdapter = R128FindAdapter;
     initData.HwInitialize = R128Initialize;
     initData.HwStartIO = R128StartIO;
+    initData.HwResetHw = R128ResetHw;
     initData.HwDeviceExtensionSize = sizeof(R128_DEVICE_EXT);
     initData.AdapterInterfaceType = PCIBus;
 

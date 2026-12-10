@@ -1,6 +1,34 @@
 // ATI Rage 128 NT4 GDI drawing hooks (2D hardware acceleration + shadow-RAM fallback).
 #include "r128disp.h"
 
+// Map Windows GDI binary raster op (R2_BLACK=1 .. R2_WHITE=16) to 8-bit ROP3 (P/D).
+static const BYTE s_MixToRop3[16] = {
+    0x00u, // R2_BLACK        (0)
+    0x05u, // R2_NOTMERGEPEN  (DPon)
+    0x0Au, // R2_MASKNOTPEN   (DPna)
+    0x0Fu, // R2_NOTCOPYPEN   (Pn)
+    0x50u, // R2_MASKPENNOT   (PDna)
+    0x55u, // R2_NOT          (Dn)
+    0x5Au, // R2_XORPEN       (DPx)
+    0x5Fu, // R2_NOTMASKPEN   (DPan)
+    0xA0u, // R2_MASKPEN      (DPa)
+    0xA5u, // R2_NOTXORPEN    (PDxn)
+    0xAAu, // R2_NOP          (D)
+    0xAFu, // R2_MERGENOTPEN  (DPno)
+    0xF0u, // R2_COPYPEN      (P)
+    0xF5u, // R2_MERGEPENNOT  (PDno)
+    0xFAu, // R2_MERGEPEN     (DPo)
+    0xFFu  // R2_WHITE        (1)
+};
+
+static ULONG R128MixToRop3(MIX mix) {
+    ULONG fg = (mix & 0xFFu);
+    if (fg < 1u || fg > 16u) {
+        return 0xF0u;
+    }
+    return (ULONG)s_MixToRop3[fg - 1u];
+}
+
 static BOOL R128IsDeviceSurf(SURFOBJ *pso) {
     return (pso != NULL && pso->iType == STYPE_DEVICE && pso->dhsurf != NULL);
 }
@@ -14,6 +42,112 @@ static SURFOBJ *R128ShadowOf(SURFOBJ *pso, PR128_PDEV *ppdevOut) {
         return ppdev->psoShadow;
     }
     return pso;
+}
+
+static PR128_RBRUSH R128GetRealizedBrush(BRUSHOBJ *pbo) {
+    if (pbo == NULL || pbo->iSolidColor != 0xFFFFFFFFu) {
+        return NULL;
+    }
+    if (pbo->pvRbrush != NULL) {
+        return (PR128_RBRUSH)pbo->pvRbrush;
+    }
+    return (PR128_RBRUSH)BRUSHOBJ_pvGetRbrush(pbo);
+}
+
+BOOL APIENTRY DrvRealizeBrush(
+    BRUSHOBJ *pbo,
+    SURFOBJ  *psoTarget,
+    SURFOBJ  *psoPattern,
+    SURFOBJ  *psoMask,
+    XLATEOBJ *pxlo,
+    ULONG     iHatch
+    )
+{
+    PR128_RBRUSH prb;
+    BYTE pat[8];
+    ULONG foreColor = 0, backColor = 0;
+    const BYTE *src;
+    LONG delta, row;
+
+    (VOID)psoTarget;
+    (VOID)psoMask;
+    (VOID)iHatch;
+
+    if (pbo == NULL || psoPattern == NULL ||
+        psoPattern->sizlBitmap.cx != 8 || psoPattern->sizlBitmap.cy != 8 ||
+        psoPattern->pvScan0 == NULL) {
+        return FALSE;
+    }
+
+    src = (const BYTE *)psoPattern->pvScan0;
+    delta = psoPattern->lDelta;
+
+    if (psoPattern->iBitmapFormat == BMF_1BPP) {
+        if (pxlo != NULL) {
+            backColor = XLATEOBJ_iXlate(pxlo, 0u);
+            foreColor = XLATEOBJ_iXlate(pxlo, 1u);
+        } else {
+            backColor = 0x00000000u;
+            foreColor = 0xFFFFFFFFu;
+        }
+        for (row = 0; row < 8; row++) {
+            pat[row] = *src;
+            src += delta;
+        }
+    } else if (psoPattern->iBitmapFormat == BMF_8BPP ||
+               psoPattern->iBitmapFormat == BMF_16BPP ||
+               psoPattern->iBitmapFormat == BMF_32BPP) {
+        // Realize 8x8 color patterns that use at most 2 distinct colors (e.g. UI dithers/stipples).
+        BOOL haveC0 = FALSE, haveC1 = FALSE;
+        BOOL needXlate = (pxlo != NULL && (pxlo->flXlate & XO_TRIVIAL) == 0);
+        ULONG c0 = 0, c1 = 0;
+
+        for (row = 0; row < 8; row++) {
+            BYTE bits = 0;
+            LONG col;
+            for (col = 0; col < 8; col++) {
+                ULONG pix;
+                if (psoPattern->iBitmapFormat == BMF_32BPP) {
+                    pix = ((const ULONG *)src)[col];
+                } else if (psoPattern->iBitmapFormat == BMF_16BPP) {
+                    pix = ((const USHORT *)src)[col];
+                } else {
+                    pix = src[col];
+                }
+                if (needXlate) {
+                    pix = XLATEOBJ_iXlate(pxlo, pix);
+                }
+                if (!haveC0) {
+                    c0 = pix;
+                    haveC0 = TRUE;
+                } else if (pix != c0) {
+                    if (!haveC1) {
+                        c1 = pix;
+                        haveC1 = TRUE;
+                    } else if (pix != c1) {
+                        return FALSE;
+                    }
+                    bits |= (BYTE)(0x80u >> col);
+                }
+            }
+            pat[row] = bits;
+            src += delta;
+        }
+        backColor = c0;
+        foreColor = haveC1 ? c1 : c0;
+    } else {
+        return FALSE;
+    }
+
+    prb = (PR128_RBRUSH)BRUSHOBJ_pvAllocRbrush(pbo, sizeof(R128_RBRUSH));
+    if (prb == NULL) {
+        return FALSE;
+    }
+
+    prb->ulForeColor = foreColor;
+    prb->ulBackColor = backColor;
+    memcpy(prb->ajPattern, pat, 8);
+    return TRUE;
 }
 
 static VOID R128PathDirtyRect(PR128_PDEV ppdev, PATHOBJ *ppo, CLIPOBJ *pco, LINEATTRS *pla, RECTL *out) {
@@ -70,7 +204,7 @@ BOOL APIENTRY DrvCopyBits(
 
     // Screen-to-screen copy without palette translation: execute on Rage 128 2D engine.
     if (ppdevSrc == ppdevDst && (pxlo == NULL || (pxlo->flXlate & XO_TRIVIAL) != 0)) {
-        R128HwScreenBlitClipped(ppdevDst, pco, prclDst, pptlSrc);
+        R128HwScreenBlitRopClipped(ppdevDst, pco, prclDst, pptlSrc, 0xCCu, 0u, FALSE);
     } else {
         R128FlushClipped(ppdevDst, pco, prclDst);
     }
@@ -102,25 +236,43 @@ BOOL APIENTRY DrvBitBlt(
         return ok;
     }
 
-    if (psoMask == NULL) {
-        // Solid fill fast paths: BLACKNESS (0x0000), WHITENESS (0xFFFF), PATCOPY (0xF0F0).
-        if (rop4 == 0x0000u) {
-            R128HwSolidFillClipped(ppdevDst, pco, prclDst, 0x00000000u);
-            return TRUE;
+    if (psoMask == NULL && (rop4 & 0xFFu) == ((rop4 >> 8) & 0xFFu)) {
+        ULONG rop3 = rop4 & 0xFFu;
+        BOOL usesSrc = (((rop3 >> 2) & 0x33u) != (rop3 & 0x33u));
+        BOOL usesPat = (((rop3 >> 4) & 0x0Fu) != (rop3 & 0x0Fu));
+
+        if (rop3 == 0xAAu) {
+            return TRUE; // NOP
         }
-        if (rop4 == 0xFFFFu) {
-            R128HwSolidFillClipped(ppdevDst, pco, prclDst, 0xFFFFFFFFu);
-            return TRUE;
-        }
-        if (rop4 == 0xF0F0u && pbo != NULL && pbo->iSolidColor != 0xFFFFFFFFu) {
-            R128HwSolidFillClipped(ppdevDst, pco, prclDst, pbo->iSolidColor);
-            return TRUE;
-        }
-        // Screen-to-screen SRCCOPY (0xCCCC) fast path.
-        if (rop4 == 0xCCCCu && ppdevSrc == ppdevDst && pptlSrc != NULL &&
-            (pxlo == NULL || (pxlo->flXlate & XO_TRIVIAL) != 0)) {
-            R128HwScreenBlitClipped(ppdevDst, pco, prclDst, pptlSrc);
-            return TRUE;
+
+        if (!usesSrc) {
+            if (!usesPat) {
+                // BLACKNESS (0x00), DSTINVERT (0x55), WHITENESS (0xFF).
+                R128HwSolidFillRopClipped(ppdevDst, pco, prclDst, 0u, rop3);
+                return TRUE;
+            }
+            if (pbo != NULL && pbo->iSolidColor != 0xFFFFFFFFu) {
+                R128HwSolidFillRopClipped(ppdevDst, pco, prclDst, pbo->iSolidColor, rop3);
+                return TRUE;
+            }
+            if (pbo != NULL) {
+                PR128_RBRUSH prb = R128GetRealizedBrush(pbo);
+                if (prb != NULL) {
+                    R128HwMonoPatternFillClipped(ppdevDst, pco, prclDst, prb, pptlBrush, rop3);
+                    return TRUE;
+                }
+            }
+        } else if (ppdevSrc == ppdevDst && pptlSrc != NULL &&
+                   (pxlo == NULL || (pxlo->flXlate & XO_TRIVIAL) != 0)) {
+            if (!usesPat) {
+                // SRCCOPY (0xCC), SRCINVERT (0x66), SRCPAINT (0xEE), SRCAND (0x88), NOTSRCCOPY (0x33), etc.
+                R128HwScreenBlitRopClipped(ppdevDst, pco, prclDst, pptlSrc, rop3, 0u, FALSE);
+                return TRUE;
+            }
+            if (pbo != NULL && pbo->iSolidColor != 0xFFFFFFFFu) {
+                R128HwScreenBlitRopClipped(ppdevDst, pco, prclDst, pptlSrc, rop3, pbo->iSolidColor, TRUE);
+                return TRUE;
+            }
         }
     }
 
@@ -145,12 +297,31 @@ BOOL APIENTRY DrvPaint(
         return ok;
     }
 
-    if ((mix & 0xFFFFu) == ((R2_COPYPEN << 8) | R2_COPYPEN) &&
-        pbo != NULL && pbo->iSolidColor != 0xFFFFFFFFu) {
-        R128HwSolidFillClipped(ppdev, pco, &pco->rclBounds, pbo->iSolidColor);
-    } else {
-        R128FlushClipped(ppdev, pco, &pco->rclBounds);
+    if ((mix & 0xFFu) == ((mix >> 8) & 0xFFu)) {
+        ULONG rop3 = R128MixToRop3(mix);
+        BOOL usesPat = (((rop3 >> 4) & 0x0Fu) != (rop3 & 0x0Fu));
+
+        if (rop3 == 0xAAu) {
+            return TRUE;
+        }
+        if (!usesPat) {
+            R128HwSolidFillRopClipped(ppdev, pco, &pco->rclBounds, 0u, rop3);
+            return TRUE;
+        }
+        if (pbo != NULL && pbo->iSolidColor != 0xFFFFFFFFu) {
+            R128HwSolidFillRopClipped(ppdev, pco, &pco->rclBounds, pbo->iSolidColor, rop3);
+            return TRUE;
+        }
+        if (pbo != NULL) {
+            PR128_RBRUSH prb = R128GetRealizedBrush(pbo);
+            if (prb != NULL) {
+                R128HwMonoPatternFillClipped(ppdev, pco, &pco->rclBounds, prb, pptlBrushOrg, rop3);
+                return TRUE;
+            }
+        }
     }
+
+    R128FlushClipped(ppdev, pco, &pco->rclBounds);
     return TRUE;
 }
 
@@ -176,10 +347,27 @@ BOOL APIENTRY DrvTextOut(
         return ok;
     }
 
-    if (prclOpaque != NULL) {
-        R128FlushClipped(ppdev, pco, prclOpaque);
+    // Hardware monochrome glyph expansion via HOST_DATA when brushes/mix are standard solid COPYPEN.
+    if ((mix & 0xFFFFu) == ((R2_COPYPEN << 8) | R2_COPYPEN) &&
+        pboFore != NULL && pboFore->iSolidColor != 0xFFFFFFFFu &&
+        (prclOpaque == NULL || (pboOpaque != NULL && pboOpaque->iSolidColor != 0xFFFFFFFFu))) {
+        ULONG opaqueColor = (prclOpaque != NULL) ? pboOpaque->iSolidColor : 0u;
+        if (R128HwTextOut(ppdev, pstro, pco, prclOpaque, prclExtra, pboFore->iSolidColor, opaqueColor)) {
+            return TRUE;
+        }
     }
-    if (pstro != NULL) {
+
+    // Fallback: avoid double-flushing when rclBkGround lies inside prclOpaque.
+    if (prclOpaque != NULL && pstro != NULL) {
+        const RECTL *tb = &pstro->rclBkGround;
+        R128FlushClipped(ppdev, pco, prclOpaque);
+        if (tb->left < prclOpaque->left || tb->top < prclOpaque->top ||
+            tb->right > prclOpaque->right || tb->bottom > prclOpaque->bottom) {
+            R128FlushClipped(ppdev, pco, tb);
+        }
+    } else if (prclOpaque != NULL) {
+        R128FlushClipped(ppdev, pco, prclOpaque);
+    } else if (pstro != NULL) {
         R128FlushClipped(ppdev, pco, &pstro->rclBkGround);
     }
 
@@ -291,6 +479,35 @@ BOOL APIENTRY DrvLineTo(
 
     ok = EngLineTo(dst, pco, pbo, x1, y1, x2, y2, prclBounds, mix);
     if (ok && ppdev != NULL) {
+        // Accelerate axis-aligned solid lines directly as 1px hardware fills (last pixel excluded).
+        if ((x1 == x2 || y1 == y2) &&
+            (mix & 0xFFu) == ((mix >> 8) & 0xFFu)) {
+            ULONG rop3 = R128MixToRop3(mix);
+            BOOL usesPat = (((rop3 >> 4) & 0x0Fu) != (rop3 & 0x0Fu));
+            if (rop3 == 0xAAu) {
+                return TRUE;
+            }
+            if (!usesPat || (pbo != NULL && pbo->iSolidColor != 0xFFFFFFFFu)) {
+                RECTL lineRc;
+                if (y1 == y2) {
+                    if (x1 < x2) { lineRc.left = x1; lineRc.right = x2; }
+                    else         { lineRc.left = x2 + 1; lineRc.right = x1 + 1; }
+                    lineRc.top = y1;
+                    lineRc.bottom = y1 + 1;
+                } else {
+                    if (y1 < y2) { lineRc.top = y1; lineRc.bottom = y2; }
+                    else         { lineRc.top = y2 + 1; lineRc.bottom = y1 + 1; }
+                    lineRc.left = x1;
+                    lineRc.right = x1 + 1;
+                }
+                if (lineRc.left < lineRc.right && lineRc.top < lineRc.bottom) {
+                    R128HwSolidFillRopClipped(
+                        ppdev, pco, &lineRc, usesPat ? pbo->iSolidColor : 0u, rop3);
+                }
+                return TRUE;
+            }
+        }
+
         if (prclBounds != NULL) {
             R128FlushClipped(ppdev, pco, prclBounds);
         } else {

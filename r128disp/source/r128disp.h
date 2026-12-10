@@ -27,6 +27,12 @@ typedef LONG HRESULT;
     HOOK_STRETCHBLT \
     )
 
+typedef struct _R128_RBRUSH {
+    ULONG ulForeColor;
+    ULONG ulBackColor;
+    BYTE  ajPattern[8]; // 8x8 1bpp pattern, MSB-first (bit 7 = x=0)
+} R128_RBRUSH, *PR128_RBRUSH;
+
 typedef struct _R128_PDEV {
     HANDLE   hDriver;
     HDEV     hdevEng;
@@ -52,23 +58,57 @@ typedef struct _R128_PDEV {
     BOOL     bBusLittleEndian;
     BOOL     bAccelEnabled;
     BOOL     bHwBusy;
-    ULONG    ulDstDataType; // R128_GMC_DST_32BPP or R128_GMC_DST_16BPP
+    ULONG    ulFifoSlots;
+    ULONG    ulDstDataType; // R128_GMC_DST_32BPP, _16BPP, or _8BPP_CI
+
+    // 64x64 monochrome hardware cursor state.
+    ULONG    ulCursorOffset;
+    BOOL     bCursorEnabled;
+    BOOL     bCursorVisible;
+    LONG     xCursorHot;
+    LONG     yCursorHot;
 } R128_PDEV, *PR128_PDEV;
 
 // Surface & mode helpers (enable.c).
 DWORD R128GetAvailableModes(HANDLE hDriver, PVIDEO_MODE_INFORMATION *ModeTable, DWORD *ModeSize);
+BOOL APIENTRY DrvSetPalette(
+    DHPDEV dhpdev, PALOBJ *ppalo, FLONG fl, ULONG iStart, ULONG cColors);
+ULONG APIENTRY DrvDitherColor(
+    DHPDEV dhpdev, ULONG iMode, ULONG rgb, ULONG *pul);
 
-// 2D hardware acceleration and shadow-to-VRAM flushing (accel.c).
+// Hardware cursor (pointer.c).
+VOID R128InitPointer(PR128_PDEV ppdev);
+VOID R128HidePointer(PR128_PDEV ppdev);
+VOID APIENTRY DrvMovePointer(SURFOBJ *pso, LONG x, LONG y, RECTL *prcl);
+ULONG APIENTRY DrvSetPointerShape(
+    SURFOBJ *pso, SURFOBJ *psoMask, SURFOBJ *psoColor, XLATEOBJ *pxlo,
+    LONG xHot, LONG yHot, LONG x, LONG y, RECTL *prcl, FLONG fl);
+
+// MMIO, 2D hardware acceleration, and shadow-to-VRAM flushing (accel.c).
+ULONG R128MmioRead32(PR128_PDEV ppdev, ULONG Offset);
+VOID R128MmioWrite32(PR128_PDEV ppdev, ULONG Offset, ULONG Value);
 VOID R128WaitIdle(PR128_PDEV ppdev);
 VOID R128HwInit(PR128_PDEV ppdev);
 VOID R128FlushRect(PR128_PDEV ppdev, const RECTL *prcl);
 VOID R128FlushClipped(PR128_PDEV ppdev, CLIPOBJ *pco, const RECTL *prcl);
 VOID R128HwSolidFillRect(PR128_PDEV ppdev, const RECTL *prcl, ULONG color);
-VOID R128HwSolidFillClipped(PR128_PDEV ppdev, CLIPOBJ *pco, const RECTL *prcl, ULONG color);
-VOID R128HwScreenBlitRect(PR128_PDEV ppdev, const RECTL *prclDst, LONG srcX, LONG srcY);
-VOID R128HwScreenBlitClipped(PR128_PDEV ppdev, CLIPOBJ *pco, const RECTL *prclDst, const POINTL *pptlSrc);
+VOID R128HwSolidFillRopClipped(
+    PR128_PDEV ppdev, CLIPOBJ *pco, const RECTL *prcl, ULONG color, ULONG rop3);
+VOID R128HwMonoPatternFillClipped(
+    PR128_PDEV ppdev, CLIPOBJ *pco, const RECTL *prcl,
+    const R128_RBRUSH *prb, const POINTL *pptlBrush, ULONG rop3);
+VOID R128HwScreenBlitRopClipped(
+    PR128_PDEV ppdev, CLIPOBJ *pco, const RECTL *prclDst, const POINTL *pptlSrc,
+    ULONG rop3, ULONG solidColor, BOOL useSolidBrush);
+BOOL R128HwTextOut(
+    PR128_PDEV ppdev, STROBJ *pstro, CLIPOBJ *pco,
+    const RECTL *prclOpaque, const RECTL *prclExtra,
+    ULONG foreColor, ULONG opaqueColor);
 
 // GDI drawing hooks (draw.c).
+BOOL APIENTRY DrvRealizeBrush(
+    BRUSHOBJ *pbo, SURFOBJ *psoTarget, SURFOBJ *psoPattern,
+    SURFOBJ *psoMask, XLATEOBJ *pxlo, ULONG iHatch);
 BOOL APIENTRY DrvCopyBits(
     SURFOBJ *psoDst, SURFOBJ *psoSrc, CLIPOBJ *pco, XLATEOBJ *pxlo,
     RECTL *prclDst, POINTL *pptlSrc);

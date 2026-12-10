@@ -51,8 +51,14 @@
 #define R128_DST_Y_X                    0x1438u
 #define R128_DST_HEIGHT_WIDTH           0x143Cu
 #define R128_DP_GUI_MASTER_CNTL         0x146Cu
+#define R128_BRUSH_Y_X                  0x1474u
 #define R128_DP_BRUSH_BKGD_CLR          0x1478u
 #define R128_DP_BRUSH_FRGD_CLR          0x147Cu
+#define R128_BRUSH_DATA0                0x1480u
+#define R128_BRUSH_DATA1                0x1484u
+#define R128_DP_SRC_FRGD_CLR            0x15D8u
+#define R128_DP_SRC_BKGD_CLR            0x15DCu
+#define R128_AUX_SC_CNTL                0x1660u
 #define R128_DP_CNTL                    0x16C0u
 #define R128_DP_DATATYPE                0x16C4u
 #define R128_DP_MIX                     0x16C8u
@@ -63,6 +69,15 @@
 #define R128_SC_TOP_LEFT                0x16ECu
 #define R128_SC_BOTTOM_RIGHT            0x16F0u
 #define R128_GUI_STAT                   0x1740u
+#define R128_HOST_DATA0                 0x17C0u
+#define R128_HOST_DATA1                 0x17C4u
+#define R128_HOST_DATA2                 0x17C8u
+#define R128_HOST_DATA3                 0x17CCu
+#define R128_HOST_DATA4                 0x17D0u
+#define R128_HOST_DATA5                 0x17D4u
+#define R128_HOST_DATA6                 0x17D8u
+#define R128_HOST_DATA7                 0x17DCu
+#define R128_HOST_DATA_LAST             0x17E0u
 #define R128_SCALE_3D_CNTL              0x1A00u
 
 // CLOCK_CNTL_INDEX bits & indirect PLL register indices.
@@ -73,6 +88,8 @@
 #define R128_PLL_PPLL_CNTL              0x02u
 #define R128_PLL_PPLL_REF_DIV           0x03u
 #define R128_PLL_PPLL_DIV_0             0x04u
+#define R128_PLL_PPLL_DIV_1             0x05u
+#define R128_PLL_PPLL_DIV_2             0x06u
 #define R128_PLL_PPLL_DIV_3             0x07u
 #define R128_PLL_VCLK_ECP_CNTL          0x08u
 #define R128_PLL_HTOTAL_CNTL            0x09u
@@ -97,9 +114,13 @@
 #define R128_CRTC_PIX_WIDTH_16BPP       (4u << 8)
 #define R128_CRTC_PIX_WIDTH_32BPP       (6u << 8)
 #define R128_CRTC_CUR_EN                (1u << 16)
+#define R128_CRTC_CUR_MODE_MASK         (7u << 17)
 #define R128_CRTC_EXT_DISP_EN           (1u << 24)
 #define R128_CRTC_EN                    (1u << 25)
 #define R128_CRTC_DISP_REQ_EN_B         (1u << 26)
+
+// CUR_OFFSET / CUR_HORZ_VERT_POSN / CUR_HORZ_VERT_OFF lock bit.
+#define R128_CUR_LOCK                   (1u << 31)
 
 // CRTC_EXT_CNTL bits.
 #define R128_VGA_ATI_LINEAR             (1u << 6)
@@ -132,18 +153,31 @@
 // DP_GUI_MASTER_CNTL bits.
 #define R128_GMC_SRC_PITCH_OFFSET_CNTL  (1u << 0)
 #define R128_GMC_DST_PITCH_OFFSET_CNTL  (1u << 1)
+#define R128_GMC_SRC_CLIPPING           (1u << 2)
+#define R128_GMC_DST_CLIPPING           (1u << 3)
+#define R128_GMC_BRUSH_8X8_MONO_FG_BG   (0u << 4)
+#define R128_GMC_BRUSH_8X8_MONO_FG_LA   (1u << 4)
 #define R128_GMC_BRUSH_SOLID_COLOR      (13u << 4)
 #define R128_GMC_BRUSH_NONE             (15u << 4)
+#define R128_GMC_DST_8BPP_CI            (2u << 8)
 #define R128_GMC_DST_16BPP              (4u << 8)
 #define R128_GMC_DST_32BPP              (6u << 8)
+#define R128_GMC_SRC_DATATYPE_MONO_FG_BG (0u << 12)
+#define R128_GMC_SRC_DATATYPE_MONO_FG_LA (1u << 12)
 #define R128_GMC_SRC_DATATYPE_COLOR     (3u << 12)
+#define R128_GMC_BYTE_MSB_TO_LSB        (0u << 14)
 #define R128_GMC_BYTE_PIX_ORDER_LSB     (1u << 14)
 #define R128_GMC_ROP3_SRCCOPY           (0xCCu << 16)
 #define R128_GMC_ROP3_PATCOPY           (0xF0u << 16)
 #define R128_GMC_DP_SRC_RECT            (2u << 24)
+#define R128_GMC_DP_SRC_HOST_DATA       (3u << 24)
 #define R128_GMC_CLR_CMP_CNTL_DIS       (1u << 28)
 #define R128_GMC_AUX_CLIP_DIS           (1u << 29)
 #define R128_GMC_WR_MSK_DIS             (1u << 30)
+#define R128_GMC_LD_BRUSH_Y_X           (1u << 31)
+
+// DP_DATATYPE bits.
+#define R128_HOST_BIG_ENDIAN_EN         (1u << 29)
 
 // DP_CNTL bits.
 #define R128_DST_X_LEFT_TO_RIGHT        (1u << 0)

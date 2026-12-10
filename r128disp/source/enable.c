@@ -1,15 +1,6 @@
 // ATI Rage 128 NT4 GDI display driver lifecycle, mode enumeration, and surface setup.
 #include "r128disp.h"
 
-BOOL APIENTRY DrvSetPalette(
-    DHPDEV dhpdev, PALOBJ *ppalo, FLONG fl, ULONG iStart, ULONG cColors);
-VOID APIENTRY DrvMovePointer(SURFOBJ *pso, LONG x, LONG y, RECTL *prcl);
-ULONG APIENTRY DrvSetPointerShape(
-    SURFOBJ *pso, SURFOBJ *psoMask, SURFOBJ *psoColor, XLATEOBJ *pxlo,
-    LONG xHot, LONG yHot, LONG x, LONG y, RECTL *prcl, FLONG fl);
-ULONG APIENTRY DrvDitherColor(
-    DHPDEV dhpdev, ULONG iMode, ULONG rgb, ULONG *pul);
-
 static DRVFN s_DrvFns[] = {
     { INDEX_DrvEnablePDEV,          (PFN)DrvEnablePDEV          },
     { INDEX_DrvCompletePDEV,        (PFN)DrvCompletePDEV        },
@@ -21,6 +12,7 @@ static DRVFN s_DrvFns[] = {
     { INDEX_DrvMovePointer,         (PFN)DrvMovePointer         },
     { INDEX_DrvSetPointerShape,     (PFN)DrvSetPointerShape     },
     { INDEX_DrvDitherColor,         (PFN)DrvDitherColor         },
+    { INDEX_DrvRealizeBrush,        (PFN)DrvRealizeBrush        },
     { INDEX_DrvGetModes,            (PFN)DrvGetModes            },
     { INDEX_DrvCopyBits,            (PFN)DrvCopyBits            },
     { INDEX_DrvBitBlt,              (PFN)DrvBitBlt              },
@@ -32,6 +24,60 @@ static DRVFN s_DrvFns[] = {
     { INDEX_DrvLineTo,              (PFN)DrvLineTo              },
     { INDEX_DrvStretchBlt,          (PFN)DrvStretchBlt          },
 };
+
+// Standard 20 Windows system colors (placed at indices 0..9 and 246..255 for 8bpp modes).
+static const ULONG s_SysColors20[20] = {
+    0x000000u, 0x000080u, 0x008000u, 0x008080u, 0x800000u,
+    0x800080u, 0x808000u, 0xC0C0C0u, 0xC0DCC0u, 0xF0CAA6u,
+    0xF0FBFFu, 0xA4A0A0u, 0x808080u, 0x0000FFu, 0x00FF00u,
+    0x00FFFFu, 0xFF0000u, 0xFF00FFu, 0xFFFF00u, 0xFFFFFFu,
+};
+
+static VOID R128BuildDefault8bppPalette(ULONG *pal256) {
+    ULONG i;
+    BYTE r = 0, g = 0, b = 0;
+
+    for (i = 0; i < 256u; i++) {
+        pal256[i] = (ULONG)r | ((ULONG)g << 8) | ((ULONG)b << 16);
+        r = (BYTE)(r + 32u);
+        if (r == 0) {
+            g = (BYTE)(g + 32u);
+            if (g == 0) {
+                b = (BYTE)(b + 64u);
+            }
+        }
+    }
+    for (i = 0; i < 10u; i++) {
+        pal256[i] = s_SysColors20[i];
+        pal256[246u + i] = s_SysColors20[10u + i];
+    }
+}
+
+static VOID R128LoadDefault8bppDac(PR128_PDEV ppdev) {
+    BYTE clutBuf[FIELD_OFFSET(VIDEO_CLUT, LookupTable) + 256u * sizeof(VIDEO_CLUTDATA)];
+    PVIDEO_CLUT clut = (PVIDEO_CLUT)clutBuf;
+    PVIDEO_CLUTDATA entries = (PVIDEO_CLUTDATA)(clutBuf + FIELD_OFFSET(VIDEO_CLUT, LookupTable));
+    ULONG pal[256];
+    ULONG i;
+    DWORD returned = 0;
+
+    R128BuildDefault8bppPalette(pal);
+    clut->NumEntries = 256;
+    clut->FirstEntry = 0;
+    for (i = 0; i < 256u; i++) {
+        entries[i].Red = (UCHAR)(pal[i] & 0xFFu);
+        entries[i].Green = (UCHAR)((pal[i] >> 8) & 0xFFu);
+        entries[i].Blue = (UCHAR)((pal[i] >> 16) & 0xFFu);
+        entries[i].Unused = 0;
+    }
+    EngDeviceIoControl(
+        ppdev->hDriver,
+        IOCTL_VIDEO_SET_COLOR_REGISTERS,
+        clutBuf, sizeof(clutBuf),
+        NULL, 0,
+        &returned
+        );
+}
 
 static const DEVINFO s_DefaultDevInfo = {
     GCAPS_OPAQUERECT,
@@ -102,11 +148,11 @@ DWORD R128GetAvailableModes(
         return 0;
     }
 
-    // Filter to linear 16bpp and 32bpp graphics modes.
+    // Filter to linear 8bpp, 16bpp, and 32bpp graphics modes.
     cur = buf;
     for (i = 0; i < numModes.NumModes; i++) {
         ULONG bpp = cur->BitsPerPlane * cur->NumberOfPlanes;
-        if (cur->NumberOfPlanes != 1 || (bpp != 16u && bpp != 32u) ||
+        if (cur->NumberOfPlanes != 1 || (bpp != 8u && bpp != 16u && bpp != 32u) ||
             (cur->AttributeFlags & VIDEO_MODE_GRAPHICS) == 0) {
             cur->Length = 0;
         }
@@ -252,7 +298,13 @@ DHPDEV APIENTRY DrvEnablePDEV(
     ppdev->flRed = selected->RedMask;
     ppdev->flGreen = selected->GreenMask;
     ppdev->flBlue = selected->BlueMask;
-    ppdev->ulDstDataType = (ppdev->ulBitCount == 32u) ? R128_GMC_DST_32BPP : R128_GMC_DST_16BPP;
+    if (ppdev->ulBitCount == 32u) {
+        ppdev->ulDstDataType = R128_GMC_DST_32BPP;
+    } else if (ppdev->ulBitCount == 16u) {
+        ppdev->ulDstDataType = R128_GMC_DST_16BPP;
+    } else {
+        ppdev->ulDstDataType = R128_GMC_DST_8BPP_CI;
+    }
 
     memset(&gdiInfo, 0, sizeof(gdiInfo));
     gdiInfo.ulVersion = GDI_DRIVER_VERSION;
@@ -270,9 +322,9 @@ DHPDEV APIENTRY DrvEnablePDEV(
     gdiInfo.ulLogPixelsX = (pDevMode->dmLogPixels != 0) ? pDevMode->dmLogPixels : 96u;
     gdiInfo.ulLogPixelsY = (pDevMode->dmLogPixels != 0) ? pDevMode->dmLogPixels : 96u;
     gdiInfo.flTextCaps = TC_RA_ABLE;
-    gdiInfo.flRaster = 0;
-    gdiInfo.ulNumColors = (ULONG)-1;
-    gdiInfo.ulNumPalReg = 0;
+    gdiInfo.flRaster = (ppdev->ulBitCount == 8u) ? RC_PALETTE : 0u;
+    gdiInfo.ulNumColors = (ppdev->ulBitCount == 8u) ? 20u : (ULONG)-1;
+    gdiInfo.ulNumPalReg = (ppdev->ulBitCount == 8u) ? 256u : 0u;
     gdiInfo.ulDACRed = selected->NumberRedBits;
     gdiInfo.ulDACGreen = selected->NumberGreenBits;
     gdiInfo.ulDACBlue = selected->NumberBlueBits;
@@ -285,7 +337,13 @@ DHPDEV APIENTRY DrvEnablePDEV(
     gdiInfo.ulPrimaryOrder = PRIMARY_ORDER_CBA;
     gdiInfo.ulHTPatternSize = HT_PATSIZE_4x4_M;
     gdiInfo.flHTFlags = HT_FLAG_ADDITIVE_PRIMS;
-    gdiInfo.ulHTOutputFormat = (ppdev->ulBitCount == 32u) ? HT_FORMAT_32BPP : HT_FORMAT_16BPP;
+    if (ppdev->ulBitCount == 32u) {
+        gdiInfo.ulHTOutputFormat = HT_FORMAT_32BPP;
+    } else if (ppdev->ulBitCount == 16u) {
+        gdiInfo.ulHTOutputFormat = HT_FORMAT_16BPP;
+    } else {
+        gdiInfo.ulHTOutputFormat = HT_FORMAT_8BPP;
+    }
 
     gdiInfo.ciDevice.Red.x = 6700;
     gdiInfo.ciDevice.Red.y = 3300;
@@ -302,16 +360,29 @@ DHPDEV APIENTRY DrvEnablePDEV(
     EngFreeMem(modeTable);
 
     devInfo = s_DefaultDevInfo;
-    devInfo.iDitherFormat = (ppdev->ulBitCount == 32u) ? BMF_32BPP : BMF_16BPP;
+    if (ppdev->ulBitCount == 32u) {
+        devInfo.iDitherFormat = BMF_32BPP;
+    } else if (ppdev->ulBitCount == 16u) {
+        devInfo.iDitherFormat = BMF_16BPP;
+    } else {
+        devInfo.iDitherFormat = BMF_8BPP;
+        devInfo.flGraphicsCaps |= GCAPS_PALMANAGED;
+    }
 
-    ppdev->hpalDefault = EngCreatePalette(
-        PAL_BITFIELDS,
-        0,
-        NULL,
-        ppdev->flRed,
-        ppdev->flGreen,
-        ppdev->flBlue
-        );
+    if (ppdev->ulBitCount == 8u) {
+        ULONG pal256[256];
+        R128BuildDefault8bppPalette(pal256);
+        ppdev->hpalDefault = EngCreatePalette(PAL_INDEXED, 256, pal256, 0, 0, 0);
+    } else {
+        ppdev->hpalDefault = EngCreatePalette(
+            PAL_BITFIELDS,
+            0,
+            NULL,
+            ppdev->flRed,
+            ppdev->flGreen,
+            ppdev->flBlue
+            );
+    }
     if (ppdev->hpalDefault == NULL) {
         EngFreeMem(ppdev);
         return NULL;
@@ -384,7 +455,12 @@ static BOOL R128EnableHardware(PR128_PDEV ppdev, BOOL mapMemory) {
         }
     }
 
+    if (ppdev->ulBitCount == 8u) {
+        R128LoadDefault8bppDac(ppdev);
+    }
+
     R128HwInit(ppdev);
+    R128InitPointer(ppdev);
     return TRUE;
 }
 
@@ -401,7 +477,13 @@ HSURF APIENTRY DrvEnableSurface(DHPDEV dhpdev) {
 
     sizl.cx = (LONG)ppdev->cxScreen;
     sizl.cy = (LONG)ppdev->cyScreen;
-    ulFormat = (ppdev->ulBitCount == 32u) ? BMF_32BPP : BMF_16BPP;
+    if (ppdev->ulBitCount == 32u) {
+        ulFormat = BMF_32BPP;
+    } else if (ppdev->ulBitCount == 16u) {
+        ulFormat = BMF_16BPP;
+    } else {
+        ulFormat = BMF_8BPP;
+    }
     fbBytes = (ULONG)ppdev->lDelta * ppdev->cyScreen;
 
     // Allocate cached shadow framebuffer so GDI renders in native LE RAM with exact lDelta,
@@ -458,6 +540,7 @@ fail:
 VOID APIENTRY DrvDisableSurface(DHPDEV dhpdev) {
     PR128_PDEV ppdev = (PR128_PDEV)dhpdev;
 
+    R128HidePointer(ppdev);
     R128WaitIdle(ppdev);
 
     if (ppdev->hsurfEng != NULL) {
@@ -507,6 +590,7 @@ BOOL APIENTRY DrvAssertMode(DHPDEV dhpdev, BOOL bEnable) {
         R128FlushRect(ppdev, &full);
         return TRUE;
     } else {
+        R128HidePointer(ppdev);
         R128WaitIdle(ppdev);
         EngDeviceIoControl(
             ppdev->hDriver,
@@ -527,36 +611,44 @@ BOOL APIENTRY DrvSetPalette(
     ULONG   cColors
     )
 {
-    (VOID)dhpdev; (VOID)ppalo; (VOID)fl; (VOID)iStart; (VOID)cColors;
+    PR128_PDEV ppdev = (PR128_PDEV)dhpdev;
+    BYTE clutBuf[FIELD_OFFSET(VIDEO_CLUT, LookupTable) + 256u * sizeof(VIDEO_CLUTDATA)];
+    PVIDEO_CLUT clut = (PVIDEO_CLUT)clutBuf;
+    PVIDEO_CLUTDATA entries = (PVIDEO_CLUTDATA)(clutBuf + FIELD_OFFSET(VIDEO_CLUT, LookupTable));
+    DWORD returned = 0;
+    ULONG i, cb;
+
+    (VOID)fl;
+
+    if (ppdev == NULL || ppdev->ulBitCount != 8u) {
+        return TRUE;
+    }
+    if (cColors == 0) {
+        return TRUE;
+    }
+    if (iStart + cColors > 256u) {
+        return FALSE;
+    }
+
+    clut->NumEntries = (USHORT)cColors;
+    clut->FirstEntry = (USHORT)iStart;
+    if (PALOBJ_cGetColors(ppalo, iStart, cColors, (ULONG *)entries) != cColors) {
+        return FALSE;
+    }
+    for (i = 0; i < cColors; i++) {
+        entries[i].Unused = 0;
+    }
+
+    cb = FIELD_OFFSET(VIDEO_CLUT, LookupTable) + cColors * sizeof(VIDEO_CLUTDATA);
+    if (EngDeviceIoControl(
+            ppdev->hDriver,
+            IOCTL_VIDEO_SET_COLOR_REGISTERS,
+            clutBuf, cb,
+            NULL, 0,
+            &returned)) {
+        return FALSE;
+    }
     return TRUE;
-}
-
-VOID APIENTRY DrvMovePointer(
-    SURFOBJ *pso,
-    LONG     x,
-    LONG     y,
-    RECTL   *prcl
-    )
-{
-    (VOID)pso; (VOID)x; (VOID)y; (VOID)prcl;
-}
-
-ULONG APIENTRY DrvSetPointerShape(
-    SURFOBJ  *pso,
-    SURFOBJ  *psoMask,
-    SURFOBJ  *psoColor,
-    XLATEOBJ *pxlo,
-    LONG      xHot,
-    LONG      yHot,
-    LONG      x,
-    LONG      y,
-    RECTL    *prcl,
-    FLONG     fl
-    )
-{
-    (VOID)pso; (VOID)psoMask; (VOID)psoColor; (VOID)pxlo;
-    (VOID)xHot; (VOID)yHot; (VOID)x; (VOID)y; (VOID)prcl; (VOID)fl;
-    return SPS_DECLINE;
 }
 
 ULONG APIENTRY DrvDitherColor(
