@@ -4,22 +4,15 @@ THIS_MAKEFILE     := $(abspath $(lastword $(MAKEFILE_LIST)))
 CURRENT_DIRECTORY := $(abspath $(dir $(THIS_MAKEFILE)))
 
 ENTII_DIR ?= /home/lucy/Code/sources/misc/entii-for-workcubes
-PEPPC     ?= /usr/bin
+LLVM_BIN  ?= /home/lucy/Code/compiler-stuff/llvm-project/build/bin
 
 TARGET  := r128disp
 BUILD   := build
 SOURCES := source
 
-PREFIX  := powerpcle-pe-winnt-
-CC      := $(PEPPC)/$(PREFIX)gcc
-GCPP    := $(PEPPC)/$(PREFIX)cpp
-
-WINE_BIN := $(shell winepath -w $(ENTII_DIR)/msvc-ppc/bin)
-WINE_LIB := $(shell winepath -w $(ENTII_DIR)/lib)
-WINE_ENV := WINEDEBUG=-all WINEPATH="$(WINE_BIN);$(WINE_LIB)"
-WIN_RUN  := $(WINE_ENV) wine cmd.exe /c
-
-WPATH = $(subst \,\\,$(shell winepath -w $(1)))
+CC      := $(LLVM_BIN)/clang
+RC      := $(LLVM_BIN)/llvm-rc
+LD      := $(LLVM_BIN)/lld-link
 
 INCLUDE := \
 	-I$(ENTII_DIR)/nt4/sdk \
@@ -30,14 +23,14 @@ INCLUDE := \
 	-I$(CURRENT_DIRECTORY)/../inc
 
 MACHDEP := \
-	-D_WIN32_WINNT=0x0400 -mcpu=603 -mhard-float \
-	-Wno-builtin-declaration-mismatch \
-	-D"__int64=long long" -D_M_PPC -D_PPC_ -D_WIN32 \
-	-D__unaligned= -D_DLL=1 -D__STDC__=0 -D_MSC_VER=0 \
-	-D__cdecl= -D__stdcall= -fno-builtin
+	--target=powerpcle-pc-windows-msvc -mcpu=603 -mhard-float \
+	-fmsc-version=900 -fno-builtin \
+	-D_WIN32_WINNT=0x0400 -D_PPC_ -D_DLL=1
 
-CFLAGS   := -O2 -Wall -Wno-unused-function -fno-align-functions -fno-align-labels -fno-align-jumps -fno-align-loops -fno-ipa-cp $(MACHDEP) $(INCLUDE) -D_NTDRIVER_
-LDFLAGS  := -DLL -SECTION:INIT,d -NODEFAULTLIB -ALIGN:0x20 \
+CFLAGS   := -O2 -Wall -Wno-unused-function -Wno-pragma-pack \
+            -Wno-ignored-attributes -Wno-nonportable-include-path \
+            -Wno-visibility $(MACHDEP) $(INCLUDE) -D_NTDRIVER_
+LDFLAGS  := -DLL -NOIMPLIB -SECTION:INIT,d -NODEFAULTLIB -ALIGN:0x20 \
             -SUBSYSTEM:NATIVE,3.50 -VERSION:3.50 -OSVERSION:3.50 \
             -ENTRY:DrvEnableDriver -BASE:0x62200000
 LIBS     := $(ENTII_DIR)/lib/WIN32K.LIB
@@ -54,32 +47,20 @@ all: $(TARGET).dll
 $(BUILD):
 	@mkdir -p $(BUILD)
 
-$(BUILD)/%.as: $(SOURCES)/%.c | $(BUILD)
+$(BUILD)/%.obj: $(SOURCES)/%.c | $(BUILD)
 	@echo "  CC    $<"
-	@$(CC) -MMD -MP -MF $(BUILD)/$*.d $(CFLAGS) -S $< -o $@
-
-$(BUILD)/%.asm: $(BUILD)/%.as
-	@$(GCPP) -P -w -o $@ $<
-
-$(BUILD)/%.obj: $(BUILD)/%.asm
-	@echo "  PASM  $(notdir $<)"
-	@$(WIN_RUN) pasm.exe -o $(call WPATH,$@) $(call WPATH,$<)
+	@$(CC) -MMD -MP -MF $(BUILD)/$*.d $(CFLAGS) -c $< -o $@
 
 $(BUILD)/%.res: $(SOURCES)/%.rc | $(BUILD)
 	@echo "  RC    $<"
-	@$(WIN_RUN) rc.exe -fo $(call WPATH,$@) \
-		-i $(call WPATH,$(ENTII_DIR)/nt4/sdk) \
-		-i $(call WPATH,$(ENTII_DIR)/nt4/sdk/crt) \
-		-i $(call WPATH,$(ENTII_DIR)/nt4/ddk) \
-		$(call WPATH,$<)
+	@$(CC) --target=powerpcle-pc-windows-msvc -E -xc -DRC_INVOKED \
+		-I$(ENTII_DIR)/nt4/sdk -I$(ENTII_DIR)/nt4/crt -I$(ENTII_DIR)/nt4/ddk \
+		$< -o $(BUILD)/$*.rc.pp
+	@$(RC) /fo $@ $(BUILD)/$*.rc.pp
 
 $(TARGET).dll: $(OFILES) $(RESFILES)
 	@echo "  LINK  $@"
-	@$(WIN_RUN) link.exe \
-		/OUT:$(call WPATH,$(CURRENT_DIRECTORY)/$@) \
-		$(LDFLAGS) \
-		$(foreach f,$^,$(call WPATH,$(CURRENT_DIRECTORY)/$(f))) \
-		$(foreach l,$(LIBS),$(call WPATH,$(l)))
+	@$(LD) /OUT:$@ $(LDFLAGS) $^ $(LIBS)
 
 clean:
 	@rm -rf $(BUILD) $(TARGET).dll $(TARGET).dbg
