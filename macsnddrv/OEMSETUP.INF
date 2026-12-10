@@ -1,0 +1,15 @@
+[Source Media Descriptions]
+    1 = "Apple PowerMac AWACS/Screamer Audio Driver Disk" , TAGFILE = macsnd.sys
+
+[Signature]
+    FileType = MICROSOFT_FILE
+
+[GetSignature]
+    read-syms Signature
+    return $(FileType)
+
+[Installable.Drivers]
+macsnd = 1:macsnd.dll, "wave,mixer", "Apple PowerMac AWACS/Screamer Audio",,,
+
+[macsnd]
+1:macsnd.sys

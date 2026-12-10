@@ -1,0 +1,7 @@
+LIBRARY macsnd
+
+EXPORTS
+    DriverProc
+    wodMessage
+    widMessage
+    mxdMessage
