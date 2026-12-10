@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = [
+	"nt4-ddk-sys",
+	"nt4-drv",
+	"hello-drv",
+]
+
+[workspace.package]
+edition = "2024"
+license = "GPL-2.0-only"
+
+[workspace.lints.clippy]
+complexity = "warn"
+correctness = "warn"
+perf = "warn"
+style = "warn"
+suspicious = "warn"
+assigning_clones = "warn"
+create_dir = "warn"
+default_trait_access = "warn"
+inefficient_to_string = "warn"
+redundant_type_annotations = "warn"
+self_named_module_files = "warn"
+str_to_string = "warn"
+
+[profile.dev]
+opt-level = 1
+panic = "abort"
+
+[profile.release]
+opt-level = 2
+debug = 1
+lto = false
+codegen-units = 1
+overflow-checks = false
+panic = "abort"
+strip = "none"

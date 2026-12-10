@@ -1,0 +1,11 @@
+[package]
+name = "nt4-drv"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nt4-ddk-sys = { path = "../nt4-ddk-sys" }
+
+[lints]
+workspace = true

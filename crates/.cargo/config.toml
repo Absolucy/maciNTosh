@@ -1,0 +1,17 @@
+[build]
+target = "powerpcle-pc-windows-msvc"
+rustc-wrapper = ""
+
+[target.powerpcle-pc-windows-msvc]
+rustflags = [
+	"-C", "link-arg=/DRIVER",
+	"-C", "link-arg=/DLL",
+	"-C", "link-arg=/NOIMPLIB",
+	"-C", "link-arg=/NODEFAULTLIB",
+	"-C", "link-arg=/ALIGN:0x20",
+	"-C", "link-arg=/SUBSYSTEM:NATIVE",
+	"-C", "link-arg=/ENTRY:DriverEntry",
+	"-C", "link-arg=/BASE:0x10000",
+	"-C", "link-arg=/home/lucy/Code/sources/misc/entii-for-workcubes/lib/NTOSKRNL.LIB",
+	"-C", "link-arg=/home/lucy/Code/sources/misc/entii-for-workcubes/lib/HAL.LIB",
+]

@@ -1,0 +1,11 @@
+[package]
+name = "hello-drv"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nt4-drv = { path = "../nt4-drv" }
+
+[lints]
+workspace = true
