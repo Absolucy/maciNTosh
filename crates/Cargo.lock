@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "atapimio"
+version = "0.1.0"
+dependencies = [
+ "nt4-drv",
+]
+
+[[package]]
 name = "hello-drv"
 version = "0.1.0"
 dependencies = [

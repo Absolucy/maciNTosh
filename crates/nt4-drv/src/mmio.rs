@@ -15,6 +15,182 @@ use nt4_ddk_sys::{
 	MmMapIoSpace, MmUnmapIoSpace, PHYSICAL_ADDRESS,
 };
 
+/// Raw MMIO 8-bit read at `addr` (handles PowerPC `MSR_LE=1` address swizzle
+/// on big-endian Uni-North buses).
+///
+/// # Safety
+/// `addr` must point to mapped, valid MMIO space.
+#[inline]
+#[must_use]
+pub unsafe fn raw_read_u8(addr: *const u8) -> u8 {
+	let mut a = addr as usize;
+	if !ppc::bus_is_little_endian() {
+		a ^= 7;
+	}
+	let val: u32;
+	unsafe {
+		asm!(
+			"lbz {val}, 0({addr})",
+			"sync",
+			val = out(reg) val,
+			addr = in(reg_nonzero) a,
+			options(nostack, preserves_flags),
+		);
+	}
+	val as u8
+}
+
+/// Raw MMIO 8-bit write at `addr`.
+///
+/// # Safety
+/// `addr` must point to mapped, valid MMIO space.
+#[inline]
+pub unsafe fn raw_write_u8(addr: *mut u8, val: u8) {
+	let mut a = addr as usize;
+	if !ppc::bus_is_little_endian() {
+		a ^= 7;
+	}
+	unsafe {
+		asm!(
+			"stb {val}, 0({addr})",
+			"eieio",
+			val = in(reg) u32::from(val),
+			addr = in(reg_nonzero) a,
+			options(nostack, preserves_flags),
+		);
+	}
+}
+
+/// Raw MMIO 16-bit little-endian read at `addr` (2-byte aligned).
+///
+/// # Safety
+/// `addr` must be 2-byte aligned and point to mapped, valid MMIO space.
+#[inline]
+#[must_use]
+pub unsafe fn raw_read_u16(addr: *const u16) -> u16 {
+	let mut a = addr as usize;
+	let val: u32;
+	if ppc::bus_is_little_endian() {
+		unsafe {
+			asm!(
+				"lhz {val}, 0({addr})",
+				"sync",
+				val = out(reg) val,
+				addr = in(reg_nonzero) a,
+				options(nostack, preserves_flags),
+			);
+		}
+	} else {
+		a ^= 6;
+		unsafe {
+			asm!(
+				"lhbrx {val}, 0, {addr}",
+				"sync",
+				val = out(reg) val,
+				addr = in(reg) a,
+				options(nostack, preserves_flags),
+			);
+		}
+	}
+	val as u16
+}
+
+/// Raw MMIO 16-bit little-endian write at `addr` (2-byte aligned).
+///
+/// # Safety
+/// `addr` must be 2-byte aligned and point to mapped, valid MMIO space.
+#[inline]
+pub unsafe fn raw_write_u16(addr: *mut u16, val: u16) {
+	let mut a = addr as usize;
+	if ppc::bus_is_little_endian() {
+		unsafe {
+			asm!(
+				"sth {val}, 0({addr})",
+				"eieio",
+				val = in(reg) u32::from(val),
+				addr = in(reg_nonzero) a,
+				options(nostack, preserves_flags),
+			);
+		}
+	} else {
+		a ^= 6;
+		unsafe {
+			asm!(
+				"sthbrx {val}, 0, {addr}",
+				"eieio",
+				val = in(reg) u32::from(val),
+				addr = in(reg) a,
+				options(nostack, preserves_flags),
+			);
+		}
+	}
+}
+
+/// Raw MMIO 32-bit little-endian read at `addr` (4-byte aligned).
+///
+/// # Safety
+/// `addr` must be 4-byte aligned and point to mapped, valid MMIO space.
+#[inline]
+#[must_use]
+pub unsafe fn raw_read_u32(addr: *const u32) -> u32 {
+	let mut a = addr as usize;
+	let val: u32;
+	if ppc::bus_is_little_endian() {
+		unsafe {
+			asm!(
+				"lwz {val}, 0({addr})",
+				"sync",
+				val = out(reg) val,
+				addr = in(reg_nonzero) a,
+				options(nostack, preserves_flags),
+			);
+		}
+	} else {
+		a ^= 4;
+		unsafe {
+			asm!(
+				"lwbrx {val}, 0, {addr}",
+				"sync",
+				val = out(reg) val,
+				addr = in(reg) a,
+				options(nostack, preserves_flags),
+			);
+		}
+	}
+	val
+}
+
+/// Raw MMIO 32-bit little-endian write at `addr` (4-byte aligned).
+///
+/// # Safety
+/// `addr` must be 4-byte aligned and point to mapped, valid MMIO space.
+#[inline]
+pub unsafe fn raw_write_u32(addr: *mut u32, val: u32) {
+	let mut a = addr as usize;
+	if ppc::bus_is_little_endian() {
+		unsafe {
+			asm!(
+				"stw {val}, 0({addr})",
+				"eieio",
+				val = in(reg) val,
+				addr = in(reg_nonzero) a,
+				options(nostack, preserves_flags),
+			);
+		}
+	} else {
+		a ^= 4;
+		unsafe {
+			asm!(
+				"stwbrx {val}, 0, {addr}",
+				"eieio",
+				val = in(reg) val,
+				addr = in(reg) a,
+				options(nostack, preserves_flags),
+			);
+		}
+	}
+}
+
 /// RAII wrapper around `MmMapIoSpace` / `MmUnmapIoSpace` for hardware MMIO
 /// registers.
 ///
@@ -72,147 +248,29 @@ impl IoMapping {
 
 	#[must_use]
 	pub fn read_u8(&self, offset: usize) -> u8 {
-		let mut addr = self.check_access::<u8>(offset) as usize;
-		if !ppc::bus_is_little_endian() {
-			addr ^= 7;
-		}
-		let val: u32;
-		unsafe {
-			asm!(
-				"lbz {val}, 0({addr})",
-				"sync",
-				val = out(reg) val,
-				addr = in(reg_nonzero) addr,
-				options(nostack, preserves_flags),
-			);
-		}
-		val as u8
+		unsafe { raw_read_u8(self.check_access::<u8>(offset)) }
 	}
 
 	#[must_use]
 	pub fn read_u16(&self, offset: usize) -> u16 {
-		let mut addr = self.check_access::<u16>(offset) as usize;
-		let val: u32;
-		if ppc::bus_is_little_endian() {
-			unsafe {
-				asm!(
-					"lhz {val}, 0({addr})",
-					"sync",
-					val = out(reg) val,
-					addr = in(reg_nonzero) addr,
-					options(nostack, preserves_flags),
-				);
-			}
-		} else {
-			addr ^= 6;
-			unsafe {
-				asm!(
-					"lhbrx {val}, 0, {addr}",
-					"sync",
-					val = out(reg) val,
-					addr = in(reg) addr,
-					options(nostack, preserves_flags),
-				);
-			}
-		}
-		val as u16
+		unsafe { raw_read_u16(self.check_access::<u16>(offset)) }
 	}
 
 	#[must_use]
 	pub fn read_u32(&self, offset: usize) -> u32 {
-		let mut addr = self.check_access::<u32>(offset) as usize;
-		let val: u32;
-		if ppc::bus_is_little_endian() {
-			unsafe {
-				asm!(
-					"lwz {val}, 0({addr})",
-					"sync",
-					val = out(reg) val,
-					addr = in(reg_nonzero) addr,
-					options(nostack, preserves_flags),
-				);
-			}
-		} else {
-			addr ^= 4;
-			unsafe {
-				asm!(
-					"lwbrx {val}, 0, {addr}",
-					"sync",
-					val = out(reg) val,
-					addr = in(reg) addr,
-					options(nostack, preserves_flags),
-				);
-			}
-		}
-		val
+		unsafe { raw_read_u32(self.check_access::<u32>(offset)) }
 	}
 
 	pub fn write_u8(&self, offset: usize, val: u8) {
-		let mut addr = self.check_access::<u8>(offset) as usize;
-		if !ppc::bus_is_little_endian() {
-			addr ^= 7;
-		}
-		unsafe {
-			asm!(
-				"stb {val}, 0({addr})",
-				"eieio",
-				val = in(reg) u32::from(val),
-				addr = in(reg_nonzero) addr,
-				options(nostack, preserves_flags),
-			);
-		}
+		unsafe { raw_write_u8(self.check_access::<u8>(offset), val) }
 	}
 
 	pub fn write_u16(&self, offset: usize, val: u16) {
-		let mut addr = self.check_access::<u16>(offset) as usize;
-		if ppc::bus_is_little_endian() {
-			unsafe {
-				asm!(
-					"sth {val}, 0({addr})",
-					"eieio",
-					val = in(reg) u32::from(val),
-					addr = in(reg_nonzero) addr,
-					options(nostack, preserves_flags),
-				);
-			}
-		} else {
-			addr ^= 6;
-			unsafe {
-				asm!(
-					"sthbrx {val}, 0, {addr}",
-					"eieio",
-					val = in(reg) u32::from(val),
-					addr = in(reg) addr,
-					options(nostack, preserves_flags),
-				);
-			}
-		}
+		unsafe { raw_write_u16(self.check_access::<u16>(offset), val) }
 	}
 
 	pub fn write_u32(&self, offset: usize, val: u32) {
-		let mut addr = self.check_access::<u32>(offset) as usize;
-		if ppc::bus_is_little_endian() {
-			unsafe {
-				asm!(
-					"stw {val}, 0({addr})",
-					"eieio",
-					val = in(reg) val,
-					addr = in(reg_nonzero) addr,
-					options(nostack, preserves_flags),
-				);
-			}
-		} else {
-			addr ^= 4;
-			unsafe {
-				asm!(
-					"stwbrx {val}, 0, {addr}",
-					"eieio",
-					val = in(reg) val,
-					addr = in(reg) addr,
-					options(nostack, preserves_flags),
-				);
-			}
-		}
+		unsafe { raw_write_u32(self.check_access::<u32>(offset), val) }
 	}
 
 	/// Reads a typed MMIO [`Register`] at `R::OFFSET`.
@@ -325,6 +383,227 @@ impl DmaBuffer {
 	#[must_use]
 	pub fn phys_addr(&self) -> u64 {
 		self.phys
+	}
+
+	/// Translates `offset` within this DMA buffer to its physical address
+	/// (needed for multi-page non-cached allocations, which are not guaranteed
+	/// physically contiguous across 4 KB page boundaries).
+	#[must_use]
+	pub fn phys_addr_at(&self, offset: usize) -> u64 {
+		assert!(offset < self.size, "DMA offset out of bounds");
+		let ptr = unsafe { self.base.as_ptr().add(offset).cast::<c_void>() };
+		unsafe { MmGetPhysicalAddress(ptr) }.as_u64()
+	}
+
+	#[must_use]
+	pub fn read_u16_le(&self, offset: usize) -> u16 {
+		assert!(offset.is_multiple_of(2) && offset + 2 <= self.size);
+		let mut addr = unsafe { self.base.as_ptr().add(offset) } as usize;
+		let val: u32;
+		if ppc::bus_is_little_endian() {
+			unsafe {
+				asm!(
+					"lhz {val}, 0({addr})",
+					"sync",
+					val = out(reg) val,
+					addr = in(reg_nonzero) addr,
+					options(nostack, preserves_flags),
+				);
+			}
+		} else {
+			addr ^= 6;
+			unsafe {
+				asm!(
+					"lhbrx {val}, 0, {addr}",
+					"sync",
+					val = out(reg) val,
+					addr = in(reg) addr,
+					options(nostack, preserves_flags),
+				);
+			}
+		}
+		val as u16
+	}
+
+	pub fn write_u16_le(&self, offset: usize, val: u16) {
+		assert!(offset.is_multiple_of(2) && offset + 2 <= self.size);
+		let mut addr = unsafe { self.base.as_ptr().add(offset) } as usize;
+		if ppc::bus_is_little_endian() {
+			unsafe {
+				asm!(
+					"sth {val}, 0({addr})",
+					val = in(reg) u32::from(val),
+					addr = in(reg_nonzero) addr,
+					options(nostack, preserves_flags),
+				);
+			}
+		} else {
+			addr ^= 6;
+			unsafe {
+				asm!(
+					"sthbrx {val}, 0, {addr}",
+					val = in(reg) u32::from(val),
+					addr = in(reg) addr,
+					options(nostack, preserves_flags),
+				);
+			}
+		}
+	}
+
+	#[must_use]
+	pub fn read_u32_le(&self, offset: usize) -> u32 {
+		assert!(offset.is_multiple_of(4) && offset + 4 <= self.size);
+		let mut addr = unsafe { self.base.as_ptr().add(offset) } as usize;
+		let val: u32;
+		if ppc::bus_is_little_endian() {
+			unsafe {
+				asm!(
+					"lwz {val}, 0({addr})",
+					"sync",
+					val = out(reg) val,
+					addr = in(reg_nonzero) addr,
+					options(nostack, preserves_flags),
+				);
+			}
+		} else {
+			addr ^= 4;
+			unsafe {
+				asm!(
+					"lwbrx {val}, 0, {addr}",
+					"sync",
+					val = out(reg) val,
+					addr = in(reg) addr,
+					options(nostack, preserves_flags),
+				);
+			}
+		}
+		val
+	}
+
+	pub fn write_u32_le(&self, offset: usize, val: u32) {
+		assert!(offset.is_multiple_of(4) && offset + 4 <= self.size);
+		let mut addr = unsafe { self.base.as_ptr().add(offset) } as usize;
+		if ppc::bus_is_little_endian() {
+			unsafe {
+				asm!(
+					"stw {val}, 0({addr})",
+					val = in(reg) val,
+					addr = in(reg_nonzero) addr,
+					options(nostack, preserves_flags),
+				);
+			}
+		} else {
+			addr ^= 4;
+			unsafe {
+				asm!(
+					"stwbrx {val}, 0, {addr}",
+					val = in(reg) val,
+					addr = in(reg) addr,
+					options(nostack, preserves_flags),
+				);
+			}
+		}
+	}
+
+	/// Copies `src` into linear physical DMA memory at `offset` (undoing
+	/// `MSR_LE=1` address swizzling on big-endian Uni-North buses).
+	pub fn copy_to_dma(&self, offset: usize, src: &[u8]) {
+		assert!(
+			offset
+				.checked_add(src.len())
+				.is_some_and(|end| end <= self.size),
+			"DMA write out of bounds"
+		);
+		let dst_base = unsafe { self.base.as_ptr().add(offset) } as usize;
+		if ppc::bus_is_little_endian() {
+			unsafe {
+				ptr::copy_nonoverlapping(src.as_ptr(), dst_base as *mut u8, src.len());
+			}
+			ppc::eieio();
+			return;
+		}
+		let mut i = 0usize;
+		let src_ptr = src.as_ptr() as usize;
+		if ((src_ptr | dst_base) & 3) == 0 {
+			while i + 4 <= src.len() {
+				let w = unsafe { *((src_ptr + i) as *const u32) };
+				let addr = (dst_base + i) ^ 4;
+				unsafe {
+					asm!(
+						"stwbrx {w}, 0, {addr}",
+						w = in(reg) w,
+						addr = in(reg) addr,
+						options(nostack, preserves_flags),
+					);
+				}
+				i += 4;
+			}
+		}
+		while i < src.len() {
+			let b = src[i];
+			let addr = (dst_base + i) ^ 7;
+			unsafe {
+				asm!(
+					"stb {b}, 0({addr})",
+					b = in(reg) u32::from(b),
+					addr = in(reg_nonzero) addr,
+					options(nostack, preserves_flags),
+				);
+			}
+			i += 1;
+		}
+		ppc::eieio();
+	}
+
+	/// Copies from linear physical DMA memory at `offset` into `dst` (undoing
+	/// `MSR_LE=1` address swizzling on big-endian Uni-North buses).
+	pub fn copy_from_dma(&self, offset: usize, dst: &mut [u8]) {
+		assert!(
+			offset
+				.checked_add(dst.len())
+				.is_some_and(|end| end <= self.size),
+			"DMA read out of bounds"
+		);
+		let src_base = unsafe { self.base.as_ptr().add(offset) } as usize;
+		ppc::sync();
+		if ppc::bus_is_little_endian() {
+			unsafe {
+				ptr::copy_nonoverlapping(src_base as *const u8, dst.as_mut_ptr(), dst.len());
+			}
+			return;
+		}
+		let mut i = 0usize;
+		let dst_ptr = dst.as_mut_ptr() as usize;
+		if ((src_base | dst_ptr) & 3) == 0 {
+			while i + 4 <= dst.len() {
+				let addr = (src_base + i) ^ 4;
+				let w: u32;
+				unsafe {
+					asm!(
+						"lwbrx {w}, 0, {addr}",
+						w = out(reg) w,
+						addr = in(reg) addr,
+						options(nostack, preserves_flags),
+					);
+					*((dst_ptr + i) as *mut u32) = w;
+				}
+				i += 4;
+			}
+		}
+		while i < dst.len() {
+			let addr = (src_base + i) ^ 7;
+			let b: u32;
+			unsafe {
+				asm!(
+					"lbz {b}, 0({addr})",
+					b = out(reg) b,
+					addr = in(reg_nonzero) addr,
+					options(nostack, preserves_flags),
+				);
+			}
+			dst[i] = b as u8;
+			i += 1;
+		}
 	}
 
 	#[must_use]

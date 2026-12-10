@@ -179,7 +179,11 @@ pub enum MEMORY_CACHING_TYPE {
 pub enum INTERFACE_TYPE {
 	Internal = 0,
 	Isa = 1,
+	Eisa = 2,
+	MicroChannel = 3,
+	TurboChannel = 4,
 	PciBus = 5,
+	VmeBus = 6,
 }
 
 #[repr(i32)]

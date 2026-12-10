@@ -4,6 +4,7 @@ members = [
 	"nt4-ddk-sys",
 	"nt4-drv",
 	"hello-drv",
+	"atapimio",
 ]
 
 [workspace.package]

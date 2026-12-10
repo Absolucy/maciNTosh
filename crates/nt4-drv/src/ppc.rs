@@ -52,6 +52,20 @@ pub fn isync() {
 	}
 }
 
+/// Returns `true` when booted under QEMU (flagged by `arcunin` in the ARC
+/// runtime block at `0x8000_403C`, slot `RUNTIME_IN_EMULATOR = 1`).
+#[must_use]
+pub fn in_emulator() -> bool {
+	// ARC runtime pointer lives in the System Parameter Block tail in low RAM.
+	let block_ptr = unsafe { *(0x8000_403Cu32 as *const u32) };
+	// Sanity-check it points into KSEG0 RAM (0x8000_0001..=0x8FFF_FFFF).
+	if block_ptr.wrapping_add(0x7FFF_FFFF) > 0x0FFF_FFFE {
+		return false;
+	}
+	let flag = unsafe { *((block_ptr as usize + 4) as *const u32) };
+	flag != 0
+}
+
 /// Reads the PowerPC Processor Version Register (SPR 287, supervisor mode).
 #[inline]
 #[must_use]
