@@ -1,0 +1,77 @@
+; ATI Rage 128 / Rage 128 Pro display driver INF for Windows NT 4.0 PowerPC (Mac99)
+
+[Version]
+Signature="$CHICAGO$"
+Provider=%ProviderName%
+ClassGUID={4D36E968-E325-11CE-BFC1-08002BE10318}
+Class=Display
+DriverVer=12/09/2026,1.0.0.0
+
+[DestinationDirs]
+DefaultDestDir   = 11
+r128mp.Miniport  = 12
+r128disp.Display = 11
+
+[Manufacturer]
+%ATI% = ATI.Mfg
+
+[ATI.Mfg]
+%ATI.Rage128% = r128
+
+[r128]
+CopyFiles=r128mp.Miniport, r128disp.Display
+
+[r128mp.Miniport]
+r128mp.sys
+
+[r128disp.Display]
+r128disp.dll
+
+[r128.Services]
+AddService = r128mp, 0x00000002, r128mp_Service_Inst, r128mp_EventLog_Inst
+
+[r128mp_Service_Inst]
+ServiceType    = 1
+StartType      = 1
+ErrorControl   = 0
+LoadOrderGroup = Video
+ServiceBinary  = %12%\r128mp.sys
+
+[r128mp_EventLog_Inst]
+AddReg = r128mp_EventLog_AddReg
+
+[r128mp_EventLog_AddReg]
+HKR,,EventMessageFile,0x00020000,"%SystemRoot%\System32\IoLogMsg.dll;%SystemRoot%\System32\drivers\r128mp.sys"
+HKR,,TypesSupported,0x00010001,7
+
+[r128.SoftwareSettings]
+AddReg = r128_SoftwareDeviceSettings
+
+[r128_SoftwareDeviceSettings]
+HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, r128disp
+HKR,, VgaCompatible,           %REG_DWORD%,    0
+
+[r128.GeneralConfigData]
+MaximumNumberOfDevices = 1
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksNames.ppc]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+r128mp.sys   = 1
+r128disp.dll = 1
+
+[Strings]
+REG_SZ         = 0x00000000
+REG_MULTI_SZ   = 0x00010000
+REG_EXPAND_SZ  = 0x00020000
+REG_BINARY     = 0x00000001
+REG_DWORD      = 0x00010001
+
+ProviderName   = "maciNTosh"
+ATI            = "ATI Technologies"
+ATI.Rage128    = "ATI Rage 128 / Rage 128 Pro (Mac99)"
+DiskName       = "ATI Rage 128 Driver Disk for Mac99 NT4"
