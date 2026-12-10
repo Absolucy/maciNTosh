@@ -42,7 +42,6 @@ BOOLEAN    HalpInEmulator = FALSE;
 
 static PUCHAR     s_MpicBase = NULL;
 static BOOLEAN    s_MpicPhase1Mapped = FALSE;
-static KINTERRUPT s_MachineCheckInterrupt;
 
 // NT IRQL assigned to each KeyLargo MPIC IRQ (0..63).
 // IRQLs 3..26 are device IRQLs; 27=PROFILE, 28=CLOCK2, 29=IPI, 30=POWER, 31=HIGH.
@@ -301,22 +300,9 @@ KIRQL HalpRaiseDeviceIrql(IN ULONG MpicIrq) {
 BOOLEAN HalpCreateSioStructures(VOID) {
     _disable();
 
-    if (!HalpEnableInterruptHandler(
-            &s_MachineCheckInterrupt,
-            HalpHandleMachineCheck,
-            NULL,
-            NULL,
-            MACHINE_CHECK_VECTOR,
-            MACHINE_CHECK_LEVEL,
-            MACHINE_CHECK_LEVEL,
-            Latched,
-            FALSE,
-            0,
-            FALSE,
-            InternalUsage,
-            MACHINE_CHECK_VECTOR)) {
-        KeBugCheck(HAL_INITIALIZATION_FAILED);
-    }
+    PCR->InterruptRoutine[MACHINE_CHECK_VECTOR] =
+        (PKINTERRUPT_ROUTINE)HalpHandleMachineCheck;
+    HalpRegisterVector(InternalUsage, MACHINE_CHECK_VECTOR, MACHINE_CHECK_VECTOR, MACHINE_CHECK_LEVEL);
 
     PCR->InterruptRoutine[EXTERNAL_INTERRUPT_VECTOR] =
         (PKINTERRUPT_ROUTINE)HalpHandleExternalInterrupt;
@@ -382,11 +368,13 @@ NTHALAPI BOOLEAN HalEnableSystemInterrupt(
 
     base = MPIC_IRQ_BASE + (irq * MPIC_IRQ_STRIDE);
 
-    // Program Vector/Priority (unmasked, active-low, level/edge per mode) & route to CPU0.
+    // Program Vector/Priority (unmasked; level=active-low, edge/DBDMA=rising) & route to CPU0.
     // Do NOT spin on MPIC_VP_ACTIVITY (bit 30); that hangs real KeyLargo hardware.
     vp = (pri << MPIC_VP_PRIORITY_SHIFT) | irq;
     if (InterruptMode == LevelSensitive) {
         vp |= MPIC_VP_SENSE_LEVEL;
+    } else {
+        vp |= MPIC_VP_POLARITY_POS;
     }
 
     MpicWrite(base + MPIC_IRQ_DEST_OFF, 1u << HALPCR->PhysicalProcessor);

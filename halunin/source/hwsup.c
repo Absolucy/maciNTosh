@@ -145,13 +145,29 @@ NTHALAPI ULONG HalReadDmaCounter(IN PADAPTER_OBJECT AdapterObject) {
     return 0u;
 }
 
-BOOLEAN HalpHandleMachineCheck(IN PKINTERRUPT Interrupt, IN PVOID ServiceContext) {
+BOOLEAN HalpHandleMachineCheck(
+    IN PKINTERRUPT Interrupt,
+    IN PVOID ServiceContext,
+    IN PVOID TrapFrame
+    )
+{
     KIRQL oldIrql;
+    ULONG iar = 0, msr = 0, lr = 0, dar = 0;
+
     UNREFERENCED_PARAMETER(Interrupt);
     UNREFERENCED_PARAMETER(ServiceContext);
 
+    if (TrapFrame != NULL) {
+        // NT 4.0 PPC KTRAP_FRAME offsets: Msr=0x110, Iar=0x114, Lr=0x118.
+        PUCHAR tf = (PUCHAR)TrapFrame;
+        msr = *(PULONG)(tf + 0x110u);
+        iar = *(PULONG)(tf + 0x114u);
+        lr  = *(PULONG)(tf + 0x118u);
+    }
+    __asm__ __volatile__("mfdar %0" : "=r"(dar));
+
     KeRaiseIrql(MACHINE_CHECK_LEVEL, &oldIrql);
-    KeBugCheck(NMI_HARDWARE_FAILURE);
+    KeBugCheckEx(NMI_HARDWARE_FAILURE, iar, msr, lr, dar);
     KeLowerIrql(oldIrql);
     return TRUE;
 }

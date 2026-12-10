@@ -32,16 +32,9 @@ NTHALAPI VOID KeFlushWriteBuffer(VOID) {
 }
 
 NTHALAPI VOID HalProcessorIdle(VOID) {
-    ULONG hid0, msr;
-
-    // Enable DOZE mode in HID0, then enter power-save with interrupts enabled.
-    __asm__ __volatile__("mfspr %0, 1008" : "=r"(hid0));
-    hid0 |= HID0_DOZE;
-    __asm__ __volatile__("mtspr 1008, %0 ; isync" : : "r"(hid0) : "memory");
-
-    __asm__ __volatile__("mfmsr %0" : "=r"(msr));
-    msr |= (MSR_EE | MSR_POW);
-    __asm__ __volatile__("sync ; mtmsr %0 ; isync" : : "r"(msr) : "memory");
+    // Keep MSR[EE] enabled while idle. Do NOT force HID0[DOZE] + MSR[POW] on
+    // MPC7400 (G4 Sawtooth), where DOZE requires Uni-North/L2 errata handling.
+    _enable();
 }
 
 ULONGLONG HalpReadTimeBase(void) {

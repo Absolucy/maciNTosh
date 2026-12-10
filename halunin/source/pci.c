@@ -373,6 +373,25 @@ VOID HalpInitializePciBus(VOID) {
             PciReadConfigRaw(rootBusIdx, dev, 0u, 0x0Eu, &hdrType, 1u);
 
             if (baseClass == 0x06u && subClass == 0x04u && (hdrType & 0x7Fu) == 1u) {
+                USHORT brCtl = 0u;
+                USHORT cmdReg = 0u;
+
+                // Disable Master Abort Mode (bit 5) and SERR# forwarding (bit 1) on the
+                // PCI-to-PCI bridge (e.g. Sawtooth DEC 21154) so empty-slot config probes
+                // return 0xFFFF instead of asserting SERR#/TEA# Machine Check.
+                if (PciReadConfigRaw(rootBusIdx, dev, 0u, 0x3Eu, &brCtl, sizeof(brCtl)) == sizeof(brCtl)) {
+                    USHORT newBrCtl = (USHORT)(brCtl & ~(0x0020u | 0x0002u));
+                    if (newBrCtl != brCtl) {
+                        PciWriteConfigRaw(rootBusIdx, dev, 0u, 0x3Eu, &newBrCtl, sizeof(newBrCtl));
+                    }
+                }
+                if (PciReadConfigRaw(rootBusIdx, dev, 0u, 0x04u, &cmdReg, sizeof(cmdReg)) == sizeof(cmdReg)) {
+                    USHORT newCmd = (USHORT)(cmdReg & ~(0x0100u | 0x0040u));
+                    if (newCmd != cmdReg) {
+                        PciWriteConfigRaw(rootBusIdx, dev, 0u, 0x04u, &newCmd, sizeof(newCmd));
+                    }
+                }
+
                 PciReadConfigRaw(rootBusIdx, dev, 0u, 0x19u, &secBus, 1u);
                 PciReadConfigRaw(rootBusIdx, dev, 0u, 0x1Au, &subBus, 1u);
                 if (secBus > 0u && subBus >= secBus) {

@@ -190,7 +190,7 @@ BOOLEAN   HalpMapEsccRegs(void);
 ARC_STATUS NvpInitNvram(void);
 
 // hwsup.c
-BOOLEAN   HalpHandleMachineCheck(PKINTERRUPT Interrupt, PVOID ServiceContext);
+BOOLEAN   HalpHandleMachineCheck(PKINTERRUPT Interrupt, PVOID ServiceContext, PVOID TrapFrame);
 
 // getexport.c
 PVOID     PeGetExport(PVOID ImageBase, const char *ExportName);
