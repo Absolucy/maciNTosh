@@ -1525,6 +1525,43 @@ int _start(int argc, char** argv, tfpOpenFirmwareCall of) {
 		OFHANDLE Ata6 = OfFindDevice("pci2/ata-6");
 		if (Ata6 != OFNULL) Desc->MioAta6Start[0] = Ata6GetBase(Ata6);
 	}
+
+	{
+		// Read built-in Ethernet MAC address from Open Firmware ("local-mac-address").
+		static const char* const sc_EnetPaths[] = {
+			"enet",
+			"ethernet",
+			"/pci@f4000000/ethernet",
+			"pci2/ethernet",
+			"/pci/ethernet",
+			"/pci/mac-io/ethernet"
+		};
+		Desc->EthernetMacHi = 0;
+		Desc->EthernetMacLo = 0;
+		for (ULONG i = 0; i < sizeof(sc_EnetPaths) / sizeof(sc_EnetPaths[0]); i++) {
+			OFHANDLE Enet = OfFindDevice(sc_EnetPaths[i]);
+			if (Enet == OFNULL) continue;
+			UCHAR Mac[6] = { 0 };
+			ULONG MacLen = sizeof(Mac);
+			if (ARC_FAIL(OfGetProperty(Enet, "local-mac-address", Mac, &MacLen)) || MacLen != 6) {
+				continue;
+			}
+			// Require a valid non-zero, non-broadcast unicast MAC address.
+			if ((Mac[0] & 1) != 0) continue;
+			bool AllZero = true, AllFF = true;
+			for (ULONG j = 0; j < 6; j++) {
+				if (Mac[j] != 0x00) AllZero = false;
+				if (Mac[j] != 0xFF) AllFF = false;
+			}
+			if (AllZero || AllFF) continue;
+			Desc->EthernetMacHi =
+				((ULONG)Mac[0] << 24) | ((ULONG)Mac[1] << 16) |
+				((ULONG)Mac[2] << 8)  | (ULONG)Mac[3];
+			Desc->EthernetMacLo =
+				(1u << 31) | ((ULONG)Mac[4] << 8) | (ULONG)Mac[5];
+			break;
+		}
+	}
 	
 	{
 		// Get the framebuffer from OF.

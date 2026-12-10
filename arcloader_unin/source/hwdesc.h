@@ -30,6 +30,12 @@ typedef struct _HW_DESCRIPTION {
 	ULONG WikiSize; // size of ATA.wiki (located after ptdr)
 	ULONG DriversImgBase; // Base address of drivers.img
 	ULONG DriversImgSize; // Size of drivers.img
+
+	// Built-in Ethernet MAC address from Open Firmware ("local-mac-address").
+	// EthernetMacHi = (mac[0]<<24)|(mac[1]<<16)|(mac[2]<<8)|mac[3]
+	// EthernetMacLo = (1<<31)|(mac[4]<<8)|mac[5] (0 if unavailable)
+	ULONG EthernetMacHi;
+	ULONG EthernetMacLo;
 } HW_DESCRIPTION, *PHW_DESCRIPTION;
 
 _Static_assert(sizeof(HW_DESCRIPTION) % 8 == 0, "HW_DESCRIPTION struct must be a multiple of 8 bytes");

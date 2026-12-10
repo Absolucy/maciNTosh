@@ -9,13 +9,48 @@ BOOLEAN GmacDetectBusLittleEndian(VOID) {
     return (BOOLEAN)((ibat3l & 1u) == 0);
 }
 
-// Runtime block pointer at 0x8000403C, entry 0 = RUNTIME_IN_EMULATOR (set by arcunin).
+// Runtime block pointer at 0x8000403C (populated by arcunin; see inc/runtime.h).
+#define ARC_RUNTIME_BLOCK_PTR       (*(volatile ULONG *)0x8000403Cu)
+#define ARC_RUNTIME_IN_EMULATOR     1u
+#define ARC_RUNTIME_ETHERNET_MAC    7u
+#define ARC_RUNTIME_ETH_MAC_MAGIC   0x4D414330u
+
+typedef struct _ARC_RUNTIME_ETH_MAC {
+    ULONG Magic;
+    UCHAR Bytes[6];
+    UCHAR Valid;
+    UCHAR Reserved;
+} ARC_RUNTIME_ETH_MAC, *PARC_RUNTIME_ETH_MAC;
+
 BOOLEAN GmacDetectInEmulator(VOID) {
-    ULONG rtBase = *(volatile ULONG *)0x8000403Cu;
-    if (rtBase >= 0x80000000u && rtBase < 0x81000000u) {
-        return (BOOLEAN)(*(volatile ULONG *)rtBase != 0);
+    ULONG rtBase = ARC_RUNTIME_BLOCK_PTR;
+    if (rtBase >= 0x80000000u && rtBase < 0x81000000u && (rtBase & 3u) == 0) {
+        return (BOOLEAN)(((volatile ULONG *)rtBase)[ARC_RUNTIME_IN_EMULATOR] != 0);
     }
     return FALSE;
+}
+
+static BOOLEAN GmacReadFirmwareMac(UCHAR MacOut[6]) {
+    ULONG rtBase = ARC_RUNTIME_BLOCK_PTR;
+    ULONG macPtr;
+    const volatile ARC_RUNTIME_ETH_MAC *macDesc;
+    ULONG i;
+
+    if (rtBase < 0x80000000u || rtBase >= 0x81000000u || (rtBase & 3u) != 0) {
+        return FALSE;
+    }
+    macPtr = ((volatile ULONG *)rtBase)[ARC_RUNTIME_ETHERNET_MAC];
+    if (macPtr < 0x80000000u || macPtr >= 0x81000000u || (macPtr & 3u) != 0) {
+        return FALSE;
+    }
+    macDesc = (const volatile ARC_RUNTIME_ETH_MAC *)macPtr;
+    if (macDesc->Magic != ARC_RUNTIME_ETH_MAC_MAGIC || macDesc->Valid != 1u || macDesc->Reserved != 0u) {
+        return FALSE;
+    }
+    for (i = 0; i < 6u; i++) {
+        MacOut[i] = macDesc->Bytes[i];
+    }
+    return TRUE;
 }
 
 ULONG GmacRead32(PGMAC_ADAPTER Adapter, ULONG Offset) {
@@ -458,22 +493,38 @@ static BOOLEAN GmacIsValidUnicastMac(const UCHAR *Mac) {
     return (BOOLEAN)(!allZero && !allFF);
 }
 
-// Read MAC_ADDR0..2 before software reset (pre-populated by QEMU or Open Firmware netboot).
-// Falls back to a deterministic locally-administered unicast address if Apple OF left them zero.
+// Read burned-in Ethernet MAC address:
+// 1) Open Firmware local-mac-address passed via arcunin runtime block,
+// 2) MAC_ADDR0..2 pre-populated by QEMU or Open Firmware netboot,
+// 3) deterministic locally-administered unicast fallback.
 VOID GmacReadInitialMacAddress(PGMAC_ADAPTER Adapter) {
-    ULONG a0 = GmacRead32(Adapter, MAC_ADDR0);
-    ULONG a1 = GmacRead32(Adapter, MAC_ADDR1);
-    ULONG a2 = GmacRead32(Adapter, MAC_ADDR2);
     UCHAR mac[6];
+    BOOLEAN haveMac = FALSE;
 
-    mac[0] = (UCHAR)((a2 >> 8) & 0xFFu);
-    mac[1] = (UCHAR)(a2 & 0xFFu);
-    mac[2] = (UCHAR)((a1 >> 8) & 0xFFu);
-    mac[3] = (UCHAR)(a1 & 0xFFu);
-    mac[4] = (UCHAR)((a0 >> 8) & 0xFFu);
-    mac[5] = (UCHAR)(a0 & 0xFFu);
+    if (GmacReadFirmwareMac(mac) && GmacIsValidUnicastMac(mac)) {
+        haveMac = TRUE;
+        DbgPrint("[gmac] Open Firmware MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
+            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    } else {
+        ULONG a0 = GmacRead32(Adapter, MAC_ADDR0);
+        ULONG a1 = GmacRead32(Adapter, MAC_ADDR1);
+        ULONG a2 = GmacRead32(Adapter, MAC_ADDR2);
 
-    if (!GmacIsValidUnicastMac(mac)) {
+        mac[0] = (UCHAR)((a2 >> 8) & 0xFFu);
+        mac[1] = (UCHAR)(a2 & 0xFFu);
+        mac[2] = (UCHAR)((a1 >> 8) & 0xFFu);
+        mac[3] = (UCHAR)(a1 & 0xFFu);
+        mac[4] = (UCHAR)((a0 >> 8) & 0xFFu);
+        mac[5] = (UCHAR)(a0 & 0xFFu);
+
+        if (GmacIsValidUnicastMac(mac)) {
+            haveMac = TRUE;
+            DbgPrint("[gmac] hardware MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
+                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+        }
+    }
+
+    if (!haveMac) {
         mac[0] = 0x02u;
         mac[1] = 0x00u;
         mac[2] = 0x47u; // 'G'
@@ -481,9 +532,6 @@ VOID GmacReadInitialMacAddress(PGMAC_ADAPTER Adapter) {
         mac[4] = (UCHAR)(Adapter->DeviceId & 0xFFu);
         mac[5] = (UCHAR)(Adapter->RevisionId ? Adapter->RevisionId : 0x01u);
         DbgPrint("[gmac] MAC_ADDR regs empty, using fallback %02x:%02x:%02x:%02x:%02x:%02x\n",
-            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-    } else {
-        DbgPrint("[gmac] hardware MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     }
 

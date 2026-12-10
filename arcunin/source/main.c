@@ -833,6 +833,24 @@ void ARC_NORETURN FwMain(PHW_DESCRIPTION Desc) {
 	}
 	s_RuntimePointers[RUNTIME_PCI_INTERRUPTS].v = (ULONG)s_RuntimePciInt;
 
+	// Pass Open Firmware built-in Ethernet MAC address to NT (if present).
+	if ((Desc->EthernetMacLo & (1u << 31)) != 0) {
+		s_RuntimeEthernetMac.Magic = RUNTIME_ETHERNET_MAC_MAGIC;
+		s_RuntimeEthernetMac.Bytes[0] = (UCHAR)(Desc->EthernetMacHi >> 24);
+		s_RuntimeEthernetMac.Bytes[1] = (UCHAR)(Desc->EthernetMacHi >> 16);
+		s_RuntimeEthernetMac.Bytes[2] = (UCHAR)(Desc->EthernetMacHi >> 8);
+		s_RuntimeEthernetMac.Bytes[3] = (UCHAR)(Desc->EthernetMacHi >> 0);
+		s_RuntimeEthernetMac.Bytes[4] = (UCHAR)(Desc->EthernetMacLo >> 8);
+		s_RuntimeEthernetMac.Bytes[5] = (UCHAR)(Desc->EthernetMacLo >> 0);
+		s_RuntimeEthernetMac.Valid = 1;
+		s_RuntimeEthernetMac.Reserved = 0;
+		s_RuntimePointers[RUNTIME_ETHERNET_MAC].v = (ULONG)&s_RuntimeEthernetMac;
+		printf("Ethernet MAC: %02x:%02x:%02x:%02x:%02x:%02x\r\n",
+			s_RuntimeEthernetMac.Bytes[0], s_RuntimeEthernetMac.Bytes[1],
+			s_RuntimeEthernetMac.Bytes[2], s_RuntimeEthernetMac.Bytes[3],
+			s_RuntimeEthernetMac.Bytes[4], s_RuntimeEthernetMac.Bytes[5]);
+	}
+
 	s_MacIoStart = Desc->MacIoStart;
 	ArcMain();
 	// should never reach here

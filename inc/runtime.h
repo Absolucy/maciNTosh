@@ -296,8 +296,11 @@ enum {
 	RUNTIME_RAMDISK,
 	RUNTIME_HAS_CUDA,
 	RUNTIME_PCI_INTERRUPTS,
-	RUNTIME_HAS_NO_ADB
+	RUNTIME_HAS_NO_ADB,
+	RUNTIME_ETHERNET_MAC
 };
+
+#define RUNTIME_ETHERNET_MAC_MAGIC 0x4D414330u // 'MAC0'
 
 typedef struct ARC_LE _FRAME_BUFFER {
 	union ARC_LE {
@@ -325,12 +328,20 @@ typedef struct ARC_LE _PCI_INTERRUPT {
 	UCHAR Vector;
 } PCI_INTERRUPT, *PPCI_INTERRUPT;
 
+typedef struct ARC_LE _ETHERNET_MAC {
+	ULONG Magic;
+	UCHAR Bytes[6];
+	UCHAR Valid;
+	UCHAR Reserved;
+} ETHERNET_MAC, *PETHERNET_MAC;
+
 #ifndef __BUILDING_FOR_NT__
 typedef struct ARC_LE {
 	U32LE RuntimePointers[16];
 	FRAME_BUFFER RuntimeFb;
 	RAMDISK_DESC Ramdisk;
 	PCI_INTERRUPT PciInterrupts[32];
+	ETHERNET_MAC EthernetMac;
 } RUNTIME_AREA, * PRUNTIME_AREA;
 
 #define s_RuntimeArea ((PRUNTIME_AREA)0x80005000)
@@ -338,6 +349,7 @@ typedef struct ARC_LE {
 #define s_RuntimeFb s_RuntimeArea->RuntimeFb
 #define s_RuntimeRamdisk s_RuntimeArea->Ramdisk
 #define s_RuntimePciInt s_RuntimeArea->PciInterrupts
+#define s_RuntimeEthernetMac s_RuntimeArea->EthernetMac
 #endif
 
 #define STACK_ALIGN(type, name, cnt, alignment)		UCHAR _al__##name[((sizeof(type)*(cnt)) + (alignment) + (((sizeof(type)*(cnt))%(alignment)) > 0 ? ((alignment) - ((sizeof(type)*(cnt))%(alignment))) : 0))]; \
