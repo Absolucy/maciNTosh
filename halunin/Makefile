@@ -3,7 +3,7 @@
 THIS_MAKEFILE     := $(abspath $(lastword $(MAKEFILE_LIST)))
 CURRENT_DIRECTORY := $(abspath $(dir $(THIS_MAKEFILE)))
 
-ENTII_DIR ?= /home/lucy/Code/sources/misc/entii-for-workcubes
+NT4_DIR := ../nt4
 LLVM_BIN  ?= /opt/llvm-ppc-nt/bin
 
 TARGET  := halunin
@@ -15,11 +15,10 @@ RC      := $(LLVM_BIN)/llvm-rc
 LD      := $(LLVM_BIN)/lld-link
 
 INCLUDE := \
-	-I$(ENTII_DIR)/nt4/sdk \
-	-I$(ENTII_DIR)/nt4/crt \
-	-I$(ENTII_DIR)/inc \
-	-I$(ENTII_DIR)/nt4/ddk \
-	-I$(ENTII_DIR)/nt4/hal \
+	-I$(NT4_DIR)/sdk \
+	-I$(NT4_DIR)/crt \
+	-I$(NT4_DIR)/ddk \
+	-I$(NT4_DIR)/hal \
 	-I$(CURRENT_DIRECTORY)/../inc \
 	-I$(CURRENT_DIRECTORY)/$(SOURCES)
 
@@ -36,7 +35,7 @@ CFLAGS   := -O2 -Wall -Wno-unused-function -Wno-pragma-pack \
             $(MACHDEP) $(INCLUDE)
 LDFLAGS  := -DRIVER -DLL -DEF:$(SOURCES)/hal.def -SECTION:INIT,d -NODEFAULTLIB \
             -ALIGN:0x20 -SUBSYSTEM:NATIVE -ENTRY:HalInitSystem -BASE:0x80010000
-LIBS     := $(ENTII_DIR)/lib/NTOSKRNL.LIB
+LIBS     := $(NT4_DIR)/lib/NTOSKRNL.LIB
 
 CFILES   := $(wildcard $(SOURCES)/*.c)
 RCFILES  := $(wildcard $(SOURCES)/*.rc)
@@ -57,7 +56,7 @@ $(BUILD)/%.obj: $(SOURCES)/%.c | $(BUILD)
 $(BUILD)/%.res: $(SOURCES)/%.rc | $(BUILD)
 	@echo "  RC    $<"
 	@$(CC) --target=powerpcle-pc-windows-msvc -E -xc -DRC_INVOKED \
-		-I$(ENTII_DIR)/nt4/sdk -I$(ENTII_DIR)/nt4/crt -I$(ENTII_DIR)/nt4/ddk \
+		-I$(NT4_DIR)/sdk -I$(NT4_DIR)/crt -I$(NT4_DIR)/ddk \
 		$< -o $(BUILD)/$*.rc.pp
 	@$(RC) /fo $@ $(BUILD)/$*.rc.pp
 

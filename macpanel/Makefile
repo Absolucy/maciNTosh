@@ -1,10 +1,9 @@
 LLVM_BIN ?= /opt/llvm-ppc-nt/bin
-ENTII_DIR ?= /home/lucy/Code/sources/misc/entii-for-workcubes
+NT4_DIR := ../nt4
 CC := $(LLVM_BIN)/clang
 LD := $(LLVM_BIN)/lld-link
 RC := $(LLVM_BIN)/llvm-rc
-export ENTII_DIR
-LIB := $(ENTII_DIR)/lib
+LIB := $(NT4_DIR)/lib
 PPC := powerpcle-pc-windows-msvc
 HOST_WIN := x86_64-pc-windows-gnu
 PANEL_LIB := target/$(PPC)/release/macintosh.lib
@@ -13,7 +12,7 @@ TARGET := --target=$(PPC)
 FLAGS := $(TARGET) -mcpu=603 -mhard-float -fmsc-version=900 -fno-builtin -O2 \
  -D_WIN32_WINNT=0x0400 -D_PPC_ -D_DLL=1 -Wall -Wno-pragma-pack -Wno-ignored-attributes \
  -Wno-nonportable-include-path -Wno-visibility -Wno-microsoft-anon-tag \
- -I$(ENTII_DIR)/nt4/sdk -I$(ENTII_DIR)/nt4/crt -I$(ENTII_DIR)/nt4/ddk -I../inc
+ -I$(NT4_DIR)/sdk -I$(NT4_DIR)/crt -I$(NT4_DIR)/ddk -I../inc
 LINK := -dll -noimplib -nodefaultlib
 .PHONY: all clean
 all: macintosh.cpl macinfo.sys

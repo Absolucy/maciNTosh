@@ -3,7 +3,7 @@
 THIS_MAKEFILE     := $(abspath $(lastword $(MAKEFILE_LIST)))
 CURRENT_DIRECTORY := $(abspath $(dir $(THIS_MAKEFILE)))
 
-ENTII_DIR ?= /home/lucy/Code/sources/misc/entii-for-workcubes
+NT4_DIR := ../nt4
 LLVM_BIN  ?= /opt/llvm-ppc-nt/bin
 
 BUILD   := build
@@ -15,11 +15,10 @@ RC      := $(LLVM_BIN)/llvm-rc
 LD      := $(LLVM_BIN)/lld-link
 
 INCLUDE := \
-	-I$(ENTII_DIR)/nt4/sdk \
-	-I$(ENTII_DIR)/nt4/crt \
-	-I$(ENTII_DIR)/inc \
-	-I$(ENTII_DIR)/nt4/ddk \
-	-I$(ENTII_DIR)/nt4/hal \
+	-I$(NT4_DIR)/sdk \
+	-I$(NT4_DIR)/crt \
+	-I$(NT4_DIR)/ddk \
+	-I$(NT4_DIR)/hal \
 	-I$(CURRENT_DIRECTORY)/inc \
 	-I$(CURRENT_DIRECTORY)/../inc
 
@@ -37,15 +36,15 @@ COMMON_WARN := \
 SYS_CFLAGS  := -O2 $(COMMON_WARN) $(MACHDEP) $(INCLUDE) -D_NTDRIVER_
 SYS_LDFLAGS := -DRIVER -DLL -NOIMPLIB -SECTION:INIT,d -NODEFAULTLIB -ALIGN:0x20 \
                -SUBSYSTEM:NATIVE -ENTRY:DriverEntry -BASE:0x10000
-SYS_LIBS    := $(ENTII_DIR)/lib/NTOSKRNL.LIB $(ENTII_DIR)/lib/HAL.LIB
+SYS_LIBS    := $(NT4_DIR)/lib/NTOSKRNL.LIB $(NT4_DIR)/lib/HAL.LIB
 
 # User-mode WinMM driver DLL (macsnd.dll)
 DLL_CFLAGS  := -O2 $(COMMON_WARN) $(MACHDEP) $(INCLUDE) -DWIN32 -DUNICODE -D_UNICODE
 DLL_LDFLAGS := -DLL -NOIMPLIB -NODEFAULTLIB -SUBSYSTEM:WINDOWS,4.00 \
                -ENTRY:DllMain -DEF:$(DLL_DIR)/macsnd.def -BASE:0x6BC00000
-DLL_LIBS    := $(ENTII_DIR)/lib/KERNEL32.LIB $(ENTII_DIR)/lib/USER32.LIB \
-               $(ENTII_DIR)/lib/ADVAPI32.LIB $(ENTII_DIR)/lib/WINMM.LIB \
-               $(ENTII_DIR)/lib/NTDLL.LIB
+DLL_LIBS    := $(NT4_DIR)/lib/KERNEL32.LIB $(NT4_DIR)/lib/USER32.LIB \
+               $(NT4_DIR)/lib/ADVAPI32.LIB $(NT4_DIR)/lib/WINMM.LIB \
+               $(NT4_DIR)/lib/NTDLL.LIB
 
 SYS_CFILES  := $(wildcard $(SYS_DIR)/*.c)
 SYS_OFILES  := $(patsubst $(SYS_DIR)/%.c,$(BUILD)/sys_%.obj,$(SYS_CFILES))
@@ -73,14 +72,14 @@ $(BUILD)/dll_%.obj: $(DLL_DIR)/%.c | $(BUILD)
 $(SYS_RES): $(SYS_DIR)/macsnd_sys.rc | $(BUILD)
 	@echo "  RC    $<"
 	@$(CC) --target=powerpcle-pc-windows-msvc -E -xc -DRC_INVOKED \
-		-I$(ENTII_DIR)/nt4/sdk -I$(ENTII_DIR)/nt4/crt -I$(ENTII_DIR)/nt4/ddk \
+		-I$(NT4_DIR)/sdk -I$(NT4_DIR)/crt -I$(NT4_DIR)/ddk \
 		$< -o $(BUILD)/macsnd_sys.rc.pp
 	@$(RC) /fo $@ $(BUILD)/macsnd_sys.rc.pp
 
 $(DLL_RES): $(DLL_DIR)/macsnd_dll.rc | $(BUILD)
 	@echo "  RC    $<"
 	@$(CC) --target=powerpcle-pc-windows-msvc -E -xc -DRC_INVOKED \
-		-I$(ENTII_DIR)/nt4/sdk -I$(ENTII_DIR)/nt4/crt -I$(ENTII_DIR)/nt4/ddk \
+		-I$(NT4_DIR)/sdk -I$(NT4_DIR)/crt -I$(NT4_DIR)/ddk \
 		$< -o $(BUILD)/macsnd_dll.rc.pp
 	@$(RC) /fo $@ $(BUILD)/macsnd_dll.rc.pp
 

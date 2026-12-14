@@ -71,7 +71,7 @@ The applet is a no_std Rust static library linked into macintosh.cpl
 with the original dialogs and icons. Use the +nt-ppc Rust toolchain,
 the bindgen CLI, libclang and the project's NT4 headers and import
 libraries. LLVM still builds macinfo.sys in C and links the PowerPC
-applet. Override LLVM_BIN and ENTII_DIR if needed.
+applet. Headers and libraries live in ../nt4. Override LLVM_BIN if needed.
 
 The kit target also uses DEVKITPPC, the project's
 built firmware libraries, Python 3 and zip. Its output is

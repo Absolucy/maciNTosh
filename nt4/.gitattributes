@@ -1,0 +1,8 @@
+# Preserve the original kit files, including line endings and whitespace.
+crt/* -text -whitespace
+ddk/* -text -whitespace
+hal/* -text -whitespace
+sdk/* -text -whitespace
+lib/*.LIB binary
+kernel/include/ntdbg.h -text -whitespace
+kernel/reference/MAKEFILE.DEF -text -whitespace

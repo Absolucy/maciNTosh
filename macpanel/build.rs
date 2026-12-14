@@ -10,12 +10,9 @@ fn main() {
 	] {
 		println!("cargo:rerun-if-changed={path}");
 	}
-	println!("cargo:rerun-if-env-changed=ENTII_DIR");
-	let sdk = PathBuf::from(
-		env::var_os("ENTII_DIR")
-			.unwrap_or_else(|| "/home/lucy/Code/sources/misc/entii-for-workcubes".into()),
-	)
-	.join("nt4");
+	let sdk = PathBuf::from("../nt4");
+	println!("cargo:rerun-if-changed=../nt4/sdk");
+	println!("cargo:rerun-if-changed=../nt4/crt");
 	let out = PathBuf::from(env::var_os("OUT_DIR").expect("cargo output directory"));
 	// System libclang has no NT PPC frontend. Use its Win32 data model only
 	// for constants and pointer-free driver records. Never import callbacks
