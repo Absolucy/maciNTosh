@@ -9,6 +9,9 @@ NTHALAPI VOID IoAssignDriveLetters(
     OUT PSTRING NtSystemPathString
     )
 {
+#ifdef HAL_DIAG
+    RouteReport();
+#endif
     NvpInitNvram();
     HalIoAssignDriveLetters(LoaderBlock, NtDeviceName, NtSystemPath, NtSystemPathString);
 }

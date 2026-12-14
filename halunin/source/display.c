@@ -189,6 +189,9 @@ NTHALAPI VOID HalDisplayString(IN PUCHAR String) {
         s_Row = 0;
     }
 
+#ifdef HAL_DIAG
+    HalpLogAppend(String);
+#endif
     while (*String != 0) {
         FbDisplayCharacter(*String++);
     }

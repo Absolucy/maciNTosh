@@ -87,6 +87,10 @@ static inline VOID MpicWrite(ULONG Offset, ULONG Val) {
     MmioWrite32L(s_MpicBase + Offset, Val);
 }
 
+#ifdef HAL_DIAG
+#include "diag.inc"
+#endif
+
 VOID HalpMpicIrqlSet(KIRQL Irql) {
     ULONG pri;
     if (s_MpicBase == NULL) {
@@ -107,17 +111,19 @@ BOOLEAN HalpMapMpicSpace(VOID) {
     s_MpicBase = (PUCHAR)HalpMacIoBase + MACIO_MPIC_OFFSET;
 
     // Reset OpenPIC so any stale edge-latched IRQs from Open Firmware/OpenBIOS are cleared.
+#ifdef HAL_DIAG
+    gcrBefore = MpicRead(MPIC_GREG_GLOBAL_CONF_0);
+#endif
     MpicWrite(MPIC_GREG_GLOBAL_CONF_0, MPIC_GCONF_RESET);
     for (i = 0; i < 100000u; i++) {
         if ((MpicRead(MPIC_GREG_GLOBAL_CONF_0) & MPIC_GCONF_RESET) == 0u) {
             break;
         }
     }
-
-    // Switch OpenPIC out of 8259 passthrough into native OpenPIC mode.
-    gcr = MpicRead(MPIC_GREG_GLOBAL_CONF_0);
-    MpicWrite(MPIC_GREG_GLOBAL_CONF_0, (gcr & ~0x60000000u) | MPIC_GCONF_8259_DISABLE);
-    __asm__ __volatile__("sync" ::: "memory");
+#ifdef HAL_DIAG
+    resetLoops = i;
+    gcrAfter = MpicRead(MPIC_GREG_GLOBAL_CONF_0);
+#endif
 
     // Configure IPI vectors and spurious vector = 255.
     MpicWrite(MPIC_GREG_IPI_VP0, MPIC_VP_MASK | (MPIC_IPI_VECTOR_BASE + 0u));
@@ -142,12 +148,27 @@ BOOLEAN HalpMapMpicSpace(VOID) {
         MpicWrite(base + MPIC_IRQ_VP_OFF, (1u << MPIC_VP_PRIORITY_SHIFT) | i);
         ack = MmioRead32L(cpuBase + MPIC_CPU_IACK_OFF) & 0xFFu;
         if (ack != MPIC_SPURIOUS_VECTOR) {
+#ifdef HAL_DIAG
+            drainHits++;
+            drainLast = ack;
+#endif
             MmioWrite32L(cpuBase + MPIC_CPU_EOI_OFF, 0u);
         }
         // Now leave masked, level-sensitive, unrouted.
         MpicWrite(base + MPIC_IRQ_VP_OFF, MPIC_VP_MASK | MPIC_VP_SENSE_LEVEL | i);
         MpicWrite(base + MPIC_IRQ_DEST_OFF, 0u);
     }
+
+    // Leave 8259 passthrough, or the CPU pin never sees the MPIC (IACK still
+    // answers, which makes it look like the CPU is the broken bit). On the
+    // Sawtooth this write gets dropped if it lands right after the reset poll,
+    // so like Apple and Linux it goes after the whole source table.
+    gcr = MpicRead(MPIC_GREG_GLOBAL_CONF_0);
+    MpicWrite(MPIC_GREG_GLOBAL_CONF_0, (gcr & ~0x60000000u) | MPIC_GCONF_8259_DISABLE);
+    __asm__ __volatile__("sync" ::: "memory");
+#ifdef HAL_DIAG
+    gcrSet = MpicRead(MPIC_GREG_GLOBAL_CONF_0);
+#endif
 
     MmioWrite32L(cpuBase + MPIC_CPU_CTP_OFF, 15u);
     HALPCR->CurrentPriority = 15u;
@@ -181,6 +202,9 @@ BOOLEAN HalpMapMpicSpace1(VOID) {
     // Atomically swap pointer before Phase 0 MacIO BAT unmapping.
     s_MpicBase = newBase;
     s_MpicPhase1Mapped = TRUE;
+#ifdef HAL_DIAG
+    RouteStart();
+#endif
     return TRUE;
 }
 
@@ -380,6 +404,9 @@ NTHALAPI BOOLEAN HalEnableSystemInterrupt(
     MpicWrite(base + MPIC_IRQ_DEST_OFF, 1u << HALPCR->PhysicalProcessor);
     MpicWrite(base + MPIC_IRQ_VP_OFF, vp);
     (VOID)MpicRead(base + MPIC_IRQ_VP_OFF);
+#ifdef HAL_DIAG
+    RouteEnabled(irq, base);
+#endif
 
     KeLowerIrql(oldIrql);
     return TRUE;
@@ -403,6 +430,9 @@ NTHALAPI VOID HalDisableSystemInterrupt(
         return;
     }
 
+#ifdef HAL_DIAG
+    RouteDisabled(irq);
+#endif
     KeRaiseIrql(HIGH_LEVEL, &oldIrql);
 
     base = MPIC_IRQ_BASE + (irq * MPIC_IRQ_STRIDE);
@@ -436,6 +466,9 @@ BOOLEAN HalpHandleExternalInterrupt(
 
     cpuBase = MpicCpuBase();
     vec = MmioRead32L(cpuBase + MPIC_CPU_IACK_OFF) & 0xFFu;
+#ifdef HAL_DIAG
+    RouteExternal(vec);
+#endif
     if (vec == MPIC_SPURIOUS_VECTOR || vec >= MPIC_MAX_IRQS) {
         return FALSE;
     }
@@ -452,6 +485,9 @@ BOOLEAN HalpHandleExternalInterrupt(
 
     handler = (PSECONDARY_DISPATCH)PCR->InterruptRoutine[DEVICE_VECTORS + vec];
     if ((ULONG)handler != (ULONG)PCR->InterruptRoutine[255]) {
+#ifdef HAL_DIAG
+        RouteCalled(vec);
+#endif
         PKINTERRUPT kint = CONTAINING_RECORD(handler, KINTERRUPT, DispatchCode[0]);
         if (kint->Size == sizeof(KINTERRUPT)) {
             ret = handler(kint, kint->ServiceContext, TrapFrame);
@@ -467,6 +503,9 @@ BOOLEAN HalpHandleExternalInterrupt(
 
     _disable();
 
+#ifdef HAL_DIAG
+    RouteHandled(vec, ret);
+#endif
     // Signal End-Of-Interrupt to OpenPIC and restore IRQL/CTP.
     MmioWrite32L(cpuBase + MPIC_CPU_EOI_OFF, 0u);
     PCR->CurrentIrql = oldIrql;

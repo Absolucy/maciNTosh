@@ -39,6 +39,9 @@ BOOLEAN HalpHandleDecrementerInterrupt(
     UNREFERENCED_PARAMETER(Interrupt);
     UNREFERENCED_PARAMETER(ServiceContext);
 
+#ifdef HAL_DIAG
+    RouteTick(oldIrql);
+#endif
     PCR->CurrentIrql = CLOCK2_LEVEL;
     HalpMpicIrqlSet(CLOCK2_LEVEL);
 

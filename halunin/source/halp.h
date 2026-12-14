@@ -194,3 +194,13 @@ BOOLEAN   HalpHandleMachineCheck(PKINTERRUPT Interrupt, PVOID ServiceContext, PV
 
 // getexport.c
 PVOID     PeGetExport(PVOID ImageBase, const char *ExportName);
+
+#ifdef HAL_DIAG
+// diag.inc (via mpic.c)
+VOID      RouteTick(KIRQL OldIrql);
+VOID      RouteReport(VOID);
+
+// usblog.c
+VOID      HalpLogAppend(PUCHAR String);
+BOOLEAN   HalpLogSave(VOID);
+#endif

@@ -28,11 +28,13 @@ MACHDEP := \
 	-D_WIN32_WINNT=0x0400 -D_PPC_ -D_DLL=1 -D_NTHALDLL_ \
 	-D__FORCE_MSR_LE__ -D__BIG_ENDIAN_SYSTEM__
 
+# DEFINES=-DHAL_DIAG builds the G4 test HAL (counters, report, USB log), see
+# source/diag.inc. Add -DHAL_DIAG_ACK for the manual MPIC ack experiment.
 CFLAGS   := -O2 -Wall -Wno-unused-function -Wno-pragma-pack \
             -Wno-ignored-attributes -Wno-unknown-attributes \
             -Wno-nonportable-include-path -Wno-visibility \
             -Wno-microsoft-anon-tag -Wno-multichar \
-            $(MACHDEP) $(INCLUDE)
+            $(MACHDEP) $(INCLUDE) $(DEFINES)
 LDFLAGS  := -DRIVER -DLL -DEF:$(SOURCES)/hal.def -SECTION:INIT,d -NODEFAULTLIB \
             -ALIGN:0x20 -SUBSYSTEM:NATIVE -ENTRY:HalInitSystem -BASE:0x80010000
 LIBS     := $(NT4_DIR)/lib/NTOSKRNL.LIB
