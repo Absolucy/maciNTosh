@@ -30,3 +30,9 @@ and HAL build paths.
 - `kernel/reference/MAKEFILE.DEF` documents a modified DDK build with
   hard-coded Windows paths. It is for comparison with
   `winnt4/public/oak/bin/makefile.def`.
+
+## Rust standard library
+
+[The NT4 PowerPC console probe](rust-std/README.md) builds a private copy
+of Rust's standard library for user-mode programs. Run
+`make -C nt4/rust-std check` from the repository root.

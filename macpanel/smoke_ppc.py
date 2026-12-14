@@ -68,7 +68,7 @@ def program(work, pe):
     (work / "panel.bin").write_bytes(lanes(image))
 
 
-def run(work):
+def run_image(work, result_size):
     vm = subprocess.Popen(
         [
             "qemu-system-ppc-nt",
@@ -96,7 +96,7 @@ def run(work):
                 time.sleep(0.05)
             monitor.connect(str(work / "mon"))
             time.sleep(0.3)
-            for cmd in ("", "stop", "pmemsave 0x300000 40 result"):
+            for cmd in ("", "stop", f"pmemsave 0x300000 {result_size} result"):
                 if cmd:
                     monitor.sendall((cmd + "\n").encode())
                 response = b""
@@ -105,12 +105,16 @@ def run(work):
                     if not chunk:
                         raise RuntimeError("QEMU monitor closed")
                     response += chunk
-        result = struct.unpack("<10I", lanes((work / "result").read_bytes()))
-        assert result[:9] == (101, 1, 2, 0, 1, 1, 1, 0, 77), result
-        print("PowerPC DllMain, CPL_INIT, CPL_GETCOUNT and CPL_INQUIRE passed")
+        return lanes((work / "result").read_bytes())
     finally:
         vm.terminate()
         vm.wait(timeout=5)
+
+
+def run(work):
+    result = struct.unpack("<10I", run_image(work, 40))
+    assert result[:9] == (101, 1, 2, 0, 1, 1, 1, 0, 77), result
+    print("PowerPC DllMain, CPL_INIT, CPL_GETCOUNT and CPL_INQUIRE passed")
 
 
 if __name__ == "__main__":
