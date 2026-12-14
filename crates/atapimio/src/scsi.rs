@@ -306,6 +306,8 @@ fn map_ata_error(srb: &mut SCSI_REQUEST_BLOCK, status: u8, err: u8) {
 
 #[inline]
 unsafe fn complete_srb(dev_ext: *mut c_void, srb: *mut SCSI_REQUEST_BLOCK) {
+	#[cfg(feature = "diag")]
+	crate::probe::completed(dev_ext);
 	unsafe {
 		ScsiPortNotification(SCSI_NOTIFICATION_TYPE::RequestComplete, dev_ext, srb);
 		ScsiPortNotification(SCSI_NOTIFICATION_TYPE::NextRequest, dev_ext);
@@ -891,12 +893,16 @@ pub extern "C" fn hw_initialize(dev_ext: *mut c_void) -> BOOLEAN {
 	}
 	ext.regs.write8(REG_DEV_CTRL, 0);
 	let _ = ext.regs.read8(REG_STATUS);
+	#[cfg(feature = "diag")]
+	crate::probe::ready(dev_ext);
 	1
 }
 
 pub extern "C" fn hw_start_io(dev_ext: *mut c_void, srb_ptr: *mut SCSI_REQUEST_BLOCK) -> BOOLEAN {
 	let ext = unsafe { &mut *dev_ext.cast::<AdapterExt>() };
 	let srb = unsafe { &mut *srb_ptr };
+	#[cfg(feature = "diag")]
+	crate::probe::started(dev_ext, srb.target_id, srb.cdb[0]);
 
 	match srb.function {
 		SRB_FUNCTION_EXECUTE_SCSI => {}
@@ -926,6 +932,8 @@ pub extern "C" fn hw_start_io(dev_ext: *mut c_void, srb_ptr: *mut SCSI_REQUEST_B
 				&& matches!(ext.drives[srb.target_id as usize].kind, DeviceKind::Ata)
 				&& start_ata_flush(ext, srb)
 			{
+				#[cfg(feature = "pio-timer")]
+				arm_poll(ext, dev_ext);
 				return 1;
 			}
 			srb.srb_status = SRB_STATUS_SUCCESS;
@@ -974,11 +982,92 @@ pub extern "C" fn hw_start_io(dev_ext: *mut c_void, srb_ptr: *mut SCSI_REQUEST_B
 
 	if !in_flight {
 		unsafe { complete_srb(dev_ext, srb_ptr) };
+	} else {
+		#[cfg(feature = "pio-timer")]
+		arm_poll(ext, dev_ext);
 	}
 	1
 }
 
 pub extern "C" fn hw_interrupt(dev_ext: *mut c_void) -> BOOLEAN {
+	#[cfg(feature = "diag")]
+	crate::probe::interrupt(dev_ext);
+	service(dev_ext)
+}
+
+// pio-timer: a ScsiPort timer that finishes PIO commands whose interrupt never
+// shows up. It was the Sawtooth's only way to Setup before the MPIC fix.
+#[cfg(feature = "pio-timer")]
+fn arm_poll(ext: &AdapterExt, dev_ext: *mut c_void) {
+	if ext.active_srb.is_null()
+		|| ext.dbdma.is_some()
+		|| !matches!(
+			ext.regs.kind,
+			ControllerKind::KeyLargoAta3 | ControllerKind::KeyLargoAta4
+		) {
+		return;
+	}
+	// with diag, wait longer before the first sample so a working IRQ wins
+	let first = cfg_select! {
+		feature = "diag" => crate::probe::quiet(dev_ext),
+		_ => false,
+	};
+	unsafe {
+		ScsiPortNotification(
+			SCSI_NOTIFICATION_TYPE::RequestTimerCall,
+			dev_ext,
+			poll_timer as *const (),
+			if first { 200_000u32 } else { 10_000u32 },
+		);
+	}
+}
+
+// NT4 ScsiPort runs the timer synchronized with HwInterrupt. Never count
+// a timer call as an IRQ, or infer successful DMA from a non-busy drive.
+#[cfg(feature = "pio-timer")]
+extern "C" fn poll_timer(dev_ext: *mut c_void) -> BOOLEAN {
+	let ext = unsafe { &*dev_ext.cast::<AdapterExt>() };
+	if ext.active_srb.is_null() || ext.dbdma.is_some() {
+		return 0;
+	}
+	let alt = ext.regs.read8(REG_ALT_STATUS);
+	let intr =
+		unsafe { nt4_drv::mmio::raw_read_u32(ext.regs.base.add(crate::hw::REG_INTERRUPT).cast()) };
+	#[cfg(feature = "diag")]
+	crate::probe::sampled(dev_ext, alt, intr);
+	let ready = if alt & STAT_BSY != 0 || alt == 0 || alt == 0x7f {
+		false
+	} else if alt & (STAT_ERR | STAT_DF) != 0 {
+		true
+	} else {
+		let asserted = intr & 0x4000_0000 != 0;
+		let drq = alt & STAT_DRQ != 0;
+		match ext.phase {
+			IoPhase::Idle | IoPhase::AtaDma { .. } => false,
+			IoPhase::AtaPioRead => drq,
+			IoPhase::AtaPioWrite if ext.xfer_rem_sectors != 0 => drq,
+			IoPhase::AtaPioWrite | IoPhase::AtaNoData => asserted && !drq,
+			IoPhase::AtapiSendPacket => drq && ext.regs.read8(REG_SECTOR_COUNT) & 3 == IREASON_CD,
+			IoPhase::AtapiData | IoPhase::AtapiAutoSense => {
+				let reason = ext.regs.read8(REG_SECTOR_COUNT) & 3;
+				if drq {
+					reason & IREASON_CD == 0
+				} else {
+					reason == (IREASON_CD | IREASON_IO)
+				}
+			}
+		}
+	};
+	if ready {
+		#[cfg(feature = "diag")]
+		crate::probe::serviced(dev_ext);
+		service(dev_ext);
+	}
+	arm_poll(unsafe { &*dev_ext.cast::<AdapterExt>() }, dev_ext);
+	1
+}
+
+fn service(dev_ext: *mut c_void) -> BOOLEAN {
 	let ext = unsafe { &mut *dev_ext.cast::<AdapterExt>() };
 	let alt = ext.regs.read8(REG_ALT_STATUS);
 
@@ -1125,6 +1214,8 @@ pub extern "C" fn hw_interrupt(dev_ext: *mut c_void) -> BOOLEAN {
 }
 
 fn reset_bus_inner(ext: &mut AdapterExt, dev_ext: *mut c_void, path_id: u32) {
+	#[cfg(feature = "diag")]
+	crate::probe::reset(dev_ext);
 	dbg_println!("[atapimio] reset bus path={}", path_id);
 
 	if let Some(dma) = ext.dbdma.as_ref() {

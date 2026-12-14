@@ -7,5 +7,14 @@ license.workspace = true
 [dependencies]
 nt4-drv = { path = "../nt4-drv" }
 
+# Sawtooth bring-up switches, all off by default.
+[features]
+# [ide] counters and screen lines (src/probe.rs)
+diag = []
+# no DMA on the KeyLargo channels
+force-pio = []
+# ScsiPort timer that finishes PIO commands without an interrupt
+pio-timer = []
+
 [lints]
 workspace = true

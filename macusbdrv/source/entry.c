@@ -74,10 +74,19 @@ static NTSTATUS MacUsbDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     return STATUS_INVALID_DEVICE_REQUEST;
 }
 
+#ifdef USB_DIAG
+// [probe] lines for bring-up: the boot log stays on through DriverEntry, so a
+// hang shows which step it stopped at
+NTSYSAPI VOID NTAPI HalDisplayString(PUCHAR String);
+#endif
+
 static VOID MacUsbPollThread(PVOID Context) {
     ULONG tick = 0;
     (VOID)Context;
 
+#ifdef USB_DIAG
+    HalDisplayString((PUCHAR)"[probe] poll thread started\r\n");
+#endif
     DbgPrint("[macusb] polling thread started (%u controller(s))\n", g_ControllerCount);
 
     while (!g_StopPolling) {
@@ -107,6 +116,9 @@ static VOID MacUsbPollThread(PVOID Context) {
             }
         }
         if (tick % 100u == 0) UsbPublishTree(g_Controllers, g_ControllerCount);
+#ifdef USB_DIAG
+        if (tick == 0) HalDisplayString((PUCHAR)"[probe] first poll done\r\n");
+#endif
         tick++;
         OhciSleepMs(5);
     }
@@ -195,12 +207,22 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
         UsbPollHubs(&g_Controllers[i]);
     }
 
+#ifdef USB_DIAG
+    OhciBootLog("[probe] scan done, creating USB tree\r\n");
+#else
     OhciBootLog("[macusb] init done\r\n");
     OhciSetBootLog(FALSE);
+#endif
 
     UsbTreeInit(DriverObject);
+#ifdef USB_DIAG
+    OhciBootLog("[probe] publishing USB tree\r\n");
+#endif
     UsbPublishTree(g_Controllers, g_ControllerCount);
 
+#ifdef USB_DIAG
+    OhciBootLog("[probe] creating poll thread\r\n");
+#endif
     status = PsCreateSystemThread(
         &threadHandle,
         THREAD_ALL_ACCESS,
@@ -210,6 +232,9 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
         MacUsbPollThread,
         NULL
         );
+#ifdef USB_DIAG
+    OhciBootLog("[probe] thread status %08x\r\n", status);
+#endif
     if (NT_SUCCESS(status)) {
         ObReferenceObjectByHandle(
             threadHandle,
@@ -224,5 +249,9 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
         DbgPrint("[macusb] PsCreateSystemThread failed (%08x)\n", status);
     }
 
+#ifdef USB_DIAG
+    OhciBootLog("[probe] leaving DriverEntry\r\n");
+    OhciSetBootLog(FALSE);
+#endif
     return STATUS_SUCCESS;
 }

@@ -26,9 +26,10 @@ MACHDEP := \
 	-fmsc-version=900 -fno-builtin \
 	-D_WIN32_WINNT=0x0400 -D_PPC_ -D_DLL=1
 
+# DEFINES=-DUSB_DIAG adds the [probe] bring-up lines, see source/entry.c.
 CFLAGS   := -O2 -Wall -Wno-unused-function -Wno-pragma-pack \
             -Wno-ignored-attributes -Wno-nonportable-include-path \
-            -Wno-visibility $(MACHDEP) $(INCLUDE) -D_NTDRIVER_
+            -Wno-visibility $(MACHDEP) $(INCLUDE) -D_NTDRIVER_ $(DEFINES)
 LDFLAGS  := -DRIVER -DLL -NOIMPLIB -SECTION:INIT,d -NODEFAULTLIB -ALIGN:0x20 \
             -SUBSYSTEM:NATIVE -ENTRY:DriverEntry -BASE:0x10000
 LIBS     := $(NT4_DIR)/lib/NTOSKRNL.LIB $(NT4_DIR)/lib/HAL.LIB

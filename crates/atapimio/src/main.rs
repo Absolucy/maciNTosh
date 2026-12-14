@@ -6,6 +6,8 @@ extern crate alloc;
 
 mod ata;
 mod hw;
+#[cfg(feature = "diag")]
+mod probe;
 mod scsi;
 
 use crate::{
@@ -209,6 +211,13 @@ extern "C" fn hw_find_macio_controller(
 
 	while ctx.next_idx < ctx.channels.len() {
 		let ch = ctx.channels[ctx.next_idx];
+		#[cfg(feature = "diag")]
+		let index = ctx.next_idx;
+		#[cfg(feature = "diag")]
+		probe::line(format_args!(
+			"ch{index} base={:x} irq={}",
+			ch.tf_offset, ch.irq
+		));
 		ctx.next_idx += 1;
 
 		let tf_base = unsafe {
@@ -234,15 +243,25 @@ extern "C" fn hw_find_macio_controller(
 			continue;
 		}
 
-		let dbdma_base = unsafe {
-			ScsiPortGetDeviceBase(
-				dev_ext,
-				config.adapter_interface_type,
-				config.system_io_bus_number,
-				PHYSICAL_ADDRESS::from_u64(u64::from(ch.dbdma_offset)),
-				0x100,
-				1,
-			)
+		// force-pio keeps DMA off the KeyLargo channels while the Sawtooth path
+		// gets proven one step at a time
+		let dbdma_base = if cfg!(feature = "force-pio")
+			&& matches!(
+				ch.kind,
+				ControllerKind::KeyLargoAta3 | ControllerKind::KeyLargoAta4
+			) {
+			ptr::null_mut()
+		} else {
+			unsafe {
+				ScsiPortGetDeviceBase(
+					dev_ext,
+					config.adapter_interface_type,
+					config.system_io_bus_number,
+					PHYSICAL_ADDRESS::from_u64(u64::from(ch.dbdma_offset)),
+					0x100,
+					1,
+				)
+			}
 		};
 
 		let ext = dev_ext.cast::<AdapterExt>();
@@ -259,6 +278,8 @@ extern "C" fn hw_find_macio_controller(
 		};
 		let has_dbdma = dbdma_engine.is_some();
 
+		#[cfg(feature = "diag")]
+		probe::line(format_args!("ch{index} identify"));
 		if !probe_devices(regs, has_dbdma, &mut ext.drives) {
 			drop(dbdma_engine);
 			if !dbdma_base.is_null() {
@@ -269,6 +290,8 @@ extern "C" fn hw_find_macio_controller(
 		}
 
 		ext.dbdma = dbdma_engine;
+		#[cfg(feature = "diag")]
+		probe::attach(index, dev_ext, &ext.drives);
 
 		if !config.access_ranges.is_null() && config.number_of_access_ranges >= 1 {
 			unsafe {
@@ -429,7 +452,11 @@ pub extern "C" fn DriverEntry(
 	driver_object: *mut DRIVER_OBJECT,
 	registry_path: *const UNICODE_STRING,
 ) -> NTSTATUS {
+	#[cfg(feature = "diag")]
+	probe::line(format_args!("route probe, scanning PCI"));
 	let Some(chip) = detect_mio_chip() else {
+		#[cfg(feature = "diag")]
+		probe::line(format_args!("no Mac-IO"));
 		dbg_println!("[atapimio] no supported Apple Mac-IO chip found");
 		return STATUS_NO_SUCH_DEVICE;
 	};
@@ -490,6 +517,10 @@ pub extern "C" fn DriverEntry(
 		found_count: 0,
 	};
 
+	#[cfg(feature = "diag")]
+	probe::line(format_args!("{chip:?}, emu={in_emu}, starting SCSI port"));
+	#[cfg(feature = "diag")]
+	let observer = probe::start();
 	let mut best_status = unsafe {
 		ScsiPortInitialize(
 			driver_object.cast::<c_void>(),
@@ -498,6 +529,11 @@ pub extern "C" fn DriverEntry(
 			(&mut mio_ctx as *mut MacIoFindCtx).cast::<c_void>(),
 		)
 	};
+	#[cfg(feature = "diag")]
+	probe::line(format_args!(
+		"Mac-IO returned {best_status:08x}, {} channels",
+		mio_ctx.found_count
+	));
 
 	// Also probe Uni-North 2 / Intrepid / K2 / Shasta PCI ATA-6 controllers on
 	// Mac99+.
@@ -535,5 +571,7 @@ pub extern "C" fn DriverEntry(
 		}
 	}
 
+	#[cfg(feature = "diag")]
+	probe::finish(observer, driver_object, best_status as NTSTATUS);
 	best_status as NTSTATUS
 }
