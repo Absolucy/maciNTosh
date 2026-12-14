@@ -22,7 +22,8 @@ make_disk(disk, "4G")
 
 
 def enter_setup(vm: Vm):
-	# blank disk: no boot entries, so the menu is Run a program / Run firmware setup / Restart
+	# blank disk: no boot entries, so the menu is Run a program / Run firmware setup /
+	# Start Windows NT Setup / Restart
 	vm.key("ret")
 	time.sleep(2)
 

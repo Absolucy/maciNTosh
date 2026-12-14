@@ -76,10 +76,10 @@ NT 3.51 RTM and higher. NT 3.51 betas (build 944 and below) will need kernel pat
 ### Installing NT
 
 * For Gossamer/Grackle systems, if ARC firmware does not show `drivers.img ramdisk loaded`, go to `Run firmware setup`, then `Load driver ramdisk` - make sure it succeeds before continuing.
-* Eject CD and insert your NT 4 or NT 3.51 CD.
-	* For Mac99 systems, the option to eject the CD is in the `Run firmware setup` menu.
-* Go to `Run a program` and enter the path `cd:\ppc\setupldr` - this may be `cd01:` or `cd02:` (...) if you have multiple optical drives present on your system.
-	* This may error with `The file or device does not exist`, just go back to `Run a program` and try again if so. 
+* **Mac99 USB installer (NT 4.0)**. If the stick includes the [NT installer partition](arcpart/README.md#build-the-boot-stick), choose `Start Windows NT Setup`. ARC runs the first `\ppc\setupldr` it finds, checking hard disk partitions before optical drives. To pick one yourself, choose `Run a program` and enter its path, such as `hd01p1:\ppc\setupldr` when ARC lists the USB stick as `hd01`. Leave the stick connected through Setup.
+* **CD installation**. Eject the firmware CD and insert the NT 4 or NT 3.51 CD. On Mac99 systems, use `Run firmware setup` to eject the CD.
+	* Choose `Run a program` and enter `cd:\ppc\setupldr`, or on Mac99 choose `Start Windows NT Setup`. With multiple optical drives, use the drive listed by ARC, such as `cd01:` or `cd02:`.
+	* If ARC reports `The file or device does not exist`, return to `Run a program` and try again.
 * NT setupldr will start.
 	* You will receive the message `Setup could not determine the type of computer you have`.
 	* Choose `Other` (default selected option), just press `Enter` when asked for hardware support disk.

@@ -219,6 +219,35 @@ static void PrintDevices(ULONG DiskCount, ULONG CdromCount) {
 	if (SysPart[0] != 0) printf(" System partition: %s\r\n", SysPart);
 }
 
+static bool TrySetupLoader(PVENDOR_VECTOR_TABLE Api, PCHAR Alias, PCHAR Path, size_t PathSize) {
+	PCHAR Device = ArcEnvGetDevice(Alias);
+	if (Device == NULL) return false;
+	// printed first, so a slow optical or Zip drive shows where it's stuck
+	printf(" Checking %s\r\n", Alias);
+	snprintf(Path, PathSize, "%s\\ppc\\setupldr", Device);
+	U32LE FileId;
+	if (ARC_FAIL(Api->OpenRoutine(Path, ArcOpenReadOnly, &FileId))) return false;
+	Api->CloseRoutine(FileId.v);
+	return true;
+}
+
+// First \ppc\setupldr found, hard disk partitions before optical drives, in
+// the order the device list prints them.
+static bool FindSetupLoader(PVENDOR_VECTOR_TABLE Api, ULONG DiskCount, ULONG CdromCount, PCHAR Path, size_t PathSize) {
+	char Alias[16];
+	for (ULONG Hd = 0; Hd < DiskCount; Hd++) {
+		for (ULONG Part = 1; Part <= ArcDiskGetPartitionCount(Hd); Part++) {
+			snprintf(Alias, sizeof(Alias), "hd%02dp%u:", Hd, Part);
+			if (TrySetupLoader(Api, Alias, Path, PathSize)) return true;
+		}
+	}
+	for (ULONG Cd = 0; Cd < CdromCount; Cd++) {
+		snprintf(Alias, sizeof(Alias), "cd%02d:", Cd);
+		if (TrySetupLoader(Api, Alias, Path, PathSize)) return true;
+	}
+	return false;
+}
+
 static bool s_RamdiskLoaded = false;
 
 bool ArcHasRamdiskLoaded(void) {
@@ -340,15 +369,18 @@ static void ArcMain() {
 		}
 
 		// Initialise the menu.
-		PCHAR MenuChoices[BOOT_ENTRY_MAXIMUM_COUNT + 3] = { 0 };
-		ULONG NumberOfMenuChoices = s_BootEntryCount + 3;
+		PCHAR MenuChoices[BOOT_ENTRY_MAXIMUM_COUNT + 4] = { 0 };
+		ULONG NumberOfMenuChoices = s_BootEntryCount + 4;
 		for (int i = 0; i < s_BootEntryCount; i++) {
 			MenuChoices[i] = s_BootEntryChoices[i];
 		}
 
+		// The arcpart QEMU scripts count arrow presses to reach the first two,
+		// so new items go below them.
 		MenuChoices[s_BootEntryCount] = "Run a program";
 		MenuChoices[s_BootEntryCount + 1] = "Run firmware setup";
-		MenuChoices[s_BootEntryCount + 2] = "Restart system";
+		MenuChoices[s_BootEntryCount + 2] = "Start Windows NT Setup";
+		MenuChoices[s_BootEntryCount + 3] = "Restart system";
 
 		if (DefaultChoice >= NumberOfMenuChoices) DefaultChoice = NumberOfMenuChoices - 1;
 
@@ -468,7 +500,7 @@ static void ArcMain() {
 		}
 
 		// Execute the selected option.
-		if (DefaultChoice == s_BootEntryCount + 2) {
+		if (DefaultChoice == s_BootEntryCount + 3) {
 			Api->RestartRoutine();
 			ArcClearScreen();
 			ArcSetPosition(5, 5);
@@ -558,6 +590,17 @@ static void ArcMain() {
 			else {
 				// Looks like a full ARC path, use it.
 				snprintf(PathName, sizeof(PathName), "%s", TempName);
+			}
+		}
+		else if (DefaultChoice == s_BootEntryCount + 2) {
+			ArcClearScreen();
+			ArcSetPosition(3, 0);
+			if (!FindSetupLoader(Api, DiskCount, CdromCount, PathName, sizeof(PathName))) {
+				ArcSetScreenColour(ArcColourCyan, ArcColourBlack);
+				printf(" No \\ppc\\setupldr on any disk or CD");
+				ArcSetScreenColour(ArcColourWhite, ArcColourBlue);
+				IOSKBD_ReadChar();
+				continue;
 			}
 		}
 		else {

@@ -19,10 +19,13 @@ Preservation requires a matching 512-byte driver descriptor, a complete map with
 Use one port for the keyboard and one for the boot stick. **This replaces every partition on the selected IDE disk.** Back up any files you want to keep. ARC automatically saves the original partition metadata on the boot stick. That backup cannot recover overwritten files.
 
 1. Boot the Mac99 stick from USB. Open **Run firmware setup → Partition editor**. Select the internal disk with **Tab** and press **L** to plan a replacement. Existing supported APM, primary MBR and ARC hybrid partitions can be erased directly.
-2. Accept the draft with **Enter**, review old and new ranges with **R**, then press **Enter** to submit. Check the path, capacity, ATA model and serial. Type the displayed `erase` phrase with its six digits and press **Enter** to replace the disk. **Esc** cancels before any backup or target write.
+2. Accept the draft with **Enter**, review old and new ranges with **R**, then press **Enter** to submit. Check the path, capacity, ATA model and serial. Type the displayed `erase` or `reset` phrase with its six digits and press **Enter** to replace the disk. **Esc** cancels before any backup or target write.
 3. ARC saves the first 65 and last 33 sectors, flushes the USB stick, verifies the backup and rechecks the disk before writing. Leave the stick attached. After verification, reboot from the same USB stick and reopen Partition editor **before installing anything**. Look for **Recovery recheck passed**. Later installer writes will change the recorded ranges.
+4. To start NT 4.0 Setup from the same stick, return to the ARC menu and choose **Start Windows NT Setup**. It runs the first `\ppc\setupldr` on a hard disk partition, then on an optical drive. To choose the source yourself, use **Run a program** and enter `hd01p1:\ppc\setupldr` if ARC lists the USB installer as `hd01`. The `p1` selects the FAT16 installer partition created with `--installer`. Leave the stick connected through Setup.
 
-Physical initialization supports NT hybrids with optional Mac volumes. Plain APM, Linux, OpenBSD, USB targets and standalone launches stay in preview mode. ARC rejects GPT, extended MBR chains, conflicting maps and unverified geometry. The IDE disk must report a model and serial, 512-byte logical sectors, a consistent sector count and working cache flush. When the LBA28 count saturates, ARC requires enabled LBA48 and uses the full count from ATA IDENTIFY words 100–103. ARC and APM store at most 4,294,967,295 sectors (2 TiB minus 512 bytes). ARC skips non-CD ATAPI devices including the internal Zip.
+**Reset discards every existing partition.** ARC asks for `reset` when it cannot validate the old partition map, including overlapping entries and extended MBR chains. It builds the replacement from the reviewed layout without following any old partition pointers. This does not securely erase the contents of every sector. Keep Mac never falls back to reset.
+
+Physical initialization supports NT hybrids with optional Mac volumes. Plain APM, Linux, OpenBSD, USB targets and standalone launches stay in preview mode. ARC refuses a GPT header signature at sector 1 or the last sector and refuses unverified geometry. The IDE disk must report a model and serial, 512-byte logical sectors, a consistent sector count and working cache flush. When the LBA28 count saturates, ARC requires enabled LBA48 and uses the full count from ATA IDENTIFY words 100–103. ARC and APM store at most 4,294,967,295 sectors (2 TiB minus 512 bytes). ARC skips non-CD ATAPI devices including the internal Zip.
 
 ### Build the boot stick
 
@@ -34,7 +37,7 @@ tools/stage.sh "$out"
 python tools/boot_usb.py "$out" "$out/arcpart.img" --installer "$HOME/Documents/maciNTosh-releases/local/nt_arcfw_mac99_usb_installer.img"
 ```
 
-The HFS boot volume stays at APM partition 2. Partition 3 reserves sectors 6144–8191 for 13 backup attempts. The optional FAT16 installer stays at sector 8192 with its original MBR entry. ARC requires a USB boot and a single matching recovery partition with working SCSI cache synchronization.
+The HFS boot volume stays at APM partition 2. Partition 3 reserves sectors 6144–8191 for 13 backup attempts. The optional FAT16 installer stays at sector 8192 with its original MBR entry. ARC requires a USB boot and a single matching recovery partition with working SCSI cache synchronization or verified write-through operation. If SYNCHRONIZE CACHE returns invalid opcode (05/20/00), ARC requires a complete MODE SENSE(6) caching page with write caching disabled. It still reads back and compares every backup write.
 
 If a transfer fails, record the sector and preserve the stick. ARC never resumes an interrupted install automatically. Inspect the latest backup on a raw image with `python tools/recovery.py arcpart.img`. Each 149-sector slot holds the original header at offset 1, metadata at 2–99, the readback manifest at 100–147 and progress at 148. Keep an archive before reflashing a full stick.
 
@@ -136,6 +139,7 @@ The runner waits for firmware prompts on both sides of HFS cleanup. It checks th
 out=$(mktemp -d)
 ARCPART_RECOVERY_TEST=1 tools/stage.sh "$out"
 uv run tools/smoke_recovery.py "$out"
+uv run tools/smoke_recovery.py "$out" --reset
 uv run tools/smoke_recovery.py "$out" --large
 uv run tools/smoke_recovery.py "$out" --preserve
 ```
@@ -143,6 +147,8 @@ uv run tools/smoke_recovery.py "$out" --preserve
 Use this test build only in QEMU. It accepts an emulated optical boot with a QEMU IDE target and pauses after the first IDE write. The script uses a disposable USB image, interrupts the first attempt, then retries with the original MBR and checks that the earlier backup survived. It compares the recorded CRCs to disk contents and the ordered sector list to the IDE trace. It also exercises cancellation, conflicting tail metadata and a deliberately damaged NTFS sector.
 
 The `--preserve` run starts with HFS and HFSX records, checks opaque record bytes and partition contents, and verifies that every traced write stays inside the ARC prefix.
+
+The `--reset` run starts with overlapping MBR entries on a sparse 512 GB disk, rejects the ordinary erase key and checks the new NT, Mac OS 9, OS X and free ranges.
 
 The `--large` run uses a sparse 160 GiB disk and a 128 GiB Mac volume after NT. It checks the final sector for conflicting metadata and requires a traced write above the LBA28 boundary.
 
