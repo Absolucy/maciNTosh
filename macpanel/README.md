@@ -108,6 +108,10 @@ before packaging a new build. Setup copies PPC/MACPANEL.CPL to
 System32/macintosh.cpl and PPC/MACINFO.SYS to System32/drivers/macinfo.sys.
 The installed SYSTEM hive template registers MacInfo for system start.
 The temporary Setup hive, ARC recovery area and boot files stay unchanged.
+hivex gives new keys XP-style "lh" subkey lists, which NT4 refuses to
+load, so the script rewrites them as NT4 "lf" lists and checks each edited
+hive with `nt4hive.py` before using it. Run `python3 macpanel/nt4hive.py
+HIVE...` to check a hive by hand, or add `--fix` to repair one in place.
 
 This path targets fresh installs. Skip the manual applet copy and registry
 import above when using it. Continue selecting the appropriate HAL and

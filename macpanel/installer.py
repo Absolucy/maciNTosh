@@ -9,6 +9,7 @@ from pathlib import Path
 
 import hivex
 import mac99
+import nt4hive
 
 
 def service(hive):
@@ -33,6 +34,7 @@ def register(path, profile):
         mac99.system(hive, services, profile == "rage128")
     temp = path.with_suffix(".new")
     hive.commit(str(temp))
+    nt4hive.make_nt4(temp)
     check = hivex.Hivex(str(temp))
     node = check.node_get_child(service(check), "MacInfo")
     for key, expected in values.items():

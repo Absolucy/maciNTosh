@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 
 import hivex
+import nt4hive
 
 # The ARC tree calls the USB SCSI adapter OHCI. The IDE controller is a
 # MultiFunctionAdapter, which the NT4 ARC SCSI enumerator never visits.
@@ -187,4 +188,5 @@ def software(path):
     )
     temp = path.with_suffix(".new")
     hive.commit(str(temp))
+    nt4hive.make_nt4(temp)
     temp.replace(path)
