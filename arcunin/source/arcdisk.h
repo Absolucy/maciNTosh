@@ -4,7 +4,7 @@ typedef struct {
 	char Model[41], Serial[21];
 } ARC_DISK_IDENTITY;
 
-bool ArcDiskIdentify(ULONG Id, ARC_DISK_IDENTITY* Identity);
+const char* ArcDiskCheckIdentity(ULONG Id, ARC_DISK_IDENTITY* Identity);
 bool ArcDiskFlush(ULONG Id);
 ARC_STATUS ArcDiskTryEject(ULONG FileId);
 

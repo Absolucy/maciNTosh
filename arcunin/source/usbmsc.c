@@ -112,8 +112,9 @@ typedef struct {
 	unsigned char bCSWStatus;
 } __attribute__ ((packed)) csw_t;
 
+enum { SYNC_UNSUPPORTED = 2 };
 static int
-request_sense (usbdev_t *dev);
+sense_invalid_opcode (usbdev_t *dev);
 
 static void
 reset_transport (usbdev_t *dev)
@@ -237,12 +238,15 @@ execute_command (usbdev_t *dev, cbw_direction dir, const u8 *cb, int cblen,
 		return 1;
 	}
 	if (csw.bCSWStatus == 0) {
-		if ((cb[0] == 0x28 || cb[0] == 0x2a || cb[0] == 0x25) && csw.dCSWDataResidue) return 1;
+		if (csw.dCSWDataResidue && (cb[0] == 0x28 || cb[0] == 0x2a || cb[0] == 0x25 ||
+		    cb[0] == 0x03 || cb[0] == 0x1a || cb[0] == 0x35)) return 1;
 		return 0;
 	}
 	// error "check condition" or reserved error (avoid infinite recursion if REQUEST_SENSE itself failed)
 	if (cb[0] != 0x03) {
-		request_sense (dev);
+		int unsupported = sense_invalid_opcode (dev);
+		if (cb[0] == 0x35 && csw.bCSWStatus == 1 && !csw.dCSWDataResidue && unsupported)
+			return SYNC_UNSUPPORTED;
 	}
 	return 1;
 }
@@ -318,25 +322,34 @@ readwrite_blocks (usbdev_t *dev, int start, int n, cbw_direction dir, u8 *buf)
 				n * MSC_INST(dev)->blocksize);
 }
 
-/* Only request it, we don't interpret it.
-   On certain errors, that's necessary to get devices out of
-   a special state called "Contingent Allegiance Condition" */
+// Clear contingent allegiance. Only current fixed-format sense 05/20/00
+// establishes that the command itself is unsupported.
 static int
-request_sense (usbdev_t *dev)
+sense_invalid_opcode (usbdev_t *dev)
 {
-	u8 buf[18];
-	cmdblock6_t cb;
-	memset (&cb, 0, sizeof (cb));
-	cb.command = 0x3;
-	cb.lun = sizeof (buf);
-
-	return execute_command (dev, cbw_direction_data_in, (u8 *) &cb,
-				sizeof (cb), buf, sizeof (buf));
+	u8 buf[18] = { 0 };
+	const u8 cmd[6] = { 0x03, 0, 0, 0, sizeof(buf), 0 };
+	if (execute_command(dev, cbw_direction_data_in, cmd, sizeof(cmd), buf, sizeof(buf)))
+		return 0;
+	return (buf[0] & 0x7f) == 0x70 && (buf[2] & 0x0f) == 5 && buf[7] >= 6 &&
+		buf[12] == 0x20 && buf[13] == 0;
 }
 
 int usb_msc_sync(usbdev_t *dev) {
 	cmdblock_t cb = { .command = 0x35 }; // SYNCHRONIZE CACHE (10)
-	return execute_command(dev, cbw_direction_data_out, (u8 *)&cb, sizeof(cb), NULL, 0);
+	int status = execute_command(dev, cbw_direction_data_out, (u8 *)&cb, sizeof(cb), NULL, 0);
+	if (status != SYNC_UNSUPPORTED) return status;
+
+	// Some write-through sticks reject SYNCHRONIZE CACHE. Require a
+	// complete current caching page with WCE clear before readback.
+	u8 page[24];
+	memset(page, 0xff, sizeof(page));
+	const u8 mode[6] = { 0x1a, 0, 0x08, 0, sizeof(page), 0 };
+	if (execute_command(dev, cbw_direction_data_in, mode, sizeof(mode), page, sizeof(page)))
+		return 1;
+	if (page[0] != sizeof(page) - 1 || page[3] != 0 || (page[4] & 0x7f) != 8 ||
+		page[5] != 0x12 || (page[6] & 4)) return 1;
+	return 0;
 }
 
 static int

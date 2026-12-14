@@ -18,6 +18,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("stage", type=Path)
 mode = parser.add_mutually_exclusive_group()
 mode.add_argument("--preserve", action="store_true", help="keep existing HFS and HFSX partitions")
+mode.add_argument("--reset", action="store_true", help="replace overlapping MBR entries on a sparse 512 GB disk")
 mode.add_argument("--large", action="store_true", help="exercise LBA48 on a sparse 160 GiB disk")
 args = parser.parse_args()
 stage = args.stage.resolve()
@@ -25,7 +26,7 @@ case = Path(tempfile.mkdtemp(dir=stage))
 print(case, flush=True)
 disk = case / "test.raw"
 stick = case / "recovery.raw"
-make_disk(disk, "160G" if args.large else "4096M")
+make_disk(disk, str(1000215216 * 512) if args.reset else "160G" if args.large else "4096M")
 build(stage, stick)
 saved = stick.read_bytes()
 base = BASE * 512
@@ -59,6 +60,10 @@ else:
 	# A real, populated primary MBR partition.
 	struct.pack_into("<B3xB3xII", original, 446, 0x80, 7, 2048, 2097152)
 	original[510:512] = b"\x55\xaa"
+if args.reset:
+	# Overlap the first partition. Ordinary erase must not authorize this.
+	struct.pack_into("<B3xB3xII", original, 462, 0, 7, 4096, 65536)
+	phrase = f"reset {code:06}\n"
 with disk.open("r+b") as f:
 	f.write(original)
 
@@ -83,14 +88,18 @@ def boot(name):
 def submit(vm, prompt="then Enter"):
 	size = ["s", "1", "2", "8", "g", "ret"] if args.large else []
 	keys = ["p"] if args.preserve else ["l", "left", "down", "spc", *size]
+	if args.reset:
+		keys = ["l", *["right"] * 4, "down", "spc", "right", "down", "spc", *["right"] * 4]
+		if prompt == "then Enter":
+			prompt = "Type reset"
 	for k in [*keys, "ret", "r", "ret"]:
-		vm.key(k, settle=1)
+		vm.key(k, settle=0.5 if args.reset else 1)
 	wait_screen(vm, "prompt", prompt)
 
 
 with boot("cancel") as vm:
 	submit(vm)
-	vm.key("esc")
+	vm.key("e" if args.reset else "esc")
 	wait_screen(vm, "result", "cancelled")
 	assert vm.trace_size() == 0
 assert stick.read_bytes() == saved
@@ -98,7 +107,7 @@ with disk.open("r+b") as f:
 	f.seek(-512, 2)
 	f.write(b"EFI PART")
 with boot("conflict") as vm:
-	submit(vm, "conflicting maps")
+	submit(vm, "backup GPT signature")
 	assert vm.trace_size() == 0
 assert stick.read_bytes() == saved
 with disk.open("r+b") as f:
@@ -157,6 +166,12 @@ if args.preserve:
 			for offset in (2, length // 2, length - 2):
 				f.seek((lba + offset) * 512)
 				assert f.read(512) == bytes([old]) * 512
+if args.reset:
+	with disk.open("rb") as f:
+		for index, start, count in [(7, 1345, 16446143), (8, 16447488, 65536),
+				(9, 16513024, 4194304), (10, 20707328, 16777216), (11, 37484544, 962729984)]:
+			f.seek(index * 512)
+			assert struct.unpack(">4I", f.read(16)) == (0x504d0000, 11, start, count)
 if args.large:
 	# The alternate HFS header is two sectors before the end of the Mac volume.
 	assert max(actual) == (33 + 3072 + 128 * 1024) * 2048 - 2

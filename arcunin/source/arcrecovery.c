@@ -172,7 +172,7 @@ static bool Load(ULONG Usb) {
 
 static bool SameTarget(ULONG Id) {
 	ARC_DISK_IDENTITY Identity;
-	return ArcDiskIdentify(Id, &Identity) && !memcmp(&Record.Identity, &Identity, sizeof(Identity)) &&
+	return !ArcDiskCheckIdentity(Id, &Identity) && !memcmp(&Record.Identity, &Identity, sizeof(Identity)) &&
 		ArcIoGetFile(Id)->u.DiskContext.SectorCount == Record.Capacity;
 }
 
@@ -255,11 +255,14 @@ static ARC_STATUS LoggedWrite(ULONG Id, PVOID Data, ULONG Bytes, PULONG Done) {
 	return _ESUCCESS;
 }
 
-static bool Snapshot(ULONG Id, ULONG Capacity) {
-	return Transfer(Id, 0, Original, Head * Sector, false) &&
-		Transfer(Id, Capacity - Tail, Original + Head * Sector, Tail * Sector, false) &&
-		memcmp(Original + (Head + Tail - 1) * Sector, "EFI PART", 8) &&
-		ArcFsCanReplace(Original, Capacity);
+static const char* CheckSnapshot(ULONG Id, ULONG Capacity) {
+	if (!Transfer(Id, 0, Original, Head * Sector, false)) return "cannot read disk header";
+	if (!Transfer(Id, Capacity - Tail, Original + Head * Sector, Tail * Sector, false))
+		return "cannot read end of disk";
+	if (!memcmp(Original + (Head + Tail - 1) * Sector, "EFI PART", 8))
+		return "backup GPT signature at end of disk";
+	if (!memcmp(Original + Sector, "EFI PART", 8)) return "GPT signature at sector 1";
+	return NULL;
 }
 
 static bool Printable(const char* Text) {
@@ -271,13 +274,14 @@ static bool Printable(const char* Text) {
 	return true;
 }
 
-static bool Confirm(ULONG Code, bool Preserve) {
+static bool Confirm(ULONG Code, bool Preserve, bool Reset) {
 	char Expected[16];
-	snprintf(Expected, sizeof(Expected), "%s %06u", Preserve ? "keep" : "erase", Code % 1000000);
+	snprintf(Expected, sizeof(Expected), "%s %06u", Preserve ? "keep" : Reset ? "reset" : "erase", Code % 1000000);
 	if (Preserve) {
 		printf(" Keep Mac volumes in place. Replace boot data, NT and ARC System.\r\n");
 		printf(" Partition numbers may change. Back up your files first.\r\n");
 	} else {
+		if (Reset) printf(" Unrecognized or conflicting maps. Discard ALL old partitions.\r\n");
 		printf(" Replace ALL partitions on this disk. This cannot be undone.\r\n");
 		printf(" ALL FILES WILL BE LOST. Metadata cannot restore files.\r\n");
 	}
@@ -300,10 +304,14 @@ static const char* Initialize(const ARCPART_REQUEST* Req, ULONG Usb,
 	if (ARC_FAIL(Api->OpenRoutine((PCHAR)Req->Path, ArcOpenReadOnly, &Target))) return "cannot inspect disk";
 	memset(&Record, 0, sizeof(Record));
 	ARC_DISK_IDENTITY* Identity = &Record.Identity;
-	bool Valid = ArcDiskIdentify(Target.v, Identity) && Printable(Identity->Model) && Printable(Identity->Serial) &&
-		!CheckHandle(Req, Target.v) && Snapshot(Target.v, Req->CapacitySectors) && ArcDiskFlush(Target.v);
+	const char* Problem = ArcDiskCheckIdentity(Target.v, Identity);
+	if (!Problem && !Printable(Identity->Model)) Problem = "invalid ATA model text";
+	if (!Problem && !Printable(Identity->Serial)) Problem = "invalid ATA serial text";
+	if (!Problem) Problem = CheckHandle(Req, Target.v);
+	if (!Problem) Problem = CheckSnapshot(Target.v, Req->CapacitySectors);
+	if (!Problem && !ArcDiskFlush(Target.v)) Problem = "ATA FLUSH CACHE failed";
 	Api->CloseRoutine(Target.v);
-	if (!Valid) return "unverified ATA geometry, cache flush or conflicting maps";
+	if (Problem) return Problem;
 #ifdef ARCPART_RECOVERY_TEST
 	if (strcmp(Identity->Model, "QEMU HARDDISK")) return "expected QEMU IDE disk";
 #endif
@@ -312,15 +320,20 @@ static const char* Initialize(const ARCPART_REQUEST* Req, ULONG Usb,
 	Record.Capacity = Req->CapacitySectors;
 	Record.RequestCrc = Crc32((PVOID)Req, sizeof(*Req));
 	Record.BackupCrc = Crc32(Original, sizeof(Original));
-	if (!Confirm(Crc32(Identity, sizeof(*Identity)), Req->PreserveMac)) return "cancelled";
+	// Replacement derives all write ranges from the new plan. Never reuse
+	// an unrecognized map for preservation or accept an ordinary erase code.
+	bool Reset = !ArcFsCanReplace(Original, Record.Capacity);
+	if (Reset && Req->PreserveMac) return "cannot keep volumes on an unrecognized map";
+	if (!Confirm(Crc32(Identity, sizeof(*Identity)), Req->PreserveMac, Reset)) return "cancelled";
 	if (!SelectSlot(Usb, true) || SlotBase != Base) return "recovery partition changed";
 	printf(" Saving metadata on boot USB...\r\n");
 	if (!Store(Usb, BackupLba, Original, sizeof(Original)) || !Commit(Usb, Saved))
 		return "backup failed. Target untouched";
 	if (ARC_FAIL(Api->OpenRoutine((PCHAR)Req->Path, ArcOpenReadWrite, &Target))) return "cannot reopen disk";
 	const char* Error = "disk changed or recovery journal failed. Target untouched";
-	if (SameTarget(Target.v) && !CheckHandle(Req, Target.v) && Snapshot(Target.v, Record.Capacity) &&
+	if (SameTarget(Target.v) && !CheckHandle(Req, Target.v) && !CheckSnapshot(Target.v, Record.Capacity) &&
 		Record.BackupCrc == Crc32(Original, sizeof(Original)) &&
+		ArcFsCanReplace(Original, Record.Capacity) == !Reset &&
 		Commit(Usb, Started)) {
 		// Bound even sequential NTFS writes to the validated ARC prefix.
 		WriteLimit = Req->PreserveMac ? (33 + Req->NtMib) * ARCPLAN_MIB_SECTORS : Record.Capacity;

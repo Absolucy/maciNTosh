@@ -732,14 +732,16 @@ static ARC_STATUS IdeGetFileInformation(ULONG FileId, PFILE_INFORMATION FileInfo
 	return _ESUCCESS;
 }
 
-bool ArcDiskIdentify(ULONG Id, ARC_DISK_IDENTITY* Identity) {
+const char* ArcDiskCheckIdentity(ULONG Id, ARC_DISK_IDENTITY* Identity) {
 	PARC_FILE_TABLE File = ArcIoGetFile(Id);
-	if (!File || File->DeviceEntryTable->GetReadStatus != IdeGetReadStatus) return false;
+	if (!File || File->DeviceEntryTable->GetReadStatus != IdeGetReadStatus || !File->u.DiskContext.IdeDrive)
+		return "expected an IDE disk handle";
 	PIDE_DRIVE Drive = File->u.DiskContext.IdeDrive;
-	if (!Drive || !ob_ide_verify(Drive)) return false;
+	const char* Error = ob_ide_check_identity(Drive);
+	if (Error) return Error;
 	memcpy(Identity->Model, Drive->model, sizeof(Identity->Model));
 	memcpy(Identity->Serial, Drive->serial, sizeof(Identity->Serial));
-	return true;
+	return NULL;
 }
 
 bool ArcDiskFlush(ULONG Id) {

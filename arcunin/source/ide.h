@@ -230,7 +230,7 @@ static ARC_FORCEINLINE ULONG ob_ide_block_size(PIDE_DRIVE drive) {
 ULONG ob_ide_read_blocks(PIDE_DRIVE drive, PVOID buffer, ULONG sector, ULONG count);
 ULONG ob_ide_write_blocks(PIDE_DRIVE drive, PVOID buffer, ULONG sector, ULONG count);
 
-bool ob_ide_verify(PIDE_DRIVE drive);
+const char* ob_ide_check_identity(PIDE_DRIVE drive);
 bool ob_ide_flush(PIDE_DRIVE drive);
 bool ob_ide_eject(PIDE_DRIVE drive);
 

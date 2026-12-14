@@ -1355,12 +1355,16 @@ ULONG ob_ide_write_blocks(PIDE_DRIVE drive, PVOID buffer, ULONG sector, ULONG co
 	return transferred;
 }
 
-bool ob_ide_verify(PIDE_DRIVE drive) {
-	if (!drive->fixed512 || !drive->model[0] || !drive->serial[0]) return false;
+const char* ob_ide_check_identity(PIDE_DRIVE drive) {
+	if (!drive->fixed512) return "ATA disk not verified as fixed with 512-byte LBA sectors";
+	if (!drive->model[0]) return "missing ATA model";
+	if (!drive->serial[0]) return "missing ATA serial";
 	IDE_DRIVE current = *drive;
-	return !ob_ide_identify_drive(&current) && current.fixed512 &&
-		current.sectors == drive->sectors && !strcmp(current.model, drive->model) &&
-		!strcmp(current.serial, drive->serial);
+	if (ob_ide_identify_drive(&current)) return "ATA IDENTIFY retry failed";
+	if (!current.fixed512 || current.sectors != drive->sectors) return "ATA geometry changed";
+	if (strcmp(current.model, drive->model) || strcmp(current.serial, drive->serial))
+		return "ATA model or serial changed";
+	return NULL;
 }
 
 bool ob_ide_flush(PIDE_DRIVE drive) {
