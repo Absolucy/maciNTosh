@@ -67,16 +67,27 @@ Restore saved peripheral drivers and firmware as a set if needed.
     make -C macpanel
     make -C macpanel kit
 
-The first command builds macintosh.cpl and macinfo.sys using the project's
-PowerPC LLVM tools and NT4 headers and libraries. Override LLVM_BIN and
-ENTII_DIR if needed. The kit target also uses DEVKITPPC, the project's
+The applet is a no_std Rust static library linked into macintosh.cpl
+with the original dialogs and icons. Use the +nt-ppc Rust toolchain,
+the bindgen CLI, libclang and the project's NT4 headers and import
+libraries. LLVM still builds macinfo.sys in C and links the PowerPC
+applet. Override LLVM_BIN and ENTII_DIR if needed.
+
+The kit target also uses DEVKITPPC, the project's
 built firmware libraries, Python 3 and zip. Its output is
 macpanel/build/Macintosh-NT4-PPC.zip. Run python3 icons.py inside macpanel
 to regenerate the checked-in ICO files.
 
-For a host-side test, run make -C macpanel smoke and then run
-wine macpanel/build/smoke.exe in a graphical session. This x64 MinGW
-test exercises the property pages with simulated and missing devices.
+Run make -C macpanel smoke-ppc with Python pefile, devkitPPC and
+qemu-system-ppc-nt to test the relocated PowerPC applet entry points.
+This checks process attachment and Control Panel metadata before any
+Win32 calls.
+
+For the UI test install the stable Rust x86_64-pc-windows-gnu target
+and MinGW-w64. Run make -C macpanel smoke and then run
+wine macpanel/build/smoke.exe in a graphical session. This C harness links
+the Rust applet with simulated driver calls and exercises the property
+pages with devices present and absent.
 An extra argument opens the interactive sample. No test fixtures are
 linked into the PowerPC applet.
 

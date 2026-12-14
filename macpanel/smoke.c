@@ -3,15 +3,19 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <winioctl.h>
+#include <commctrl.h>
+#include <prsht.h>
+#include <cpl.h>
+#include "ids.h"
 #include <assert.h>
 #include <stdio.h>
 #include "macinfo.h"
 #include "../macsnddrv/inc/macsnd_ioctl.h"
-static BOOL connected = TRUE;
+static BOOL connected = TRUE, exercised, oversized;
 static BYTE factor = 10;
 static ULONG selected, route;
 
-static BOOL Fixture(DWORD code, void *input, void *out, DWORD size, DWORD *returned) {
+BOOL Fixture(DWORD code, void *input, void *out, DWORD size, DWORD *returned) {
     *returned = size;
     if (!connected) return FALSE;
     if (size) ZeroMemory(out, size);
@@ -35,7 +39,7 @@ static BOOL Fixture(DWORD code, void *input, void *out, DWORD size, DWORD *retur
     case MAC_USB_QUERY: {
         MAC_TREE *tree = out;
         tree->Active = 3;
-        tree->Count = 3;
+        tree->Count = oversized ? 129 : 3;
         tree->Nodes[0] = (MAC_NODE){0, 2, 1, 1, 1, 0, 1, 0, 0x05ac, 0x0201, "Apple USB"};
         tree->Nodes[1] = (MAC_NODE){0, 1, 0, 1, 0, 1, 0, 0, 0x05ac, 0x1001, "Apple"};
         tree->Nodes[2] = (MAC_NODE){1, 1, 0, 2, 1, 0, 0, 1, 0x05ac, 0x0301, "Apple USB"};
@@ -60,23 +64,19 @@ static BOOL Fixture(DWORD code, void *input, void *out, DWORD size, DWORD *retur
     return TRUE;
 }
 
-static int EscapeFixture(const char *input) {
+int EscapeFixture(const char *input) {
     if (!connected) return 0;
     if (input) factor = *input;
     return factor;
 }
-#define CreateFileW(...) ((HANDLE)1)
-#define CloseHandle(file) ((void)0)
-#define DeviceIoControl(f, c, i, s, o, l, r, a) Fixture(c, i, o, l, r)
-#define ExtEscape(dc, c, s, i, l, o) EscapeFixture(i)
-#undef GetVersionEx
-#define GetVersionEx(v) ((v)->dwMajorVersion = 4, (v)->dwMinorVersion = 0, (v)->dwBuildNumber = 1381, TRUE)
-#define GlobalMemoryStatus(m) ((m)->dwTotalPhys = 512u << 20)
-#define NtSetSystemEnvironmentValue FakeSet
-#define NtQuerySystemEnvironmentValue FakeQuery
-#define RtlAdjustPrivilege FakePrivilege
-#define DECLARE_TEST_STUBS
-#include "panel.c"
+typedef struct {
+    USHORT length, capacity;
+    WCHAR *data;
+} NATIVE_STRING;
+
+extern LONG CALLBACK CPlApplet(HWND, UINT, LPARAM, LPARAM);
+extern BOOL WINAPI DllMain(HINSTANCE, DWORD, LPVOID);
+#define send(id, msg, w, l) SendDlgItemMessage(h, id, msg, w, (LPARAM)(l))
 
 LONG WINAPI FakeSet(NATIVE_STRING *key, NATIVE_STRING *data) {
     assert(!lstrcmpW(key->data, L"MACDEFAULT"));
@@ -104,6 +104,7 @@ static void CALLBACK Exercise(HWND unused, UINT message, UINT_PTR timer, DWORD n
     HWND sheet = FindWindow("#32770", "Macintosh Properties");
     if (!sheet) return;
     KillTimer(NULL, timer);
+    exercised = TRUE;
     char buf[512];
     HWND h = Select(sheet, GENERAL);
     GetDlgItemText(h, CLOCK, buf, sizeof(buf));
@@ -133,21 +134,49 @@ static void CALLBACK Exercise(HWND unused, UINT message, UINT_PTR timer, DWORD n
     SetDlgItemText(h, VALUE, "hd:3");
     GetDlgItemText(h, COMMAND, buf, sizeof(buf));
     assert(!lstrcmp(buf, "setenv boot-device hd:3"));
+    send(KEYLIST, CB_SETCURSEL, 2, 0);
+    SendMessage(h, WM_COMMAND, MAKEWPARAM(KEYLIST, CBN_SELCHANGE), 0);
+    SetDlgItemText(h, VALUE, "maybe");
+    GetDlgItemText(h, COMMAND, buf, sizeof(buf));
+    assert(!lstrcmp(buf, "Enter true or false."));
+    SetDlgItemText(h, VALUE, "false");
+    GetDlgItemText(h, COMMAND, buf, sizeof(buf));
+    assert(!lstrcmp(buf, "setenv auto-boot? false"));
     h = Select(sheet, USB);
     assert(TreeView_GetCount(GetDlgItem(h, DEVICES)) == (connected ? 5 : 0));
+    if (connected) {
+        oversized = TRUE;
+        send(ACTION, BM_CLICK, 0, 0);
+        assert(TreeView_GetCount(GetDlgItem(h, DEVICES)) == 0);
+        oversized = FALSE;
+        send(ACTION, BM_CLICK, 0, 0);
+        assert(TreeView_GetCount(GetDlgItem(h, DEVICES)) == 5);
+    }
     h = Select(sheet, TESTS);
     send(ACTION, BM_CLICK, 0, 0);
     GetDlgItemText(h, REPORT, buf, sizeof(buf));
     assert(strstr(buf, "Passed"));
+    if (connected) {
+        h = Select(sheet, MONITOR);
+        send(CURVE, TBM_SETPOS, TRUE, 7);
+        SendMessage(h, WM_HSCROLL, 0, (LPARAM)GetDlgItem(h, CURVE));
+    }
     PropSheet_PressButton(sheet, PSBTN_CANCEL);
 }
 
 int main(int argc, char **argv) {
-    module = GetModuleHandle(NULL);
-    if (argc > 1) return Show(NULL);
+    CPLINFO info;
+    assert(DllMain(GetModuleHandle(NULL), DLL_PROCESS_ATTACH, NULL));
+    assert(CPlApplet(NULL, CPL_INIT, 0, 0));
+    assert(CPlApplet(NULL, CPL_GETCOUNT, 0, 0) == 1);
+    CPlApplet(NULL, CPL_INQUIRE, 0, (LPARAM)&info);
+    assert(info.idIcon == CLASSIC && info.idName == 1 && info.idInfo == 2);
+    if (argc > 1) return CPlApplet(NULL, CPL_DBLCLK, 0, 0);
     for (connected = TRUE; connected >= 0; connected--) {
-        SetTimer(NULL, 0, 200, Exercise);
-        assert(Show(NULL) >= 0);
+        exercised = FALSE;
+        assert(SetTimer(NULL, 0, 200, Exercise));
+        CPlApplet(NULL, CPL_DBLCLK, 0, 0);
+        assert(exercised && factor == 12);
     }
     puts("Macintosh property sheet checks passed");
     return 0;
