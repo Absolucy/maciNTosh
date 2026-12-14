@@ -1,0 +1,16 @@
+[package]
+name = "arcpart"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+disk = { version = "0.1.0", path = "../disk" }
+ui = { version = "0.1.0", path = "../ui" }
+
+[features]
+# keys 1-6 send ARC sample requests, broken ones included; QEMU tests only
+handoff-test = []
+
+[lints]
+workspace = true

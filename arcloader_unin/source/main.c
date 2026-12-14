@@ -871,6 +871,117 @@ static bool FbSetDepthAti(OFHANDLE Screen) {
 	return Success;
 }
 
+static ULONG R128Read(ULONG Base, ULONG Offset) {
+	return ((volatile U32LE*)(Base + Offset))->v;
+}
+
+static void R128Write(ULONG Base, ULONG Offset, ULONG Value) {
+	((volatile U32LE*)(Base + Offset))->v = Value;
+	__asm__ volatile ("eieio");
+}
+
+static ULONG R128ReadPll(ULONG Base, UCHAR Index) {
+	volatile UCHAR* CLOCK_CNTL_INDEX = (volatile UCHAR*)(Base + 0x8);
+	CLOCK_CNTL_INDEX[0] = Index & 0x3F;
+	__asm__ volatile ("eieio");
+	return R128Read(Base, 0xC);
+}
+
+static void R128WritePll(ULONG Base, UCHAR Index, ULONG Value) {
+	volatile UCHAR* CLOCK_CNTL_INDEX = (volatile UCHAR*)(Base + 0x8);
+	CLOCK_CNTL_INDEX[0] = (Index & 0x3F) | 0x80; // PLL_WR_EN
+	__asm__ volatile ("eieio");
+	R128Write(Base, 0xC, Value);
+}
+
+// PPLL_REF_DIV bit 15 stays set while an atomic update is pending. Bounded, so a card (or an
+// emulator) that never clears it can't hang the boot.
+static void R128PllWaitUpdate(ULONG Base) {
+	for (ULONG i = 0; i < 100000 && (R128ReadPll(Base, 3) & (1 << 15)) != 0; i++) {}
+}
+
+static void R128PllUpdate(ULONG Base) {
+	R128PllWaitUpdate(Base);
+	R128WritePll(Base, 3, R128ReadPll(Base, 3) | (1 << 15));
+}
+
+static bool OfIsRage128(OFHANDLE Device) {
+	char Name[32] = { 0 };
+	ULONG NameLength = sizeof(Name) - 1;
+	if (ARC_FAIL(OfGetProperty(Device, "name", Name, &NameLength))) return false;
+	return strstr(Name, "ATY,Rage128") != NULL;
+}
+
+// The Sawtooth's Open Firmware leaves the Rage 128 at 640x480, which a 1024x768 LCD stretches
+// blurry. Program VESA 1024x768 @ 60 Hz (65 MHz) with the same math as r128drv and Linux
+// aty128fb. Sawtooth only: other Rage 128 Macs include the slot-loading iMac, whose built-in
+// CRT wants other timings.
+static void FbRage128Use1024x768(OFHANDLE Screen, PHW_DESCRIPTION HwDesc) {
+	enum { WIDTH = 1024, HEIGHT = 768, STRIDE = WIDTH * 4 };
+	if (HwDesc->FrameBufferWidth >= WIDTH) return;
+
+	char Model[32] = { 0 };
+	ULONG ModelLength = sizeof(Model) - 1;
+	OFHANDLE Root = OfFindDevice("/");
+	if (Root == OFNULL || ARC_FAIL(OfGetProperty(Root, "model", Model, &ModelLength))) return;
+	if (strcmp(Model, "PowerMac3,1") != 0) return;
+
+	// "screen" is the card node itself on single-head cards, a child of it on dual-head ones
+	OFHANDLE GfxDevice = OfIsRage128(Screen) ? Screen : OfParent(Screen);
+	if (GfxDevice == OFNULL || !OfIsRage128(GfxDevice)) return;
+	ULONG AssignedAddress[4 * 5];
+	ULONG AddrLength = sizeof(AssignedAddress);
+	if (ARC_FAIL(OfGetProperty(GfxDevice, "assigned-addresses", AssignedAddress, &AddrLength))) return;
+	ULONG Base = 0;
+	for (ULONG i = 0; i < AddrLength / (5 * sizeof(ULONG)); i++) {
+		if ((AssignedAddress[i * 5] & 0xff) == 0x18) Base = AssignedAddress[i * 5 + 2]; // MMIO
+	}
+	if (Base < 0x80800000) return;
+
+	// OF's framebuffer sits CRTC_OFFSET into VRAM; the bigger screen has to fit behind it
+	if (R128Read(Base, 0x224) + STRIDE * HEIGHT > (R128Read(Base, 0xF8) & 0x03FFFFFF)) return;
+
+	ULONG GenCntl = R128Read(Base, 0x50);
+	R128Write(Base, 0x50, (GenCntl & ~(1 << 25)) | (1 << 26)); // CRTC off, display requests off
+
+	// 1344 total, sync at 1048 for 136; 806 total, sync at 771 for 6; both syncs negative
+	R128Write(Base, 0x200, ((1344 / 8) - 1) | (((WIDTH / 8) - 1) << 16)); // CRTC_H_TOTAL_DISP
+	R128Write(Base, 0x204, (1048 - 8) | ((136 / 8) << 16) | (1 << 23)); // CRTC_H_SYNC_STRT_WID
+	R128Write(Base, 0x208, (806 - 1) | ((HEIGHT - 1) << 16)); // CRTC_V_TOTAL_DISP
+	R128Write(Base, 0x20C, (771 - 1) | (6 << 16) | (1 << 23)); // CRTC_V_SYNC_STRT_WID
+	R128Write(Base, 0x22C, WIDTH / 8); // CRTC_PITCH, in units of 8 pixels
+
+	// Pixel clock from the 29.5 MHz reference with the VCO kept in 125-250 MHz: 130 MHz / 2.
+	ULONG RefDiv = R128ReadPll(Base, 3) & 0x3FF;
+	if (RefDiv < 2) RefDiv = 0x3B;
+	ULONG FbDiv = (13000 * RefDiv + 2950 / 2) / 2950;
+	volatile UCHAR* CLOCK_CNTL_INDEX = (volatile UCHAR*)(Base + 0x8);
+	CLOCK_CNTL_INDEX[1] = CLOCK_CNTL_INDEX[1] | 3; // PPLL_DIV_SEL: use PPLL_DIV_3
+	__asm__ volatile ("eieio");
+	R128WritePll(Base, 2, R128ReadPll(Base, 2) | 1 | (1 << 16)); // PPLL_CNTL: reset, atomic updates
+	R128PllWaitUpdate(Base);
+	R128WritePll(Base, 3, RefDiv); // PPLL_REF_DIV
+	R128PllUpdate(Base);
+	R128PllWaitUpdate(Base);
+	R128WritePll(Base, 7, (R128ReadPll(Base, 7) & ~0x707FF) | FbDiv | (1 << 16)); // PPLL_DIV_3, post divider 2
+	R128PllUpdate(Base);
+	R128PllWaitUpdate(Base);
+	R128WritePll(Base, 9, 0); // HTOTAL_CNTL
+	R128PllUpdate(Base);
+	R128PllWaitUpdate(Base);
+	R128WritePll(Base, 2, R128ReadPll(Base, 2) & ~(1 | 2 | (1 << 16) | (1 << 17))); // PPLL_CNTL: run
+
+	// FIFO watermarks follow the new pixel clock. At 65 MHz this has plenty of headroom; if it
+	// still refuses, OF's old watermarks stay, which at worst shows as display noise.
+	FbSetDdaRage4(Base);
+	R128Write(Base, 0x50, GenCntl);
+
+	HwDesc->FrameBufferWidth = WIDTH;
+	HwDesc->FrameBufferHeight = HEIGHT;
+	HwDesc->FrameBufferStride = STRIDE;
+	memset((PVOID)HwDesc->FrameBufferBase, 0, STRIDE * HEIGHT);
+}
+
 static bool FbSetDepthNv(OFHANDLE Screen) {
 	// Get the current stride, needed later.
 	ULONG Stride;
@@ -1389,6 +1500,27 @@ int _start(int argc, char** argv, tfpOpenFirmwareCall of) {
 		return -4;
 	}
 	BootPathIdx++;
+
+	// Only a resolved USB ancestor permits initializing a fixed IDE disk.
+	// Ignore arguments (partition and filename) when resolving the node.
+	for (ULONG i = 0; i < BootPathIdx; i++) {
+		if (BootPath[i] != ':') continue;
+		BootPath[i] = 0;
+		OFHANDLE Node = OfFindDevice(BootPath);
+		BootPath[i] = ':';
+		for (int Depth = 0; Depth < 16 && Node && Node != OFNULL; Depth++) {
+			Node = OfParent(Node);
+			if (!Node || Node == OFNULL) break;
+			char Name[32];
+			ULONG Length = sizeof(Name);
+			if (ARC_SUCCESS(OfGetPropString(Node, "name", Name, &Length)) &&
+				Length <= sizeof(Name) && !strcmp(Name, "usb")) {
+				s_MrpFlags |= MRF_USB_BOOT;
+				break;
+			}
+		}
+		break;
+	}
 	
 	// Maximum of 2MB for drivers.img, 1MB for boot.img + OS9 drivers
 	// Assumption: stage2 reads at 4MB, loads at 9MB
@@ -1585,6 +1717,7 @@ int _start(int argc, char** argv, tfpOpenFirmwareCall of) {
 			}
 			FbGetDetails(Screen, Desc, true);
 		}
+		FbRage128Use1024x768(Screen, Desc);
 	}
 	
 	if (AllFilesRead) {

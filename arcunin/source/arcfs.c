@@ -99,10 +99,159 @@ enum {
 	PARTITION_TYPE_EXTENDED_LBA = 0xF
 };
 
+// Restrict backup writes to the exact map produced by tools/boot_usb.py.
+// The optional installer starts after the recovery partition.
+bool ArcFsRecoveryMap(PVOID Buffer, ULONG Capacity) {
+	PMBR_SECTOR Header = Buffer;
+	PAPM_SECTOR Map = (PAPM_SECTOR)(Header + 1);
+	ULONG Count = Map->ApmTableSectors;
+	if (Header->ApmDdt.Signature != DDT_VALID_SIGNATURE || Header->ApmDdt.SectorSize != 512 ||
+		(Count != 3 && Count != 4) || Header->ApmDdt.SectorCount > Capacity) return false;
+	const char* Types[] = { "Apple_partition_map", "Apple_HFS", "ArcPart_Recovery", "DOS_FAT_16" };
+	ULONG Bounds[] = { 1, 64, ARC_RECOVERY_BASE, ARC_RECOVERY_BASE + ARC_RECOVERY_SECTORS, Header->ApmDdt.SectorCount };
+	for (ULONG i = 0; i < Count; i++) {
+		if (Map[i].Signature != APM_VALID_SIGNATURE || Map[i].ApmTableSectors != Count ||
+			strncmp(Map[i].Type, Types[i], sizeof(Map[i].Type)) || Bounds[i + 1] <= Bounds[i] ||
+			Map[i].SectorStart != Bounds[i] || Map[i].SectorCount != Bounds[i + 1] - Bounds[i]) return false;
+	}
+	if (Count == 3) return Header->ValidMbr != MBR_VALID_SIGNATURE && Bounds[3] == Bounds[4];
+	PPARTITION_ENTRY Part = Header->Partitions;
+	return Header->ValidMbr == MBR_VALID_SIGNATURE && Part->Type == 6 &&
+		Part->SectorStart == Bounds[3] && Part->SectorCount == Map[3].SectorCount &&
+		!Part[1].Type && !Part[2].Type && !Part[3].Type;
+}
+
+static bool AddExtent(ARCPLAN_RANGE* Ranges, ULONG Index, ULONG Start, ULONG Length, ULONG Capacity) {
+	if (!Start || !Length || Start >= Capacity || Length > Capacity - Start) return false;
+	for (ULONG i = 0; i < Index; i++) {
+		if (Start < Ranges[i].Start + Ranges[i].Count && Ranges[i].Start < Start + Length) return false;
+	}
+	Ranges[Index] = (ARCPLAN_RANGE){ Start, Length };
+	return true;
+}
+
+// The viewer has already reviewed the existing map. Independently reject
+// unsafe boundaries, foreign aliases, extended chains and GPT remnants.
+bool ArcFsCanReplace(PVOID Buffer, ULONG Capacity) {
+	PMBR_SECTOR Header = Buffer;
+	PAPM_SECTOR Map = (PAPM_SECTOR)(Header + 1);
+	PPARTITION_ENTRY Part = Header->Partitions;
+	ARCPLAN_RANGE Ranges[ARCPLAN_MAX_ENTRIES];
+	bool Mbr = Header->ValidMbr == MBR_VALID_SIGNATURE;
+	if (!memcmp((PUCHAR)Buffer + 512, "EFI PART", 8)) return false;
+	if (Map->Signature != APM_VALID_SIGNATURE) {
+		if (Header->ApmDdt.Signature == DDT_VALID_SIGNATURE) return false;
+		if (!Mbr) {
+			for (ULONG i = 0; i < 512; i++) if (((PUCHAR)Buffer)[i]) return false;
+			return true;
+		}
+		ULONG Used = 0;
+		for (ULONG i = 0; i < 4; i++) {
+			ULONG Type = Part[i].Type;
+			if (!Type) continue;
+			if (Type == 5 || Type == 15 || Type == 0x85 || Type == 0xee ||
+				!AddExtent(Ranges, Used, Part[i].SectorStart, Part[i].SectorCount, Capacity)) return false;
+			Used++;
+		}
+		return true;
+	}
+	ULONG Count = Map->ApmTableSectors;
+	if (!Count || Count > ARCPLAN_MAX_ENTRIES || Map->SectorStart != 1 || Map->SectorCount < Count ||
+		strncmp(Map->Type, "Apple_partition_map", 32) ||
+		(Header->ApmDdt.Signature == DDT_VALID_SIGNATURE && Header->ApmDdt.SectorSize != 512)) return false;
+	for (ULONG i = 0; i < Count; i++) {
+		if (Map[i].Signature != APM_VALID_SIGNATURE || Map[i].ApmTableSectors != Count ||
+			!AddExtent(Ranges, i, Map[i].SectorStart, Map[i].SectorCount, Capacity)) return false;
+	}
+	if (!Mbr) return true;
+	// An ARC hybrid intentionally aliases two of the Apple entries.
+	if (Count < 8 || Header->ApmDdt.Signature != DDT_VALID_SIGNATURE ||
+		Header->ApmDdt.SectorCount != Capacity || Map[1].SectorStart != 64 || Map[1].SectorCount != 1 ||
+		Map[6].SectorStart != 1345 || Map[6].SectorCount + 1345 != Map[7].SectorStart ||
+		Map[7].SectorStart <= 2048 || Map[7].SectorCount != 65536) return false;
+	ULONG End = Map[7].SectorStart + Map[7].SectorCount;
+	ULONG Limit = Capacity < ARCPLAN_GUARD_LIMIT ? Capacity : ARCPLAN_GUARD_LIMIT;
+	return Part[0].Type == 0x41 && Part[0].SectorStart == 64 && Part[0].SectorCount == 1984 &&
+		Part[1].SectorStart == 2048 && Part[1].SectorCount == Map[7].SectorStart - 2048 &&
+		Part[2].SectorStart == Map[7].SectorStart && Part[2].SectorCount == 65536 &&
+		Part[3].Type == 0xee && Part[3].Active == 0x7f && Part[3].SectorStart == End &&
+		End <= Limit && Part[3].SectorCount == Limit - End;
+}
+
+// Reconstruct the proposed map from the target, never from submitted LBAs.
+// Out, when supplied, receives the original Mac records including opaque bytes.
+bool ArcFsPlanPreserve(PVOID Buffer, const ARCPART_REQUEST* Req, ARC_DISK_PLAN* Plan, PVOID Out) {
+	PMBR_SECTOR Header = Buffer;
+	PAPM_SECTOR Map = (PAPM_SECTOR)(Header + 1);
+	PAPM_SECTOR Result = (PAPM_SECTOR)Out;
+	ULONG Capacity = Req->CapacitySectors;
+	if (Req->VolumeCount || !Req->NtMib ||
+		!ArcPlanBuild(Req->CapacitySectors, Req->NtMib, NULL, 0, Plan) ||
+		Header->ApmDdt.Signature != DDT_VALID_SIGNATURE || Header->ApmDdt.SectorSize != 512 ||
+		Header->ApmDdt.SectorCount != Capacity || Map->Signature != APM_VALID_SIGNATURE ||
+		!ArcFsCanReplace(Buffer, Capacity)) return false;
+
+	ULONG Count = Map->ApmTableSectors;
+	ULONG First = 1;
+	if (Header->ValidMbr == MBR_VALID_SIGNATURE) {
+		// ArcFsCanReplace checked the MBR aliases. Also require the exact
+		// ARC boot prefix before treating entry 6 as replaceable boot media.
+		static const char* Types[] = { "Apple_partition_map", "CD_partition_scheme",
+			"Apple_Driver_ATA", "Apple_Driver_ATA", "Apple_Patches", "Apple_HFS",
+			"CD_partition_scheme", "DOS_FAT_16" };
+		for (ULONG i = 0; i < 8; i++) {
+			if (i < 6 && (Map[i].SectorStart != Plan->Apm[i].Start ||
+				Map[i].SectorCount != Plan->Apm[i].Count)) return false;
+			if (strncmp(Map[i].Type, Types[i], 32) &&
+				(i != 5 || strncmp(Map[i].Type, "Apple_Boot", 32))) return false;
+		}
+		First = 8;
+	}
+
+	// Follow contiguous extents in physical order, independently of APM order.
+	ULONG Cursor = Map[First - 1].SectorStart + Map[First - 1].SectorCount;
+	ULONG Next = Plan->Mbr[3].Start;
+	ULONG Kept = 0;
+	Plan->Count = 8;
+	for (ULONG n = First; n < Count; n++) {
+		ULONG i = First;
+		while (i < Count && Map[i].SectorStart != Cursor) i++;
+		if (i == Count) return false;
+		PAPM_SECTOR Entry = &Map[i];
+		Cursor += Entry->SectorCount;
+		const char* Type = Entry->Type;
+		if (!strncmp(Type, "Apple_Free", 32)) continue;
+		if (First == 1 && Cursor <= 2048 &&
+			(!strncmp(Type, "Apple_Driver43", 32) || !strncmp(Type, "Apple_Driver_ATA", 32) ||
+			!strncmp(Type, "Apple_Driver_IOKit", 32) || !strncmp(Type, "Apple_FWDriver", 32) ||
+			!strncmp(Type, "Apple_Patches", 32))) continue;
+		if (strncmp(Type, "Apple_HFS", 32) && strncmp(Type, "Apple_HFSX", 32)) return false;
+		if (Entry->SectorStart < Next || Entry->RelativeSectorStartData > Entry->SectorCount ||
+			Entry->SectorCountData > Entry->SectorCount - Entry->RelativeSectorStartData) return false;
+		if (Next < Entry->SectorStart) {
+			if (Plan->Count >= ARCPLAN_MAX_ENTRIES) return false;
+			Plan->Apm[Plan->Count++] = (ARCPLAN_RANGE){ Next, Entry->SectorStart - Next };
+		}
+		if (Plan->Count >= ARCPLAN_MAX_ENTRIES) return false;
+		if (Result) Result[Plan->Count] = *Entry;
+		Plan->Apm[Plan->Count++] = (ARCPLAN_RANGE){ Entry->SectorStart, Entry->SectorCount };
+		Next = Cursor;
+		Kept++;
+	}
+	if (!Kept || (Cursor != Capacity && !(First == 8 && Cursor == Capacity - Capacity % ARCPLAN_MIB_SECTORS)))
+		return false;
+	if (Next < Capacity) {
+		if (Plan->Count >= ARCPLAN_MAX_ENTRIES) return false;
+		Plan->Apm[Plan->Count++] = (ARCPLAN_RANGE){ Next, Capacity - Next };
+	}
+	return true;
+}
+
 // Boyer-Moore Horspool algorithm adapted from http://www-igm.univ-mlv.fr/~lecroq/string/node18.html#SECTION00180
 static PBYTE mem_mem(PBYTE startPos, const void* pattern, size_t size, size_t patternSize)
 {
 	const BYTE* patternc = (const BYTE*)pattern;
+	if (size < patternSize) return NULL;
 	size_t table[256];
 
 	// Preprocessing
@@ -124,7 +273,7 @@ static PBYTE mem_mem(PBYTE startPos, const void* pattern, size_t size, size_t pa
 	return NULL;
 }
 
-static void ApmpInit(PAPM_SECTOR Apm, ULONG ApmPartitionCount, ULONG SectorStart, ULONG SectorCount, bool BootCode) {
+static void ApmpInit(PAPM_SECTOR Apm, ULONG ApmPartitionCount, ULONG SectorStart, ULONG SectorCount) {
 	Apm->Signature = APM_VALID_SIGNATURE;
 	Apm->ApmTableSectors = ApmPartitionCount;
 	Apm->SectorStart = SectorStart;
@@ -132,10 +281,6 @@ static void ApmpInit(PAPM_SECTOR Apm, ULONG ApmPartitionCount, ULONG SectorStart
 	Apm->SectorCountData = SectorCount;
 	// osx disk utility does this for some reason??
 	memset(&Apm->UnusedData[0x14C], 0xFF, 4);
-	Apm->Status = 0x7f;
-	if (BootCode) {
-		Apm->Status |= 0x300;
-	}
 }
 
 /// <summary>
@@ -372,6 +517,14 @@ static ULONG ApmpRolw1(USHORT Value) {
 	return (Value << 1) | (Value >> 15);
 }
 
+// Classic driver loading notes from the original writer. ATA always checks
+// the checksum. SCSI Manager 4.3 only checks names starting with "Maci".
+// With an AIX signature (0xc9c2d4c1), SCSI reads the DDT sector at 0x30.
+// The driver offsets are then relative to the DDT, while APM entries still
+// use disk-relative sectors. Without a valid first map entry it tries the
+// old-style DDT driver. Otherwise it looks for at least one Apple_HFS entry.
+// SCSI drivers are 68K regardless of BootCodeArchitecture.
+//
 // same algorithm as in OSX MediaKit
 static ULONG ApmpDriverChecksum(PUCHAR Buffer, ULONG Length) {
 	ULONG Checksum = 0;
@@ -382,7 +535,7 @@ static ULONG ApmpDriverChecksum(PUCHAR Buffer, ULONG Length) {
 	return (USHORT)Checksum;
 }
 
-static unsigned int Crc32(PVOID Buffer, ULONG Length) {
+unsigned int Crc32(PVOID Buffer, ULONG Length) {
 	ULONG i;
 	int j;
 	unsigned int byte, crc, mask;
@@ -928,6 +1081,7 @@ static ARC_STATUS RpFormatNtfs(ULONG DeviceId, PDEVICE_VECTORS Vectors, ULONG St
 			if (ARC_SUCCESS(Status) && Count != sizeof(EmptyCluster)) Status = _EIO;
 			if (ARC_FAIL(Status)) break;
 		}
+		if (ARC_FAIL(Status)) break;
 		memset(EmptyCluster, 0, sizeof(EmptyCluster));
 
 		// Next up is AttrDef
@@ -1019,6 +1173,7 @@ static ARC_STATUS RpFormatNtfs(ULONG DeviceId, PDEVICE_VECTORS Vectors, ULONG St
 				Offset = ((ULONG)PartitionSizeInClusters) - BitmapCurrentCluster;
 			}
 
+			if (ARC_FAIL(Status)) break;
 			// Reached the final cluster.
 			// Find the bit offset inside EmptyCluster to start setting bits.
 			ByteOffset = Offset / 8;
@@ -1095,532 +1250,276 @@ void ArcFsInitRepart(PVOID Buffer, ULONG BootImgSize, ULONG PtdrSize, ULONG Wiki
 /// Check if the files required to repartition a disk were loaded by the stage1 loader.
 /// </summary>
 /// <returns>ARC status code.</returns>
-ARC_STATUS ArcFsRepartFilesOnDisk(void) {
-	if (s_RepartFilesBuffer == NULL) return _EFAULT;
-	if (s_BootImgSize != REPART_BOOTIMG_SIZE) return _EFAULT;
-	if (s_PtdrSize == 0 || s_PtdrSize > REPART_DRIVER_MAX) return _EFAULT;
-	if (s_WikiSize == 0 || s_WikiSize > REPART_DRIVER_MAX) return _EFAULT;
+ARC_STATUS ArcFsCheckPayloads(bool Hybrid, bool Drivers) {
+	if (!Drivers && !Hybrid) return _ESUCCESS;
+	if (!s_RepartFilesBuffer || s_BootImgSize > REPART_BOOTIMG_SIZE ||
+		(Hybrid && s_BootImgSize != REPART_BOOTIMG_SIZE) ||
+		!s_PtdrSize || s_PtdrSize > REPART_DRIVER_MAX ||
+		!s_WikiSize || s_WikiSize > REPART_DRIVER_MAX) return _EFAULT;
 	return _ESUCCESS;
 }
 
-/// <summary>
-/// Repartitions a disk, writing APM and MBR partition tables for Mac and NT operating systems.
-/// </summary>
-/// <param name="DeviceId">Device ID</param>
-/// <param name="NtPartMb">Disk space in MB for the NT partition</param>
-/// <param name="MacPartsMb">Array of disk space in MB for the Mac partitions</param>
-/// <param name="CountMacParts">Number of Mac partitions</param>
-/// <param name="DataWritten">If failed, will be set to true after data has been written to disk.</param>
-/// <returns>ARC status code.</returns>
-ARC_STATUS ArcFsRepartitionDisk(ULONG DeviceId, ULONG NtPartMb, PULONG MacPartsMb, ULONG CountMacParts, bool* DataWritten) {
-	// This does repartition the disk for NT.
-	// The disk is split up into an NT part and a Mac part.
-	// DataWritten is set to true when writing to disk starts.
-	// After partitioning, the disk will look like this:
-	// 32KB partition tables
-	// 1 sector (512 bytes) fake-ISO (to ensure OSX 10.4+ does not use the MBR) and MBR backup
-	// 256KB HFS partition for booting - this is enough for 16KB stage1 and 224KB stage2
-	// 64KB OS9 driver partition 1 (empty, zero out first sector to ensure this)
-	// 64KB OS9 driver partition 2 (empty, zero out first sector to ensure this)
-	// Nothing up to 1MB
-	// 32MB ARC system partition (probably overkill but whatever)
-	// "NtPartMb"MB empty space (will zero out first sector to ensure that)
-	// For CountMacParts partitions:
-	// "MacPartsMb[i]"MB marked as HFS (zero out sector 2 and sector (CountSectors-2) to ensure it being considered empty)
+ARC_STATUS ArcFsRepartFilesOnDisk(void) {
+	return ArcFsCheckPayloads(true, true);
+}
 
-	// That's the main high-level structure of the disk
-	// The partition tables are as follows:
-	// APM partition tables: - all dummy partitions are of type "CD_partition_scheme" so OSX disk utility doesn't show them
-	// Partition 1 - partition tables themselves, as usual for APM
-	// Partition 2 - apple_void single sector, this is the MBR backup.
-	// Partition 3 - OS9 driver partition 1 (ptDR) (64KB)
-	// Partition 4 - OS9 driver partition 2 (wiki) (64KB)
-	// Partition 5 - OS9 patch partition (256KB)
-	// Partition 6 - Apple_Boot HFS boot partition (256KB)
-	// Partition 7 - dummy partition, this covers up to 1MB + "NtPartMb" MB NT OS partition
-	// Partition 8 - exactly covers the ARC system partition
-	// Partition 9+ - user-specified Mac partitions.
-	// MBR partition table:
-	// Partition 1 - type 0x41, start 32KB, up to 1MB
-	// Partition 2 - FAT16, OS partition, start 1MB, size "NtPartMb"MB
-	// Partition 3 - FAT16, ARC system partition, start after OS partition, size 32MB
-	// Partition 4 - type 0xEE, active byte 0x7F, covers remainder of disk or 8GB, whichever comes first
-	// The first partition won't be touched by NT, the last partition is defined in such a way that modern OSes (linux, BSDs...) will ignore the MBR entirely
-	// We have to have the OS partition before the ARC system partition, otherwise ARC system partition becomes C: and pagefile gets put there.
+static void SetEntry(PAPM_SECTOR Entry, const char* Name, const char* Type, ULONG Status) {
+	strncpy(Entry->Name, Name, sizeof(Entry->Name));
+	strncpy(Entry->Type, Type, sizeof(Entry->Type));
+	Entry->Status = Status;
+}
 
-	// Document some interesting behaviour of classic Mac OS's driver loading algorithm here:
-	// All of this behaviour exists in the earliest PowerPC Old World toolbox ROM and the New World Mac OS 9.2.2 kernel.
-	// This is specifically for the SCSI Manager 4.3, the ATA Manager (for IDE drives) does not check for AIX partition table, and always checks the checksum.
-	// - If sector 0 starts with 0xc9c2d4c1 (that is, AIX partition table), then u32 at offset 0x30 (boot_prg_start) is the (512 byte) sector offset to the DDT.
-	//   In this scenario, sector offsets in the DDT are based from the DDT, but sector offsets in the partition table entries following are from the disk start.
-	//   It appears this was intended for an unreleased port of AIX to NuBus Macs (AIX's bootloader would be present as a driver here, this would be the earliest time code from disk could run during nubus boot)
-	// - If partition 1 signature is not APM_VALID_SIGNATURE, always try to load the driver as specified in DDT as old style driver.
-	//   Otherwise, driver is only loaded if at least one HFS partition is present as well, judged by first 9 bytes of partition type being equal to "Apple_HFS"
-	// - Driver checksum is only checked if the driver partition name starts with "Maci".
-	//   This appears to be a bug, the older SCSI Manager (in m68k ASM) skips the partition entirely if the name does not start with "Maci".
-	// - The checksum is over the size in bytes specified in the partition table sector (LengthBoot); but the actual read size is from the DDT.
-	// - The BootCodeArchitecture of the driver partition table entry is always unused. SCSI Manager drivers are always m68k.
+// Keep offsets in sectors until the device boundary, including both HFS headers.
+static ARC_STATUS WriteAt(ULONG Id, PDEVICE_VECTORS Vectors, uint64_t Sector, PVOID Data, ULONG Bytes) {
+	if (Sector > UINT32_MAX) return _E2BIG;
+	LARGE_INTEGER Offset = INT64_TO_LARGE_INTEGER(Sector * REPART_SECTOR_SIZE);
+	ULONG Done = 0;
+	ARC_STATUS Status = Vectors->Seek(Id, &Offset, SeekAbsolute);
+	if (ARC_SUCCESS(Status)) Status = Vectors->Write(Id, Data, Bytes, &Done);
+	if (ARC_SUCCESS(Status) && Done != Bytes) Status = _EIO;
+	if (ARC_FAIL(Status)) printf("Write failed at sector %u (%u of %u bytes)\r\n", (ULONG)Sector, Done, Bytes);
+	return Status;
+}
 
-	if (DataWritten == NULL) return _EINVAL;
-	if (ARC_FAIL(ArcFsRepartFilesOnDisk())) return _EFAULT;
-	*DataWritten = false;
-	// If number of APM partitions is over the maximum allowed, do nothing
-	if ((CountMacParts + REPART_APM_MINIMUM_PARTITIONS) > REPART_APM_MAXIMUM_PARTITIONS) return _E2BIG;
-	// If the NT partition is over the maximum allowed size, do nothing
-	if (NtPartMb > REPART_MAX_NT_PART_IN_MB) return _E2BIG;
-
-	// Get the device.
-	PARC_FILE_TABLE Device = ArcIoGetFile(DeviceId);
-	if (Device == NULL) return _EBADF;
-	// Can't be a file.
-	if (Device->DeviceId != FILE_IS_RAW_DEVICE) return _EBADF;
-	// Sector size must be 512 bytes. atapi.sys expects this anyway!
-	if (Device->GetSectorSize == NULL) return _EBADF;
-	ULONG SectorSize;
-	if (ARC_FAIL(Device->GetSectorSize(DeviceId, &SectorSize))) return _EBADF;
-	if (SectorSize != REPART_SECTOR_SIZE) return _EBADF;
-	PDEVICE_VECTORS Vectors = Device->DeviceEntryTable;
-	PVENDOR_VECTOR_TABLE Api = ARC_VENDOR_VECTORS();
-
-	// Size of disk must be able to fit the partition table that we're attempting to write out
-	ULONG TotalSizeMb = 1 // MBR partition 1, APM partitions 1-5 + start of 6
-		+ 32 // MBR partition 2, next part of APM partition 6
-		+ NtPartMb // MBR partition 3, remainder of APM partition 6
-		;
-
-	// MBR partition 4; APM partitions 7 and beyond
-	for (ULONG i = 0; i < CountMacParts; i++) {
-		// no single partition can be beyond 2TB
-		if (MacPartsMb[i] > REPART_U32_MAX_SECTORS_IN_MB) return _E2BIG;
-		TotalSizeMb += MacPartsMb[i];
-	}
-	
-	// Calculate the disk size in MB, if the total partitions size is greater than that, error.
-	FILE_INFORMATION FileInfo;
-	if (ARC_FAIL(Vectors->GetFileInformation(DeviceId, &FileInfo))) return _EBADF;
-	ULONG DiskSizeMb = (ULONG)(FileInfo.EndingAddress.QuadPart / 0x100000);
-	if (TotalSizeMb > DiskSizeMb) return _E2BIG;
-	PUCHAR pBootImg = s_RepartFilesBuffer;
-	ULONG lenBootImg = s_BootImgSize;
-	PUCHAR pDrvptDR = pBootImg + lenBootImg;
-	ULONG lenDrvptDR = s_PtdrSize;
-	PUCHAR pDrvwiki = pDrvptDR + lenDrvptDR;
-	ULONG lenDrvwiki = s_WikiSize;
-	
-	// Try to patch the wiki driver in memory.
-	// Pattern: 0x01FE ; cmpi
-	// This matches move.b 0x1FE(x),y ; cmpi.w #$55,y
-	// We patch the 0x1FE (offset of MBR signature) to zero
-	// This allows OS9 to see the APM side of the disk even if MBR is visible
-	{
-		static UCHAR sc_Pattern[] = { 0x01, 0xFE, 0x0C };
-		PUCHAR pWikiPatch = mem_mem(pDrvwiki, sc_Pattern, lenDrvwiki, sizeof(sc_Pattern));
-		if (pWikiPatch != NULL) pWikiPatch[0] = pWikiPatch[1] = 0;
-	}
-
-	// For the MBR disk signature, use CRC32 of TIME_FIELDS structure. Accurate to the second, but that's the best platform-independent entropy source we have right now...
-	PTIME_FIELDS Time = Api->GetTimeRoutine();
-
-	// Initialise the MBR sector.
-	printf("Initialising partition tables...\r\n");
-	MBR_SECTOR Mbr = { 0 };
-	// DDT (except drivers, fill that in later)
-	Mbr.ApmDdt.Signature = DDT_VALID_SIGNATURE;
-	Mbr.ApmDdt.SectorSize = REPART_SECTOR_SIZE;
-	Mbr.ApmDdt.SectorCount = (FileInfo.EndingAddress.QuadPart / REPART_SECTOR_SIZE);
-	if (Mbr.ApmDdt.SectorCount == 0) {
-		printf("Could not obtain sector count for disk\r\n");
-		return _EBADF; // we need to know size of disk here
-	}
-	Mbr.ApmDdt.DriverCount = 2;
-
-	// MBR itself
-	bool NtPartitionIsExtended = (NtPartMb > 2048); // if NT partition is over 2GB in size, format as NTFS
-	Mbr.ValidMbr = MBR_VALID_SIGNATURE;
-	Mbr.Partitions[0].Type = 0x41;
-	Mbr.Partitions[0].SectorStart = REPART_APM_SECTORS;
-	Mbr.Partitions[0].SectorCount = REPART_MBR_PART1_SIZE;
-	Mbr.Partitions[1].Type = NtPartitionIsExtended ? 0x07 : 0x06;
-	Mbr.Partitions[1].SectorStart = REPART_MBR_PART2_START;
-	Mbr.Partitions[1].SectorCount = NtPartMb * REPART_MB_SECTORS;
-	Mbr.Partitions[2].Type = 0x06;
-	Mbr.Partitions[2].SectorStart = Mbr.Partitions[1].SectorStart + Mbr.Partitions[1].SectorCount;
-	Mbr.Partitions[2].SectorCount = REPART_MBR_PART3_SIZE;
-	Mbr.Partitions[3].Type = 0xEE;
-	Mbr.Partitions[3].Active = 0x7F;
-	Mbr.Partitions[3].SectorStart = Mbr.Partitions[2].SectorStart + REPART_MBR_PART3_SIZE;
-	Mbr.Partitions[3].SectorCount = Mbr.ApmDdt.SectorCount - Mbr.Partitions[3].SectorStart;
-	if (Mbr.ApmDdt.SectorCount > REPART_MBR_CHS_LIMIT)
-		Mbr.Partitions[3].SectorCount = REPART_MBR_CHS_LIMIT - Mbr.Partitions[3].SectorStart;
-	ULONG MbrSignature = Crc32(Time, sizeof(*Time));
-	// Disallow an all-zero MBR signature.
-	if (MbrSignature == 0) MbrSignature = 0xFFFFFFFFul;
-	Mbr.Signature = MbrSignature;
-	ULONG ArcSystemPartitionSectorOffset = (NtPartMb * REPART_MB_SECTORS) + REPART_MBR_PART2_START;
-
-	// Allocate heap space for the APM partitions (maximum : 32KB)
-	ULONG ApmPartitionsCount = CountMacParts + REPART_APM_MINIMUM_PARTITIONS;
-	if (CountMacParts != 0) ApmPartitionsCount++;
-	PAPM_SECTOR Apm = (PAPM_SECTOR)malloc(sizeof(APM_SECTOR) * REPART_APM_MAXIMUM_PARTITIONS);
-	if (Apm == NULL) {
-		printf("Could not allocate memory for APM\r\n");
-		return _ENOMEM;
-	}
-	memset(Apm, 0, sizeof(APM_SECTOR) * REPART_APM_MAXIMUM_PARTITIONS);
-
-	// Allocate heap space for laying out the FAT FS for the ARC system partition
-	enum {
-		SIZE_OF_SYS_PART_FAT_FS = 0x14200
+enum { FAT_BYTES = 0x14200 };
+static void InitFat(PUCHAR Fat) {
+	static const UCHAR s_Bpb32M[] = {
+		  0xEB, 0xFE, 0x90, 0x4D, 0x53, 0x44, 0x4F, 0x53, 0x35, 0x2E,
+		  0x30, 0x00, 0x02, 0x04, 0x01, 0x00, 0x02, 0x00, 0x02, 0x00,
+		  0x00, 0xF8, 0x40, 0x00, 0x20, 0x00, 0x40, 0x00, 0x00, 0x00,
+		  0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x80, 0x00, 0x29, 0x15,
+		  0x45, 0x14, 0x2B, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+		  0x20, 0x20, 0x20, 0x20, 0x46, 0x41, 0x54, 0x31, 0x36, 0x20,
+		  0x20, 0x20
 	};
-	PUCHAR SysPartFatFs = (PUCHAR)malloc(SIZE_OF_SYS_PART_FAT_FS);
-	if (SysPartFatFs == NULL) {
-		free(Apm);
-		printf("Could not allocate memory for FAT filesystem\r\n");
-		return _ENOMEM;
+	static const UCHAR s_FatEmpty[] = { 0xF8, 0xFF, 0xFF, 0xFF };
+	memset(Fat, 0, FAT_BYTES);
+	memcpy(Fat, s_Bpb32M, sizeof(s_Bpb32M));
+	Fat[510] = 0x55;
+	Fat[511] = 0xAA;
+	memcpy(Fat + 0x200, s_FatEmpty, sizeof(s_FatEmpty));
+	memcpy(Fat + 0x8200, s_FatEmpty, sizeof(s_FatEmpty));
+}
+
+// Both maps use the packed ARC_BE / ARC_LE records above. Every user
+// partition is at least 1 MiB minus four sectors, so its two HFS header
+// locations are distinct and in bounds.
+static ARC_STATUS WriteLayout(ULONG Id, PDEVICE_VECTORS Vectors, const ARC_DISK_PLAN* Plan,
+	ULONG Capacity, ULONG NtMib, const ARCPART_VOLUME* Volumes, ULONG Count, const char* Path,
+	PAPM_SECTOR Apm, PUCHAR Fat, PUCHAR Wiki, bool* DataWritten, bool PublishLast, bool Preserve) {
+	const ARCPLAN_RANGE* A = Plan->Apm;
+	ULONG Driver = Plan->FirstDriver;
+	MBR_SECTOR Header = { 0 };
+	Header.ApmDdt.Signature = DDT_VALID_SIGNATURE;
+	Header.ApmDdt.SectorSize = REPART_SECTOR_SIZE;
+	Header.ApmDdt.SectorCount = Capacity;
+	for (ULONG i = 0; i < Plan->Count; i++) {
+		if (Preserve && i >= Plan->FirstUser) {
+			if (Apm[i].Signature == APM_VALID_SIGNATURE) {
+				Apm[i].ApmTableSectors = Plan->Count;
+				continue;
+			}
+			SetEntry(&Apm[i], "Extra", "Apple_Free", 0);
+		}
+		ApmpInit(&Apm[i], Plan->Count, A[i].Start, A[i].Count);
 	}
-	memset(SysPartFatFs, 0, SIZE_OF_SYS_PART_FAT_FS);
+	SetEntry(&Apm[0], "Apple", "Apple_partition_map", 3);
+	for (ULONG i = 0; i < Count; i++) {
+		const char* Type = ArcPartType(Volumes[i].Kind);
+		SetEntry(&Apm[Plan->FirstUser + i], Volumes[i].Name, Type,
+			strcmp(Type, "Apple_HFS") == 0 ? 0x40000033 : 0x33);
+	}
+	if (!Preserve && Plan->FirstUser + Count < Plan->Count)
+		SetEntry(&Apm[Plan->Count - 1], "Extra", "Apple_Free", 0);
 
-
-	ARC_STATUS Status = _ESUCCESS;
-	do {
-		// Partition 1: partition tables themselves
-		ApmpInit(&Apm[0], ApmPartitionsCount, REPART_APM_PART1_START, REPART_APM_PART1_SIZE, false);
-		strncpy(Apm[0].Name, "Apple", sizeof(Apm[0].Name));
-		strncpy(Apm[0].Type, "Apple_partition_map", sizeof(Apm[0].Type));
-		Apm[0].Status = 3;
-
-		// Partition 2: dummy partition single sector
-		ApmpInit(&Apm[1], ApmPartitionsCount, REPART_APM_PART2_START, REPART_APM_PART2_SIZE, true);
-		strncpy(Apm[1].Name, "Extra", sizeof(Apm[1].Name));
-		strncpy(Apm[1].Type, "CD_partition_scheme", sizeof(Apm[1].Type));
-		Apm[1].Status = 0;
-
-		// Partition 3: Apple_Driver_ATA ptDR
-		ApmpInit(&Apm[2], ApmPartitionsCount, REPART_APM_PART3_START, REPART_APM_PART3_SIZE, true);
-		strncpy(Apm[2].Name, "Macintosh", sizeof(Apm[2].Name));
-		strncpy(Apm[2].Type, "Apple_Driver_ATA", sizeof(Apm[2].Type));
-		strncpy(Apm[2].BootCodeArchitecture, "68000", sizeof(Apm[2].BootCodeArchitecture));
-		memcpy(Apm[2].UnusedData, "ptDR", sizeof("ptDR"));
-		Apm[2].LengthBoot = lenDrvptDR;
-		Apm[2].Status |= 0x400;
-
-		// Fill in the checksum
-		Apm[2].BootCodeChecksum = ApmpDriverChecksum(pDrvptDR, lenDrvptDR);
-		// Fill in the DDT driver info for this driver. sector start = partition start, sector count = LengthBoot in sectors
-		Mbr.ApmDdt.Drivers[0].SectorStart = REPART_APM_PART3_START;
-		Mbr.ApmDdt.Drivers[0].SectorCount = lenDrvptDR / REPART_SECTOR_SIZE;
-		if ((lenDrvptDR & (REPART_SECTOR_SIZE - 1)) != 0) Mbr.ApmDdt.Drivers[0].SectorCount++;
-		Mbr.ApmDdt.Drivers[0].OsType = 0x0701;
-
-		// Partition 4: Apple_Driver_ATA wiki
-		ApmpInit(&Apm[3], ApmPartitionsCount, REPART_APM_PART4_START, REPART_APM_PART4_SIZE, true);
-		strncpy(Apm[3].Name, "Macintosh", sizeof(Apm[3].Name));
-		strncpy(Apm[3].Type, "Apple_Driver_ATA", sizeof(Apm[3].Type));
-		strncpy(Apm[3].BootCodeArchitecture, "68000", sizeof(Apm[3].BootCodeArchitecture));
-		memcpy(Apm[3].UnusedData, "wiki", sizeof("wiki"));
-		Apm[3].LengthBoot = lenDrvwiki;
-
-		// Fill in the checksum
-		Apm[3].BootCodeChecksum = ApmpDriverChecksum(pDrvwiki, lenDrvwiki);
-		// Fill in the DDT driver info for this driver. sector start = partition start, sector count = LengthBoot in sectors
-		Mbr.ApmDdt.Drivers[1].SectorStart = REPART_APM_PART4_START;
-		Mbr.ApmDdt.Drivers[1].SectorCount = lenDrvwiki / REPART_SECTOR_SIZE;
-		if ((lenDrvwiki & (REPART_SECTOR_SIZE - 1)) != 0) Mbr.ApmDdt.Drivers[1].SectorCount++;
-		Mbr.ApmDdt.Drivers[1].OsType = 0xF8FF;
-
-		// Partition 5: apple patch partition
-		ApmpInit(&Apm[4], ApmPartitionsCount, REPART_APM_PART5_START, REPART_APM_PART5_SIZE, false);
-		strncpy(Apm[4].Name, "Patch Partition", sizeof(Apm[4].Name));
-		strncpy(Apm[4].Type, "Apple_Patches", sizeof(Apm[4].Type));
-		Apm[4].Status = 1;
-
-		// Partition 6: boot partition
-		ApmpInit(&Apm[5], ApmPartitionsCount, REPART_APM_PART6_START, REPART_APM_PART6_SIZE, false);
-		strncpy(Apm[5].Name, "Windows NT", sizeof(Apm[5].Name));
-		strncpy(Apm[5].Type, "Apple_HFS", sizeof(Apm[5].Type));
-		Apm[5].Status = 0x40000033;
-
-		// Partition 7: dummy partition for covering up to the end of the OS partition in MBR for NT
-		// Calculate the length for this
-		ULONG Part7SectorSize = (ArcSystemPartitionSectorOffset - REPART_APM_PART7_START);
-		ApmpInit(&Apm[6], ApmPartitionsCount, REPART_APM_PART7_START, Part7SectorSize, false);
-		strncpy(Apm[6].Name, "Extra", sizeof(Apm[6].Name));
-		strncpy(Apm[6].Type, "CD_partition_scheme", sizeof(Apm[6].Type));
-		Apm[6].Status = 0;
-		
-		// Partition 8: covers the ARC system partition exactly
-		ULONG SysPartStart = REPART_APM_PART7_START + Part7SectorSize;
-		ApmpInit(&Apm[7], ApmPartitionsCount, SysPartStart, REPART_MBR_PART3_SIZE, false);
-		strncpy(Apm[7].Name, "ARC System Partition", sizeof(Apm[7].Name));
-		strncpy(Apm[7].Type, "DOS_FAT_16", sizeof(Apm[7].Type));
-		Apm[7].Status = 0x40000033;
-
-		// Partition 9 and above: the Mac partitions
-		ULONG MacPartStart = SysPartStart + REPART_MBR_PART3_SIZE;
-		for (ULONG i = 0; i < CountMacParts; i++) {
-			ULONG MacPartSectors = MacPartsMb[i] * REPART_MB_SECTORS;
-
-			// For the last partition, we need to leave 4 sectors free at the end of the disk for some reason.
-			// Obviously only if we create mac partitions.
-			if (i == (CountMacParts - 1)) {
-				ULONG RemainingSpace = (DiskSizeMb * REPART_MB_SECTORS) - (MacPartStart + MacPartSectors);
-				if (RemainingSpace == 0) {
-					MacPartSectors -= 4;
-				}
-			}
-
-			ApmpInit(&Apm[8 + i], ApmPartitionsCount, MacPartStart, MacPartSectors, false);
-			strncpy(Apm[8 + i].Type, "Apple_HFS", sizeof(Apm[8 + i].Type)); // this type will allow OSX Disk Utility to format the Mac partitions
-			static const char s_MacPartName[] = "Mac Partition ";
-			strncpy(Apm[8 + i].Name, s_MacPartName, sizeof(Apm[8 + i].Name));
-			ULONG CountIndex = sizeof(s_MacPartName) - 1;
-			ULONG IndexTens = (i / 10);
-			Apm[8 + i].Name[CountIndex + 0] = IndexTens + (IndexTens >= 10 ? ('A' - 10) : '0');
-			Apm[8 + i].Name[CountIndex + 1] = (i % 10) + '0';
-			Apm[8 + i].Name[CountIndex + 2] = 0;
-
-			Apm[8 + i].Status = 0x40000033;
-
-			// calculate the start of the next partition
-			MacPartStart += MacPartSectors;
+	PUCHAR Images[2] = { NULL, NULL };
+	ULONG Lengths[] = { s_PtdrSize, s_WikiSize };
+	if (Driver) {
+		Images[0] = s_RepartFilesBuffer + s_BootImgSize;
+		Images[1] = Images[0] + s_PtdrSize;
+		if (NtMib) {
+			// Ignore the visible MBR signature on hybrids. Keep the loaded
+			// image pristine for subsequent plain APM installs.
+			static const UCHAR Pattern[] = { 0x01, 0xFE, 0x0C };
+			memcpy(Wiki, Images[1], s_WikiSize);
+			Images[1] = Wiki;
+			PUCHAR Patch = mem_mem(Wiki, Pattern, s_WikiSize, sizeof(Pattern));
+			if (Patch) Patch[0] = Patch[1] = 0;
 		}
+		Header.ApmDdt.DriverCount = 2;
+		for (ULONG i = 0; i < 2; i++) {
+			// Classic ATA checks the checksum over LengthBoot bytes but
+			// loads the rounded sector count from the descriptor.
+			PAPM_SECTOR Entry = &Apm[Driver + i];
+			SetEntry(Entry, "Macintosh", "Apple_Driver_ATA", i ? 0x37F : 0x77F);
+			memcpy(Entry->BootCodeArchitecture, "68000", 5);
+			memcpy(Entry->UnusedData, i ? "wiki" : "ptDR", 4);
+			Entry->LengthBoot = Lengths[i];
+			Entry->BootCodeChecksum = ApmpDriverChecksum(Images[i], Lengths[i]);
+			Header.ApmDdt.Drivers[i].SectorStart = Entry->SectorStart;
+			Header.ApmDdt.Drivers[i].SectorCount = (Lengths[i] + 511) / 512;
+			Header.ApmDdt.Drivers[i].OsType = i ? 0xF8FF : 0x0701;
+		}
+		SetEntry(&Apm[Driver + 2], "Patch Partition", "Apple_Patches", 1);
+	}
 
-		// Final partition: free space
-		ULONG EmptySpace = (DiskSizeMb * REPART_MB_SECTORS) - MacPartStart;
-		if (EmptySpace > 0) {
-			ApmpInit(&Apm[8 + CountMacParts], ApmPartitionsCount, MacPartStart, EmptySpace, false);
-			strncpy(Apm[8 + CountMacParts].Name, "Extra", sizeof(Apm[8 + CountMacParts].Name));
-			strncpy(Apm[8 + CountMacParts].Type, "Apple_Free", sizeof(Apm[8 + CountMacParts].Type));
-			Apm[8 + CountMacParts].Status = 0;
+	bool Ntfs = NtMib > 2048;
+	if (NtMib) {
+		SetEntry(&Apm[1], "Extra", "CD_partition_scheme", 0);
+		SetEntry(&Apm[5], "Windows NT", "Apple_HFS", 0x40000033);
+		SetEntry(&Apm[6], "Extra", "CD_partition_scheme", 0);
+		SetEntry(&Apm[7], "ARC System Partition", "DOS_FAT_16", 0x40000033);
+		PTIME_FIELDS Time = ARC_VENDOR_VECTORS()->GetTimeRoutine();
+		Header.Signature = Crc32(Time, sizeof(*Time));
+		if (!Header.Signature) Header.Signature = UINT32_MAX;
+		Header.ValidMbr = MBR_VALID_SIGNATURE;
+		UCHAR Types[] = { 0x41, Ntfs ? 0x07 : 0x06, 0x06, 0xEE };
+		for (ULONG i = 0; i < 4; i++) {
+			Header.Partitions[i].Type = Types[i];
+			Header.Partitions[i].SectorStart = Plan->Mbr[i].Start;
+			Header.Partitions[i].SectorCount = Plan->Mbr[i].Count;
 		}
+		Header.Partitions[3].Active = 0x7F;
+		InitFat(Fat);
+	}
 
-		// All partition tables have now been computed in memory.
-		// Write everything to disk.
-		// This is where overwriting existing data on the disk starts!
-		LARGE_INTEGER SeekOffset = INT32_TO_LARGE_INTEGER(0);
-		Status = Vectors->Seek(DeviceId, &SeekOffset, SeekAbsolute);
-		if (ARC_FAIL(Status)) break;
-		// Seek successful so perform the write. Print progress now (after seek), as we are about to start committing to writing this disk layout out:
-		printf("Writing partition tables...\r\n");
-		*DataWritten = true;
-		// MBR first
-		ULONG Count = 0;
-		Status = Vectors->Write(DeviceId, &Mbr, sizeof(Mbr), &Count);
-		if (ARC_FAIL(Status) || Count != sizeof(Mbr)) {
-			printf("Could not write DDT and MBR partition table\r\n");
-			if (ARC_SUCCESS(Status)) Status = _EIO;
-			break;
+	printf("Writing partition tables...\r\n");
+	*DataWritten = true;
+	ARC_STATUS Status;
+	if (!PublishLast) {
+		Status = WriteAt(Id, Vectors, 0, &Header, sizeof(Header));
+		if (ARC_FAIL(Status)) return Status;
+		Status = WriteAt(Id, Vectors, 1, Apm, sizeof(*Apm) * ARCPLAN_MAX_ENTRIES);
+		if (ARC_FAIL(Status)) return Status;
+	}
+	if (NtMib) {
+		MBR_SECTOR Backup = Header;
+		memset(Backup.MbrCode, 0, sizeof(Backup.MbrCode));
+		Status = WriteAt(Id, Vectors, A[1].Start, &Backup, sizeof(Backup));
+		if (ARC_FAIL(Status)) return Status;
+	}
+	UCHAR Zero[REPART_SECTOR_SIZE] = { 0 };
+	if (Driver) {
+		for (ULONG i = 0; i < 2; i++) {
+			Status = WriteAt(Id, Vectors, A[Driver + i].Start, Images[i], Lengths[i]);
+			if (ARC_FAIL(Status)) return Status;
 		}
-		// then APM
-		Count = 0;
-		Status = Vectors->Write(DeviceId, Apm, sizeof(APM_SECTOR) * REPART_APM_MAXIMUM_PARTITIONS, &Count);
-		if (ARC_FAIL(Status) || Count != sizeof(APM_SECTOR) * REPART_APM_MAXIMUM_PARTITIONS) {
-			printf("Could not write APM partition table\r\n");
-			if (ARC_SUCCESS(Status)) Status = _EIO;
-			break;
-		}
-		// Current position: backup MBR, so calculate that:
-		// Wipe the DDT out of the in-memory MBR
-		memset(Mbr.MbrCode, 0, sizeof(Mbr.MbrCode));
-		// and write the ISO magic at offset 1
-		// BUGBUG: this was thought to be needed for tiger+, turns out it prevents install there.
-		//memcpy(&Mbr.MbrCode[1], "CD001", sizeof("CD001") - 1);
-		// and write this backup MBR to the sector:
-		Count = 0;
-		Status = Vectors->Write(DeviceId, &Mbr, sizeof(Mbr), &Count);
-		if (ARC_FAIL(Status) || Count != sizeof(Mbr)) {
-			printf("Could not write backup MBR partition table\r\n");
-			if (ARC_SUCCESS(Status)) Status = _EIO;
-			break;
-		}
+		Status = WriteAt(Id, Vectors, A[Driver + 2].Start, Zero, sizeof(Zero));
+		if (ARC_FAIL(Status)) return Status;
+	}
+	if (NtMib) {
+		Status = WriteAt(Id, Vectors, A[5].Start, s_RepartFilesBuffer, s_BootImgSize);
+		if (ARC_FAIL(Status)) return Status;
+		// The legacy menu sets SYSTEMPARTITION itself after closing the disk.
+		UCHAR Env[ARC_ENV_VARS_SIZE] = { 0 };
+		if (Path) snprintf((char*)Env, sizeof(Env), "SYSTEMPARTITION=%spartition(3)", Path);
+		Status = WriteAt(Id, Vectors, A[6].Start, Env, sizeof(Env));
+		if (ARC_FAIL(Status)) return Status;
+		Status = WriteAt(Id, Vectors, A[7].Start, Fat, FAT_BYTES);
+		if (ARC_FAIL(Status)) return Status;
+		if (Ntfs) {
+			printf("Formatting NTFS...\r\n");
+			Status = RpFormatNtfs(Id, Vectors, Plan->Mbr[1].Start, NtMib, Header.Signature);
+		} else Status = WriteAt(Id, Vectors, Plan->Mbr[1].Start, Zero, sizeof(Zero));
+		if (ARC_FAIL(Status)) return Status;
+	}
 
-		// Current position: partition 3 (Apple_Driver_ATA ptDR)
-		printf("Writing Apple_Driver_ATA.ptDR...\r\n");
-		// Write to disk
-		Count = 0;
-		Status = Vectors->Write(DeviceId, pDrvptDR, lenDrvptDR, &Count);
-		if (ARC_FAIL(Status) || Count != lenDrvptDR) {
-			printf("Could not write Apple_Driver_ATA.ptDR\r\n");
-			if (ARC_SUCCESS(Status)) Status = _EIO;
-			break;
-		}
-
-		// Current position: probably somewhere inside partition 3
-		printf("Writing Apple_Driver_ATA.wiki...\r\n");
-
-		// Seek to partition 4
-		SeekOffset = INT32_TO_LARGE_INTEGER(REPART_APM_PART4_START * REPART_SECTOR_SIZE);
-		Status = Vectors->Seek(DeviceId, &SeekOffset, SeekAbsolute);
-		if (ARC_SUCCESS(Status)) {
-			// Write to disk
-			Count = 0;
-			Status = Vectors->Write(DeviceId, pDrvwiki, lenDrvwiki, &Count);
-			if (ARC_SUCCESS(Status) && Count != lenDrvwiki) Status = _EIO;
-		}
-		if (ARC_FAIL(Status)) {
-			printf("Could not write Apple_Driver_ATA.wiki\r\n");
-			break;
-		}
-
-		// Seek to partition 5
-		SeekOffset = INT32_TO_LARGE_INTEGER(REPART_APM_PART5_START * REPART_SECTOR_SIZE);
-		Status = Vectors->Seek(DeviceId, &SeekOffset, SeekAbsolute);
-		if (ARC_SUCCESS(Status)) {
-			// Write to disk
-#if 0 // this is just a header pointing to code that isn't being written to disk.
-			static const UCHAR sc_ApplePatches[] = {
-#include "applepatch.inc"
-			};
+#ifdef ARCPART_QEMU_TEST
+	printf("Before HFS cleanup. Press a key.\r\n");
+	IOSKBD_ReadChar();
+	ULONG Writes = 0;
 #endif
-			memset(&Mbr, 0, sizeof(Mbr));
-			// zeroing out the first sector of patch partition allows TBXI to boot!
-			//memcpy(&Mbr, sc_ApplePatches, sizeof(sc_ApplePatches));
+	for (ULONG i = 0; i < Count; i++) {
+		if (Volumes[i].Kind != ArcPartHfs && Volumes[i].Kind != ArcPartMacOs9) continue;
+		const ARCPLAN_RANGE* R = &A[Plan->FirstUser + i];
+		Status = WriteAt(Id, Vectors, R->Start + 2, Zero, sizeof(Zero));
+		if (ARC_FAIL(Status)) return Status;
+		Status = WriteAt(Id, Vectors, R->Start + R->Count - 2, Zero, sizeof(Zero));
+		if (ARC_FAIL(Status)) return Status;
+#ifdef ARCPART_QEMU_TEST
+		Writes += 2;
+#endif
+	}
+#ifdef ARCPART_QEMU_TEST
+	printf("HFS cleanup OK, %u writes. Press a key.\r\n", Writes);
+	IOSKBD_ReadChar();
+#endif
+	// Keep blank disks undiscoverable during formatting. ARC's boot-time
+	// MBR repair recognizes APM entry 2, so publish the APM last.
+	if (PublishLast) {
+		if (!ArcDiskFlush(Id)) return _EIO;
+		Status = WriteAt(Id, Vectors, 0, &Header, sizeof(Header));
+		if (ARC_FAIL(Status)) return Status;
+		return WriteAt(Id, Vectors, 1, Apm, sizeof(*Apm) * ARCPLAN_MAX_ENTRIES);
+	}
+	return _ESUCCESS;
+}
 
-			Count = 0;
-			Status = Vectors->Write(DeviceId, &Mbr, sizeof(Mbr), &Count);
-			if (ARC_SUCCESS(Status) && Count != sizeof(Mbr)) Status = _EIO;
-		}
-		if (ARC_FAIL(Status)) {
-			printf("Could not write Apple_Patches\r\n");
-			break;
-		}
-
-
-		// Seek to partition 6 (HFS boot partition)
-		SeekOffset = INT32_TO_LARGE_INTEGER(REPART_APM_PART6_START * REPART_SECTOR_SIZE);
-		Status = Vectors->Seek(DeviceId, &SeekOffset, SeekAbsolute);
-		if (ARC_FAIL(Status)) {
-			printf("Could not seek to boot partition\r\n");
-			break;
-		}
-		printf("Writing boot partition...\r\n");
-		// Everything has been read into place, write to disk.
-		Count = 0;
-		Status = Vectors->Write(DeviceId, pBootImg, lenBootImg, &Count);
-		if (ARC_FAIL(Status) || Count != lenBootImg) {
-			printf("Could not write boot partition\r\n");
-			if (ARC_SUCCESS(Status)) Status = _EIO;
-			break;
-		}
-
-		// Seek to partition 7 and format the ARC NV area
-		printf("Formatting ARC non-volatile storage...\r\n");
-		SeekOffset = INT32_TO_LARGE_INTEGER(REPART_APM_PART7_START * REPART_SECTOR_SIZE);
-		Status = Vectors->Seek(DeviceId, &SeekOffset, SeekAbsolute);
-		if (ARC_SUCCESS(Status)) {
-			// Write to disk
-			memset(&Mbr, 0, sizeof(Mbr));
-			for (ULONG Sector = 0; ARC_SUCCESS(Status) && Sector < 2; Sector++) {
-				Count = 0;
-				Status = Vectors->Write(DeviceId, &Mbr, sizeof(Mbr), &Count);
-				if (ARC_SUCCESS(Status) && Count != sizeof(Mbr)) Status = _EIO;
-			}
-		}
-		if (ARC_FAIL(Status)) {
-			printf("Could not format ARC non-volatile storage\r\n");
-			break;
-		}
-
-		// Seek to MBR partition 3 and write the empty FAT filesystem there
-		printf("Formatting FAT16 ARC system partition...\r\n");
-		static UCHAR s_Bpb32M[] = {
-			  0xEB, 0xFE, 0x90, 0x4D, 0x53, 0x44, 0x4F, 0x53, 0x35, 0x2E,
-			  0x30, 0x00, 0x02, 0x04, 0x01, 0x00, 0x02, 0x00, 0x02, 0x00,
-			  0x00, 0xF8, 0x40, 0x00, 0x20, 0x00, 0x40, 0x00, 0x00, 0x00,
-			  0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x80, 0x00, 0x29, 0x15,
-			  0x45, 0x14, 0x2B, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
-			  0x20, 0x20, 0x20, 0x20, 0x46, 0x41, 0x54, 0x31, 0x36, 0x20,
-			  0x20, 0x20
-		};
-		static UCHAR s_FatEmpty[] = { 0xF8, 0xFF, 0xFF, 0xFF };
-		_Static_assert(__builtin_offsetof(MBR_SECTOR, MbrCode) == 0);
-		memset(&Mbr, 0, sizeof(Mbr));
-		memcpy(Mbr.MbrCode, s_Bpb32M, sizeof(s_Bpb32M));
-		Mbr.ValidMbr = MBR_VALID_SIGNATURE;
-		// Copy the boot sector
-		memcpy(SysPartFatFs, &Mbr, sizeof(Mbr));
-		// Copy the two copies of the FAT
-		memset(&Mbr, 0, sizeof(Mbr));
-		memcpy(Mbr.MbrCode, s_FatEmpty, sizeof(s_FatEmpty));
-		memcpy(&SysPartFatFs[0x200], &Mbr, sizeof(Mbr));
-		memcpy(&SysPartFatFs[0x8200], &Mbr, sizeof(Mbr));
-
-
-		SeekOffset = INT32_TO_LARGE_INTEGER(ArcSystemPartitionSectorOffset);
-		SeekOffset.QuadPart *= REPART_SECTOR_SIZE;
-		Status = Vectors->Seek(DeviceId, &SeekOffset, SeekAbsolute);
-		if (ARC_SUCCESS(Status)) {
-			// Write to disk
-			Count = 0;
-			Status = Vectors->Write(DeviceId, SysPartFatFs, SIZE_OF_SYS_PART_FAT_FS, &Count);
-			if (ARC_SUCCESS(Status) && Count != SIZE_OF_SYS_PART_FAT_FS) Status = _EIO;
-		}
-		if (ARC_FAIL(Status)) {
-			printf("Could not format ARC system partition\r\n");
-			break;
-		}
-
-		// Seek to MBR partition 2 and write zeroes over its first sector (this is enough to ensure no existing FAT/NTFS partition is there, right?)
-		memset(&Mbr, 0, sizeof(Mbr));
-		ULONG PartitionBeingWiped = 0;
-		if (NtPartitionIsExtended) {
-			printf("Formatting NT OS partition as NTFS...\r\n");
-			// Format as NTFS!
-			Status = RpFormatNtfs(DeviceId, Vectors, REPART_MBR_PART2_START, NtPartMb, MbrSignature);
-		}
-		else {
-			printf("Ensuring user partitions are all considered unformatted...\r\n");
-			SeekOffset = INT32_TO_LARGE_INTEGER(REPART_MBR_PART2_START * REPART_SECTOR_SIZE);
-			Status = Vectors->Seek(DeviceId, &SeekOffset, SeekAbsolute);
-			if (ARC_SUCCESS(Status)) {
-				// Write to disk
-				Count = 0;
-				Status = Vectors->Write(DeviceId, &Mbr, sizeof(Mbr), &Count);
-				if (ARC_SUCCESS(Status) && Count != sizeof(Mbr)) Status = _EIO;
-			}
-		}
-		if (ARC_SUCCESS(Status)) {
-			if (NtPartitionIsExtended) printf("Ensuring Mac partitions are all considered unformatted...\r\n");
-			// For each user APM partition, erase the third sector and second from last sector
-			for (ULONG i = 0; i < CountMacParts; i++) {
-				PartitionBeingWiped++;
-				// third sector
-				int64_t SeekOffset64 = Apm[7 + i].SectorStart;
-				SeekOffset64 += 2;
-				SeekOffset64 *= REPART_SECTOR_SIZE;
-				SeekOffset = INT64_TO_LARGE_INTEGER(SeekOffset64);
-				Status = Vectors->Seek(DeviceId, &SeekOffset, SeekAbsolute);
-				if (ARC_FAIL(Status)) break;
-				Count = 0;
-				Status = Vectors->Write(DeviceId, &Mbr, sizeof(Mbr), &Count);
-				if (ARC_SUCCESS(Status) && Count != sizeof(Mbr)) Status = _EIO;
-				if (ARC_FAIL(Status)) break;
-
-				// second from last sector
-				SeekOffset64 = Apm[7 + i].SectorStart;
-				SeekOffset64 += Apm[7 + i].SectorCount - 2;
-				SeekOffset = INT64_TO_LARGE_INTEGER(SeekOffset64);
-				Status = Vectors->Seek(DeviceId, &SeekOffset, SeekAbsolute);
-				if (ARC_FAIL(Status)) break;
-				Count = 0;
-				Status = Vectors->Write(DeviceId, &Mbr, sizeof(Mbr), &Count);
-				if (ARC_SUCCESS(Status) && Count != sizeof(Mbr)) Status = _EIO;
-				if (ARC_FAIL(Status)) break;
-			}
-		}
-		if (ARC_FAIL(Status)) {
-			if (PartitionBeingWiped == 0) printf("Could not clear initial sectors of NT partition\r\n");
-			else printf("Could not clear initial sectors of Mac partition %d\r\n", PartitionBeingWiped);
-			break;
-		}
-
-		// Everything is done
-		printf("Successfully written partition tables and installed ARC firmware.\r\n");
-	} while (false);
-
-	free(SysPartFatFs);
+static ARC_STATUS ApplyLayout(ULONG Id, ULONG NtMib, const ARCPART_VOLUME* Volumes, ULONG Count,
+	const ARCPART_REQUEST* Review, bool* DataWritten, PARC_WRITE_ROUTINE_INTERNAL Write) {
+	*DataWritten = false;
+	PARC_FILE_TABLE Device = ArcIoGetFile(Id);
+	ULONG SectorSize;
+	FILE_INFORMATION Info;
+	if (!Device || Device->DeviceId != FILE_IS_RAW_DEVICE || !Device->GetSectorSize ||
+		ARC_FAIL(Device->GetSectorSize(Id, &SectorSize)) || SectorSize != REPART_SECTOR_SIZE ||
+		ARC_FAIL(Device->DeviceEntryTable->GetFileInformation(Id, &Info)) ||
+		Info.EndingAddress.QuadPart % REPART_SECTOR_SIZE) return _EBADF;
+	uint64_t Capacity = Info.EndingAddress.QuadPart / REPART_SECTOR_SIZE;
+	ARC_DISK_PLAN Plan;
+	bool Preserve = Review && Review->PreserveMac;
+	if (Review && Capacity != Review->CapacitySectors) return _EINVAL;
+	PAPM_SECTOR Apm = malloc(sizeof(*Apm) * ARCPLAN_MAX_ENTRIES);
+	if (!Apm) return _ENOMEM;
+	memset(Apm, 0, sizeof(*Apm) * ARCPLAN_MAX_ENTRIES);
+	DEVICE_VECTORS Vectors = *Device->DeviceEntryTable;
+	ARC_STATUS Status = _EINVAL;
+	PUCHAR Fat = NULL;
+	if (Preserve) {
+		// Take the raw records from the same fingerprinted read as the plan.
+		ULONG Bytes = 65 * REPART_SECTOR_SIZE, Done = 0;
+		PUCHAR Head = malloc(Bytes);
+		if (!Head) { Status = _ENOMEM; goto Cleanup; }
+		LARGE_INTEGER Zero = INT32_TO_LARGE_INTEGER(0);
+		bool Valid = ARC_SUCCESS(Vectors.Seek(Id, &Zero, SeekAbsolute)) &&
+			ARC_SUCCESS(Vectors.Read(Id, Head, Bytes, &Done)) && Done == Bytes &&
+			Crc32(Head, Bytes) == Review->Fingerprint && ArcFsPlanPreserve(Head, Review, &Plan, (PVOID)Apm);
+		free(Head);
+		if (!Valid) goto Cleanup;
+	} else if (!ArcPlanBuild(Capacity, NtMib, Volumes, Count, &Plan)) goto Cleanup;
+	if (Review && (Review->RangeCount != Plan.Count ||
+		memcmp(Review->Ranges, Plan.Apm, Plan.Count * sizeof(ARCPLAN_RANGE)))) goto Cleanup;
+	Status = ArcFsCheckPayloads(NtMib != 0, Plan.FirstDriver != 0);
+	if (ARC_FAIL(Status)) goto Cleanup;
+	if (NtMib) {
+		Fat = malloc(FAT_BYTES + s_WikiSize);
+		if (!Fat) { Status = _ENOMEM; goto Cleanup; }
+	}
+	if (Write) Vectors.Write = Write;
+	Status = WriteLayout(Id, &Vectors, &Plan, Capacity, NtMib, Volumes,
+		Count, Review ? Review->Path : NULL, Apm, Fat, Fat ? Fat + FAT_BYTES : NULL, DataWritten, Write != NULL, Preserve);
+Cleanup:
+	if (Fat) free(Fat);
 	free(Apm);
 	return Status;
+}
+
+ARC_STATUS ArcFsApplyLayout(ULONG Id, const ARCPART_REQUEST* Req, bool* DataWritten,
+	PARC_WRITE_ROUTINE_INTERNAL Write) {
+	return ApplyLayout(Id, Req->NtMib, Req->Volumes, Req->VolumeCount, Req, DataWritten, Write);
+}
+
+ARC_STATUS ArcFsRepartitionDisk(ULONG Id, ULONG NtMib, PULONG Sizes, ULONG Count, bool* DataWritten) {
+	if (!DataWritten) return _EINVAL;
+	*DataWritten = false;
+	if (!NtMib || (Count && !Sizes) || Count > ARCPLAN_MAX_MAC) return _EINVAL;
+	static ARCPART_VOLUME Volumes[ARCPLAN_MAX_MAC];
+	for (ULONG i = 0; i < Count; i++) {
+		snprintf(Volumes[i].Name, sizeof(Volumes[i].Name), "Mac Partition %02u", i);
+		Volumes[i].Mib = Sizes[i];
+		Volumes[i].Kind = ArcPartHfs;
+	}
+	return ApplyLayout(Id, NtMib, Volumes, Count, NULL, DataWritten, NULL);
 }
 
 /// <summary>

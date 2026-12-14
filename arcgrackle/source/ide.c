@@ -22,6 +22,7 @@
 
 #include "ide.h"
 #include "hdreg.h"
+#include "../../inc/ata_capacity.h"
 
 #define __be32_to_cpu(x) ((PU32BE)(ULONG)&(x))->v
 
@@ -270,36 +271,22 @@ ob_ide_select_drive(struct ide_drive *drive)
 }
 
 static void
-ob_ide_write_tasklet(struct ide_drive *drive, struct ata_command *cmd)
-{
-	ob_ide_pio_writeb(drive, IDEREG_FEATURE, cmd->task[1]);
-	ob_ide_pio_writeb(drive, IDEREG_NSECTOR, cmd->task[3]);
-	ob_ide_pio_writeb(drive, IDEREG_SECTOR, cmd->task[7]);
-	ob_ide_pio_writeb(drive, IDEREG_LCYL, cmd->task[8]);
-	ob_ide_pio_writeb(drive, IDEREG_HCYL, cmd->task[9]);
-
-	ob_ide_pio_writeb(drive, IDEREG_FEATURE, cmd->task[0]);
-	ob_ide_pio_writeb(drive, IDEREG_NSECTOR, cmd->task[2]);
-	ob_ide_pio_writeb(drive, IDEREG_SECTOR, cmd->task[4]);
-	ob_ide_pio_writeb(drive, IDEREG_LCYL, cmd->task[5]);
-	ob_ide_pio_writeb(drive, IDEREG_HCYL, cmd->task[6]);
-
-	if (drive->unit)
-		cmd->device_head |= IDEHEAD_DEV1;
-
-	ob_ide_pio_writeb(drive, IDEREG_CURRENT, cmd->device_head);
-
-	ob_ide_pio_writeb(drive, IDEREG_COMMAND, cmd->command);
-	ob_ide_400ns_delay(drive);
-}
-
-static void
 ob_ide_write_registers(struct ide_drive *drive, struct ata_command *cmd)
 {
 	/*
 	 * we are _always_ polled
 	 */
 	ob_ide_pio_writeb(drive, IDEREG_CONTROL, cmd->control | IDECON_NIEN);
+
+	// PIO uses the same task file on both MacIO controllers. Load the
+	// high bytes after drive selection, then issue the command only once.
+	if (cmd->command == WIN_READ_EXT || cmd->command == WIN_WRITE_EXT) {
+		ob_ide_pio_writeb(drive, IDEREG_FEATURE, 0);
+		ob_ide_pio_writeb(drive, IDEREG_NSECTOR, 0);
+		ob_ide_pio_writeb(drive, IDEREG_SECTOR, cmd->lba_high);
+		ob_ide_pio_writeb(drive, IDEREG_LCYL, 0);
+		ob_ide_pio_writeb(drive, IDEREG_HCYL, 0);
+	}
 
 	ob_ide_pio_writeb(drive, IDEREG_FEATURE, cmd->feature);
 	ob_ide_pio_writeb(drive, IDEREG_NSECTOR, cmd->nsector);
@@ -846,61 +833,33 @@ ob_ide_read_ata_chs(struct ide_drive *drive, unsigned long long block,
 	return ob_ide_pio_data_in(drive, cmd);
 }
 
+// ARC uses 32-bit LBAs and splits requests into at most 255 sectors.
 static int
-ob_ide_read_ata_lba28(struct ide_drive *drive, unsigned long long block,
-                      unsigned char *buf, unsigned int sectors)
+ob_ide_prepare_lba(struct ide_drive *drive, struct ata_command *cmd,
+                   ULONG block, unsigned char *buf, unsigned int sectors, bool write)
 {
-	struct ata_command *cmd = &drive->channel->ata_cmd;
+	bool ext = (unsigned long long)block + sectors > (1ULL << 28);
+	if (ext && drive->addressing != ide_lba48)
+		return 1;
 
 	memset(cmd, 0, sizeof(*cmd));
-
-	/*
-	 * fill in 28-bit lba command to read from disk at given location
-	 */
 	cmd->buffer = buf;
 	cmd->buflen = sectors * 512;
-
 	cmd->nsector = sectors;
 	cmd->sector = block;
-	cmd->lcyl = block >>= 8;
-	cmd->hcyl = block >>= 8;
-	cmd->device_head = ((block >> 8) & 0x0f);
-	cmd->device_head |= (1 << 6);
-
-	cmd->command = WIN_READ;
-
-	return ob_ide_pio_data_in(drive, cmd);
+	cmd->lcyl = block >> 8;
+	cmd->hcyl = block >> 16;
+	cmd->device_head = IDEHEAD_LBA;
+	if (ext) {
+		cmd->lba_high = block >> 24;
+		cmd->command = write ? WIN_WRITE_EXT : WIN_READ_EXT;
+	} else {
+		cmd->device_head |= block >> 24;
+		cmd->command = write ? WIN_WRITE : WIN_READ;
+	}
+	return 0;
 }
 
-static int
-ob_ide_read_ata_lba48(struct ide_drive *drive, unsigned long long block,
-                      unsigned char *buf, unsigned int sectors)
-{
-	struct ata_command *cmd = &drive->channel->ata_cmd;
-
-	memset(cmd, 0, sizeof(*cmd));
-
-	cmd->buffer = buf;
-	cmd->buflen = sectors * 512;
-
-	/*
-	 * we are using tasklet addressing here
-	 */
-	cmd->task[2] = sectors;
-	cmd->task[3] = sectors >> 8;
-	cmd->task[4] = block;
-	cmd->task[5] = block >>  8;
-	cmd->task[6] = block >> 16;
-	cmd->task[7] = block >> 24;
-	cmd->task[8] = (u64) block >> 32;
-	cmd->task[9] = (u64) block >> 40;
-
-	cmd->command = WIN_READ_EXT;
-
-	ob_ide_write_tasklet(drive, cmd);
-
-	return ob_ide_pio_data_in(drive, cmd);
-}
 /*
  * read 'sectors' sectors from ata device
  */
@@ -908,23 +867,15 @@ static int
 ob_ide_read_ata(struct ide_drive *drive, unsigned long long block,
                 unsigned char *buf, unsigned int sectors)
 {
-	unsigned long long end_block = block + sectors;
-	const int need_lba48 = (end_block > (1ULL << 28)) || (sectors > 255);
-
-	if (end_block > drive->sectors)
+	if (block + sectors > drive->sectors || sectors > 255)
 		return 1;
-	if (need_lba48 && drive->addressing != ide_lba48)
+	if (drive->addressing == ide_chs)
+		return ob_ide_read_ata_chs(drive, block, buf, sectors);
+
+	struct ata_command *cmd = &drive->channel->ata_cmd;
+	if (ob_ide_prepare_lba(drive, cmd, block, buf, sectors, false))
 		return 1;
-
-	/*
-	 * use lba48 if we have to, otherwise use the faster lba28
-	 */
-	if (need_lba48)
-		return ob_ide_read_ata_lba48(drive, block, buf, sectors);
-	else if (drive->addressing != ide_chs)
-		return ob_ide_read_ata_lba28(drive, block, buf, sectors);
-
-	return ob_ide_read_ata_chs(drive, block, buf, sectors);
+	return ob_ide_pio_data_in(drive, cmd);
 }
 
 static int
@@ -1004,61 +955,6 @@ ob_ide_write_ata_chs(struct ide_drive *drive, unsigned long long block,
 	return ob_ide_pio_data_out(drive, cmd);
 }
 
-static int
-ob_ide_write_ata_lba28(struct ide_drive *drive, unsigned long long block,
-                      unsigned char *buf, unsigned int sectors)
-{
-	struct ata_command *cmd = &drive->channel->ata_cmd;
-
-	memset(cmd, 0, sizeof(*cmd));
-
-	/*
-	 * fill in 28-bit lba command to read from disk at given location
-	 */
-	cmd->buffer = buf;
-	cmd->buflen = sectors * 512;
-
-	cmd->nsector = sectors;
-	cmd->sector = block;
-	cmd->lcyl = block >>= 8;
-	cmd->hcyl = block >>= 8;
-	cmd->device_head = ((block >> 8) & 0x0f);
-	cmd->device_head |= (1 << 6);
-
-	cmd->command = WIN_WRITE;
-
-	return ob_ide_pio_data_out(drive, cmd);
-}
-
-static int
-ob_ide_write_ata_lba48(struct ide_drive *drive, unsigned long long block,
-                      unsigned char *buf, unsigned int sectors)
-{
-	struct ata_command *cmd = &drive->channel->ata_cmd;
-
-	memset(cmd, 0, sizeof(*cmd));
-
-	cmd->buffer = buf;
-	cmd->buflen = sectors * 512;
-
-	/*
-	 * we are using tasklet addressing here
-	 */
-	cmd->task[2] = sectors;
-	cmd->task[3] = sectors >> 8;
-	cmd->task[4] = block;
-	cmd->task[5] = block >>  8;
-	cmd->task[6] = block >> 16;
-	cmd->task[7] = block >> 24;
-	cmd->task[8] = (u64) block >> 32;
-	cmd->task[9] = (u64) block >> 40;
-
-	cmd->command = WIN_WRITE_EXT;
-
-	ob_ide_write_tasklet(drive, cmd);
-
-	return ob_ide_pio_data_out(drive, cmd);
-}
 /*
  * write 'sectors' sectors to ata device
  */
@@ -1066,23 +962,15 @@ static int
 ob_ide_write_ata(struct ide_drive *drive, unsigned long long block,
                 unsigned char *buf, unsigned int sectors)
 {
-	unsigned long long end_block = block + sectors;
-	const int need_lba48 = (end_block > (1ULL << 28)) || (sectors > 255);
-
-	if (end_block > drive->sectors)
+	if (block + sectors > drive->sectors || sectors > 255)
 		return 1;
-	if (need_lba48 && drive->addressing != ide_lba48)
+	if (drive->addressing == ide_chs)
+		return ob_ide_write_ata_chs(drive, block, buf, sectors);
+
+	struct ata_command *cmd = &drive->channel->ata_cmd;
+	if (ob_ide_prepare_lba(drive, cmd, block, buf, sectors, true))
 		return 1;
-
-	/*
-	 * use lba48 if we have to, otherwise use the faster lba28
-	 */
-	if (need_lba48)
-		return ob_ide_write_ata_lba48(drive, block, buf, sectors);
-	else if (drive->addressing != ide_chs)
-		return ob_ide_write_ata_lba28(drive, block, buf, sectors);
-
-	return ob_ide_write_ata_chs(drive, block, buf, sectors);
+	return ob_ide_pio_data_out(drive, cmd);
 }
 
 static int
@@ -1184,15 +1072,12 @@ ob_ide_identify_drive(struct ide_drive *drive)
 		drive->bs = 512;
 		drive->max_sectors = 255;
 
-#ifdef CONFIG_IDE_LBA48
-		if ((id.command_set_2 & 0x0400) && (id.cfs_enable_2 & 0x0400)) {
-			drive->addressing = ide_lba48;
-			drive->max_sectors = 65535;
-		} else
-#endif
-		if (id.capability & 2)
-			drive->addressing = ide_lba28;
-		else {
+		if (id.capability & 2) {
+			drive->sectors = AtaCapacity(id.lba_capacity, id.command_set_2,
+			                             id.cfs_enable_2, id.lba_capacity_2);
+			if (!drive->sectors) return 1;
+			drive->addressing = drive->sectors > (1UL << 28) ? ide_lba48 : ide_lba28;
+		} else {
 			drive->addressing = ide_chs;
 		}
 

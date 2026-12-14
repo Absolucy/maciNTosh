@@ -1,4 +1,9 @@
 #pragma once
+#include "arcpartreq.h"
+
+enum { ARC_RECOVERY_BASE = 6144, ARC_RECOVERY_SECTORS = 2048 };
+bool ArcFsRecoveryMap(PVOID Buffer, ULONG Capacity);
+bool ArcFsCanReplace(PVOID Buffer, ULONG Capacity);
 
 enum {
 	REPART_SECTOR_SIZE = 0x200,
@@ -6,7 +11,7 @@ enum {
 	REPART_KB_SECTORS = 0x400 / REPART_SECTOR_SIZE,
 	REPART_MB_SECTORS = 0x100000 / REPART_SECTOR_SIZE,
 	REPART_U32_MAX_SECTORS_IN_MB = 0x1FFFFF,
-	REPART_MAX_NT_PART_IN_MB = 8063 - 33, // CHS limit - 32MB for ARC system partition - 1MB for initial partitions + partition table
+	REPART_MAX_NT_PART_IN_MB = ARCPLAN_MAX_NT_MIB, // CHS limit - 32MB for ARC system partition - 1MB for initial partitions + partition table
 
 	REPART_STAGE1_MAX = 16 * 1024,
 	REPART_STAGE2_MAX = (224 * 1024) - 0xA00,
@@ -16,10 +21,10 @@ enum {
 	REPART_MBR_PART1_SIZE = (0x100000 - 0x8000) / REPART_SECTOR_SIZE,
 	REPART_MBR_PART2_START = REPART_APM_SECTORS + REPART_MBR_PART1_SIZE,
 	REPART_MBR_PART3_SIZE = REPART_MB_SECTORS * 32,
-	REPART_MBR_CHS_LIMIT = 8 * 1024 * REPART_MB_SECTORS,
+	REPART_MBR_CHS_LIMIT = ARCPLAN_GUARD_LIMIT,
 
 	REPART_APM_MINIMUM_PARTITIONS = 8,
-	REPART_APM_MAXIMUM_PARTITIONS = 63,
+	REPART_APM_MAXIMUM_PARTITIONS = ARCPLAN_MAX_ENTRIES,
 
 	REPART_APM_PART1_START = 1,
 	REPART_APM_PART1_SIZE = REPART_APM_SECTORS - 1,
@@ -79,6 +84,11 @@ ULONG ArcFsMbrPartitionCount(PDEVICE_VECTORS DeviceVectors, ULONG DeviceId, ULON
 /// </summary>
 /// <returns>ARC status code.</returns>
 ARC_STATUS ArcFsRepartFilesOnDisk(void);
+ARC_STATUS ArcFsCheckPayloads(bool Hybrid, bool Drivers);
+
+bool ArcFsPlanPreserve(PVOID Buffer, const ARCPART_REQUEST* Request, ARC_DISK_PLAN* Plan, PVOID Out);
+ARC_STATUS ArcFsApplyLayout(ULONG DeviceId, const ARCPART_REQUEST* Request, bool* DataWritten,
+	PARC_WRITE_ROUTINE_INTERNAL Write);
 
 /// <summary>
 /// Repartitions a disk, writing APM and MBR partition tables for Mac and NT operating systems.
@@ -118,3 +128,8 @@ ARC_STATUS FsInitialiseForDevice(ULONG DeviceId);
 ARC_STATUS FsUnmountForDevice(ULONG DeviceId);
 
 void FsInitialiseTable(PARC_FILE_TABLE File);
+
+/// <summary>
+/// Standard CRC-32 (reflected 0xEDB88320, initial and final XOR 0xFFFFFFFF).
+/// </summary>
+unsigned int Crc32(PVOID Buffer, ULONG Length);

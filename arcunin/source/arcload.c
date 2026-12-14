@@ -386,18 +386,23 @@ static ARC_STATUS ArcLoadImpl(
         PIMAGE_DOS_HEADER DosHeader = (PIMAGE_DOS_HEADER)LocalPointer;
         bool IsFullPE = (DosHeader->e_magic == IMAGE_DOS_SIGNATURE);
         if (IsFullPE) {
-            // this is full PE
-            Status = _EBADF;
-            break;
-#if 0
-            if ((DosHeader->e_lfanew + sizeof(IMAGE_NT_HEADERS)) > Count.v) {
+            // Standard PE (lld-link output): NT headers sit after the DOS stub, inside what was read.
+            ULONG NtOffset = (ULONG)DosHeader->e_lfanew;
+            if (
+                NtOffset < sizeof(IMAGE_DOS_HEADER) || (NtOffset & 3) != 0 ||
+                NtOffset > Count.v - sizeof(IMAGE_NT_HEADERS)
+            ) {
                 printf("Bad PE\n");
                 Status = _EBADF;
                 break;
             }
-            NtHeaders = (PIMAGE_NT_HEADERS)(LocalPointer + DosHeader->e_lfanew);
+            PIMAGE_NT_HEADERS NtHeaders = (PIMAGE_NT_HEADERS)(LocalPointer + NtOffset);
+            if (NtHeaders->Signature != IMAGE_NT_SIGNATURE) {
+                printf("Bad PE\n");
+                Status = _EBADF;
+                break;
+            }
             FileHeader = &NtHeaders->FileHeader;
-#endif
         }
         if (
             // Don't accept any COFF that isn't for PPC(LE).
@@ -426,6 +431,11 @@ static ARC_STATUS ArcLoadImpl(
         USHORT NumberOfSections = FileHeader->NumberOfSections;
         PIMAGE_OPTIONAL_HEADER OptionalHeader = (PIMAGE_OPTIONAL_HEADER)&FileHeader[1];
         PIMAGE_SECTION_HEADER Sections = (PIMAGE_SECTION_HEADER)((size_t)OptionalHeader + FileHeader->SizeOfOptionalHeader);
+        if ((size_t)&Sections[NumberOfSections] > (size_t)LocalPointer + Count.v) {
+            printf("Section table past headers\n");
+            Status = _EBADF;
+            break;
+        }
 
         //if (HasPEOptionalHeader)
         {
@@ -501,7 +511,18 @@ static ARC_STATUS ArcLoadImpl(
 
         ULONG ImageBaseK0 = (ULONG)MEM_PHYSICAL_TO_K0(ImageBase);
         *LowAddress = ImageBaseK0;
-        *EntryAddress = ImageBaseK0 + OptionalHeader->AddressOfEntryPoint - OptionalHeader->BaseOfCode;
+        if (IsFullPE) {
+            // a standard PE entry is an RVA from the image base, and ArcInvoke reads a 2-word descriptor there
+            if (SizeOfImage < 2 * sizeof(ULONG) || OptionalHeader->AddressOfEntryPoint > SizeOfImage - 2 * sizeof(ULONG)) {
+                printf("Entry point outside image\n");
+                Status = _EBADF;
+                break;
+            }
+            *EntryAddress = ImageBaseK0 + OptionalHeader->AddressOfEntryPoint;
+        }
+        else {
+            *EntryAddress = ImageBaseK0 + OptionalHeader->AddressOfEntryPoint - OptionalHeader->BaseOfCode;
+        }
         if (ImageBasePage) *ImageBasePage = ImageBase >> PAGE_SHIFT;
         if (ImageSizePage) *ImageSizePage = (SizeOfImage + PAGE_SIZE - 1) >> PAGE_SHIFT;
 
@@ -544,6 +565,17 @@ static ARC_STATUS ArcLoadImpl(
                 }
             }
 
+            ULONG VirtualSize = Sections[i].Misc.VirtualSize;
+            if (IsFullPE) {
+                // raw data is rounded to file alignment and can exceed VirtualSize; both must stay inside the image
+                ULONG Extent = Sections[i].SizeOfRawData > VirtualSize ? Sections[i].SizeOfRawData : VirtualSize;
+                if (Sections[i].VirtualAddress > SizeOfImage || Extent > SizeOfImage - Sections[i].VirtualAddress) {
+                    printf("Section %d outside image\n", i);
+                    Status = _EBADF;
+                    break;
+                }
+            }
+
             // If needed, read this section into memory
             bool IncreaseOffset = false;
             if ((Flags & SECTION_REQUIRES_LOAD) != 0) {
@@ -566,6 +598,11 @@ static ARC_STATUS ArcLoadImpl(
 
             if (IncreaseOffset) {
                 SectionOffset += Sections[i].SizeOfRawData;
+            }
+
+            // lld folds .bss into the tail of .data with no raw bytes behind it
+            if (IsFullPE && VirtualSize > Sections[i].SizeOfRawData) {
+                memset((PVOID)(SectionBase + Sections[i].SizeOfRawData), 0, VirtualSize - Sections[i].SizeOfRawData);
             }
         }
         if (ARC_FAIL(Status)) break;
@@ -795,7 +832,9 @@ static ARC_STATUS ArcExecute(
 #endif
 
         Status = Api->InvokeRoutine(EntryPoint, BaseAddress, SavedArgs.Argc, (PCHAR*) SavedArgs.Argv, (PCHAR*) SavedArgs.Envp);
-        if (ARC_SUCCESS(Status)) UsedChunk->MemoryType = MemoryLoadedProgram;
+        // The program returned, so nothing lives in its image any more.
+        // Keeping it LoadedProgram made a second launch of the same image fail to find a free chunk.
+        UsedChunk->MemoryType = MemoryFree;
         return Status;
     }
 

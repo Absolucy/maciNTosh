@@ -4,7 +4,7 @@ THIS_MAKEFILE     := $(abspath $(lastword $(MAKEFILE_LIST)))
 CURRENT_DIRECTORY := $(abspath $(dir $(THIS_MAKEFILE)))
 
 ENTII_DIR ?= /home/lucy/Code/sources/misc/entii-for-workcubes
-LLVM_BIN  ?= /home/lucy/Code/compiler-stuff/llvm-project/build/bin
+LLVM_BIN  ?= /opt/llvm-ppc-nt/bin
 
 TARGET  := halunin
 BUILD   := build

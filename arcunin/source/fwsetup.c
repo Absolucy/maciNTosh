@@ -12,10 +12,12 @@
 #include "arctime.h"
 #include "arcconsole.h"
 #include "arcfs.h"
+#include "arcpart.h"
 #include "getstr.h"
 
 enum {
 	SETUP_MENU_CHOICE_SYSPART,
+	SETUP_MENU_CHOICE_EDITOR,
 	SETUP_MENU_CHOICE_UPDATE,
 	SETUP_MENU_CHOICE_EJECTODD,
 	SETUP_MENU_CHOICE_NOMBRBOOT,
@@ -299,6 +301,11 @@ static void ArcFwPartitionerSelected(ULONG Hd) {
 		}
 
 		if (DefaultChoice != PARTITION_MENU_CHOICE_CREATE) continue; // ???
+		if (CountMacPartitions >= ARCPLAN_MAX_MAC) {
+			printf("Partition map full. Press any key to continue.\r\n");
+			IOSKBD_ReadChar();
+			continue;
+		}
 
 		printf("Total disk space on hd%02d: %dMB\r\n", Hd, DiskSizeMb);
 		printf("Remaining disk space on hd%02d: %dMB\r\n", Hd, RemainingDiskSize);
@@ -619,6 +626,7 @@ void ArcFwSetup(void) {
 		// Initialise the menu.
 		PCHAR MenuChoices[SETUP_MENU_CHOICES_COUNT] = {
 			"Repartition disk for NT installation",
+			"Partition editor",
 			"Update boot partition on disk",
 			"Eject optical drive",
 			"Reboot to OSX install or OS8/OS9",
@@ -707,6 +715,11 @@ void ArcFwSetup(void) {
 		if (DefaultChoice == SETUP_MENU_CHOICE_EJECTODD) {
 			ArcFwEjectOpticalDrive();
 			return;
+		}
+
+		if (DefaultChoice == SETUP_MENU_CHOICE_EDITOR) {
+			ArcPartRunEditor();
+			continue;
 		}
 
 		if (DefaultChoice == SETUP_MENU_CHOICE_NOMBRBOOT) {

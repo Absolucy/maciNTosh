@@ -1,0 +1,8 @@
+[target.powerpcle-pc-windows-msvc]
+rustflags = [
+	"-C", "link-arg=/NODEFAULTLIB",
+	"-C", "link-arg=/SUBSYSTEM:NATIVE",
+	"-C", "link-arg=/ENTRY:arcpart_main",
+	# 16 MiB: clear of SETUPLDR at 6 MiB and the stage 1 payloads below 8 MiB
+	"-C", "link-arg=/BASE:0x81000000",
+]

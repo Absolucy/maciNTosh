@@ -1,0 +1,279 @@
+# Expected ARC hybrid layouts, derived by hand from ArcFsRepartitionDisk
+# (arcunin/source/arcfs.c) with the plan's corrected Apple_Free rule: the
+# free entry is listed whenever the tail after the last volume is nonempty,
+# even with no Mac volumes. Both calculators read this file: the Rust one in
+# disk/tests/plan.rs and ARC's C one through tools/plan_test.c.
+#
+#   case <name>
+#   disk <sectors>   nt <MiB>   mac <MiB> ... (none for no Mac volumes)
+#   reject                       layout must be refused
+#   count <n>                    number of APM entries
+#   range <index> <start> <count>
+#   end
+#
+# Fixed entries 0-5 are the same everywhere: 1/63 64/1 65/128 193/128
+# 321/512 833/512. Entry 6 runs from 1345 to ARC System, which starts at
+# 2048 + NT MiB * 2048 and is 65536 sectors.
+
+case reference-2gib-exact-fit
+disk 4194304
+nt 2015
+mac
+count 8
+range 0 1 63
+range 1 64 1
+range 2 65 128
+range 3 193 128
+range 4 321 512
+range 5 833 512
+range 6 1345 4127423
+range 7 4128768 65536
+end
+
+# the old writer listed this free tail past a declared count of 8
+case nt-only-with-free-tail
+disk 8388608
+nt 2015
+mac
+count 9
+range 6 1345 4127423
+range 7 4128768 65536
+range 8 4194304 4194304
+end
+
+# same numbers as the 2026-12-13 trace: cleanup should hit 4263938 and 5312510
+case ntfs-2049-one-mac
+disk 8388608
+nt 2049
+mac 512
+count 10
+range 6 1345 4197055
+range 7 4198400 65536
+range 8 4263936 1048576
+range 9 5312512 3076096
+end
+
+case exact-fit-loses-four-sectors
+disk 6291456
+nt 2015
+mac 1024
+count 10
+range 8 4194304 2097148
+range 9 6291452 4
+end
+
+case fat-limit-2048
+disk 8388608
+nt 2048
+mac
+count 9
+range 6 1345 4195007
+range 7 4196352 65536
+range 8 4261888 4126720
+end
+
+case nt-8030-max
+disk 33554432
+nt 8030
+mac
+count 9
+range 6 1345 16446143
+range 7 16447488 65536
+range 8 16513024 17041408
+end
+
+case nt-8031-rejected
+disk 33554432
+nt 8031
+mac
+reject
+end
+
+# 1 + 32 + 2016 MiB does not fit in 2048 MiB
+case too-big-for-disk
+disk 4194304
+nt 2016
+mac
+reject
+end
+
+# partial MiB at the end of the disk is never used
+case odd-capacity-rounds-down
+disk 4195000
+nt 2015
+mac
+count 8
+range 7 4128768 65536
+end
+
+# 8 fixed + 54 Mac + Apple_Free = 63 entries, the most the map holds
+case fifty-four-mac-volumes
+disk 204800
+nt 1
+mac 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1
+count 63
+range 6 1345 2751
+range 7 4096 65536
+range 8 69632 2048
+range 61 178176 2048
+range 62 180224 24576
+end
+
+case fifty-five-mac-volumes-rejected
+disk 204800
+nt 1
+mac 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1
+reject
+end
+
+case zero-nt-rejected
+disk 4194304
+nt 0
+mac
+reject
+end
+
+case zero-mac-volume-rejected
+disk 8388608
+nt 2015
+mac 512 0
+reject
+end
+
+# APM sector fields are 32 bits; a 2 TiB disk ends past them
+case too-many-sectors-rejected
+disk 4294969344
+nt 2015
+mac
+reject
+end
+
+# tools/smoke_planner.py: 1.1 GiB rounds to 1126 MiB, then Mac OS 9
+# and Shared data with the disabled Mac OS X preset skipped.
+case planner-review
+disk 4194304
+nt 1126
+mac 512 377
+count 11
+range 6 1345 2306751
+range 7 2308096 65536
+range 8 2373632 1048576
+range 9 3422208 772092
+range 10 4194300 4
+end
+
+# smoke_planner.py --presets: OS X, Linux bootstrap/root/swap, OpenBSD.
+case mixed-presets
+disk 4194304
+nt 128
+mac 128 1 256 1024 478
+count 14
+range 6 1345 262847
+range 7 264192 65536
+range 8 329728 262144
+range 9 591872 2048
+range 10 593920 524288
+range 11 1118208 2097152
+range 12 3215360 978940
+range 13 4194300 4
+end
+
+# In place of nt, plain 1 reserves classic ATA drivers and patches.
+# plain 0 only reserves the driver descriptor and map.
+case plain-mac-os-x
+disk 4194304
+plain 0
+mac 2047
+count 3
+range 0 1 63
+range 1 64 4192256
+range 2 4192320 1984
+end
+
+case plain-classic-linux-openbsd
+disk 4194304
+plain 1
+mac 128 1 256 1024 638
+count 10
+range 0 1 63
+range 1 64 128
+range 2 192 128
+range 3 320 512
+range 4 832 262144
+range 5 262976 2048
+range 6 265024 524288
+range 7 789312 2097152
+range 8 2886464 1306624
+range 9 4193088 1216
+end
+
+case plain-linux-exact-fit
+disk 4196416
+plain 0
+mac 1 1024 1024
+count 4
+range 1 64 2048
+range 2 2112 2097152
+range 3 2099264 2097152
+end
+
+case plain-one-sector-short
+disk 4196415
+plain 0
+mac 1 1024 1024
+reject
+end
+
+case plain-drivers-do-not-fit
+disk 2112
+plain 1
+mac 1
+reject
+end
+
+case plain-overflow
+disk 4294967296
+plain 0
+mac 1
+reject
+end
+
+# Keep guard and system distinct even when a user partition
+# spans the 8 GiB boundary. The final four sectors remain listed.
+case high-offset-exact
+disk 18874368
+nt 8030
+mac 128 128 897
+count 12
+range 7 16447488 65536
+range 8 16513024 262144
+range 9 16775168 262144
+range 10 17037312 1837052
+range 11 18874364 4
+end
+
+case hybrid-size-sum-overflow
+disk 4294967295
+nt 8030
+mac 2097151 2097151
+reject
+end
+
+case plain-one-sector-free
+disk 2113
+plain 0
+mac 1
+count 3
+range 1 64 2048
+range 2 2112 1
+end
+
+# A 128 GiB Mac volume starts after NT and ARC System on a 160 GiB drive.
+case hybrid-cross-lba28
+disk 335544320
+nt 3072
+mac 131072
+count 10
+range 8 6359040 268435456
+range 9 274794496 60749824
+end

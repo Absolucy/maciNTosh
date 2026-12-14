@@ -1936,7 +1936,7 @@ static ARC_STATUS ArcFsRepartitionDiskNewWorld(ULONG DeviceId, const char* Sourc
 			for (ULONG i = 0; i < CountMacParts; i++) {
 				PartitionBeingWiped++;
 				// third sector
-				int64_t SeekOffset64 = Apm[7 + i].SectorStart;
+				int64_t SeekOffset64 = Apm[REPART_APM_MINIMUM_PARTITIONS + i].SectorStart;
 				SeekOffset64 += 2;
 				SeekOffset64 *= REPART_SECTOR_SIZE;
 				SeekOffset = INT64_TO_LARGE_INTEGER(SeekOffset64);
@@ -1948,8 +1948,9 @@ static ARC_STATUS ArcFsRepartitionDiskNewWorld(ULONG DeviceId, const char* Sourc
 				if (ARC_FAIL(Status)) break;
 
 				// second from last sector
-				SeekOffset64 = Apm[7 + i].SectorStart;
-				SeekOffset64 += Apm[7 + i].SectorCount - 2;
+				SeekOffset64 = Apm[REPART_APM_MINIMUM_PARTITIONS + i].SectorStart;
+				SeekOffset64 += Apm[REPART_APM_MINIMUM_PARTITIONS + i].SectorCount - 2;
+				SeekOffset64 *= REPART_SECTOR_SIZE;
 				SeekOffset = INT64_TO_LARGE_INTEGER(SeekOffset64);
 				Status = Vectors->Seek(DeviceId, &SeekOffset, SeekAbsolute);
 				if (ARC_FAIL(Status)) break;
@@ -2792,7 +2793,7 @@ static ARC_STATUS ArcFsRepartitionDiskOldWorld(ULONG DeviceId, const char* Sourc
 			for (ULONG i = 0; i < CountMacParts; i++) {
 				PartitionBeingWiped++;
 				// third sector
-				int64_t SeekOffset64 = Apm[10 + i].SectorStart;
+				int64_t SeekOffset64 = Apm[REPART_OWR_APM_MINIMUM_PARTITIONS + i].SectorStart;
 				SeekOffset64 += 2;
 				SeekOffset64 *= REPART_SECTOR_SIZE;
 				SeekOffset = INT64_TO_LARGE_INTEGER(SeekOffset64);
@@ -2804,8 +2805,9 @@ static ARC_STATUS ArcFsRepartitionDiskOldWorld(ULONG DeviceId, const char* Sourc
 				if (ARC_FAIL(Status)) break;
 
 				// second from last sector
-				SeekOffset64 = Apm[10 + i].SectorStart;
-				SeekOffset64 += Apm[10 + i].SectorCount - 2;
+				SeekOffset64 = Apm[REPART_OWR_APM_MINIMUM_PARTITIONS + i].SectorStart;
+				SeekOffset64 += Apm[REPART_OWR_APM_MINIMUM_PARTITIONS + i].SectorCount - 2;
+				SeekOffset64 *= REPART_SECTOR_SIZE;
 				SeekOffset = INT64_TO_LARGE_INTEGER(SeekOffset64);
 				Status = Vectors->Seek(DeviceId, &SeekOffset, SeekAbsolute);
 				if (ARC_FAIL(Status)) break;

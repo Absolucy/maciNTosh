@@ -750,9 +750,23 @@ static ARC_STATUS RdGetFileInformation(ULONG FileId, PFILE_INFORMATION FileInfo)
     return _ESUCCESS;
 }
 
+static ARC_STATUS RdGetSectorSize(ULONG FileId, PULONG SectorSize) {
+    *SectorSize = 512;
+    return _ESUCCESS;
+}
+
+static ARC_STATUS RdOpen(PCHAR OpenPath, OPEN_MODE OpenMode, PULONG FileId) {
+    // the filesystem layer only mounts devices that report a sector size,
+    // and ARC programs (arcpart.exe) get loaded from the FAT inside drivers.img
+    PARC_FILE_TABLE FileEntry = ArcIoGetFileForOpen(*FileId);
+    if (FileEntry == NULL) return _EBADF;
+    FileEntry->GetSectorSize = RdGetSectorSize;
+    return _ESUCCESS;
+}
+
 // Ramdisk device vectors.
 static const DEVICE_VECTORS s_RdVectors = {
-    .Open = StubOpen,
+    .Open = RdOpen,
     .Close = StubClose,
     .Mount = StubMount,
     .Read = RdRead,

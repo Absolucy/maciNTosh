@@ -17,6 +17,7 @@
 #include "usbmsc.h"
 #include "usbdisk.h"
 #include "ide.h"
+#include "arcdisk.h"
 
 // ARC firmware support for disks:
 // USB mass storage, and IDE
@@ -731,6 +732,26 @@ static ARC_STATUS IdeGetFileInformation(ULONG FileId, PFILE_INFORMATION FileInfo
 	return _ESUCCESS;
 }
 
+bool ArcDiskIdentify(ULONG Id, ARC_DISK_IDENTITY* Identity) {
+	PARC_FILE_TABLE File = ArcIoGetFile(Id);
+	if (!File || File->DeviceEntryTable->GetReadStatus != IdeGetReadStatus) return false;
+	PIDE_DRIVE Drive = File->u.DiskContext.IdeDrive;
+	if (!Drive || !ob_ide_verify(Drive)) return false;
+	memcpy(Identity->Model, Drive->model, sizeof(Identity->Model));
+	memcpy(Identity->Serial, Drive->serial, sizeof(Identity->Serial));
+	return true;
+}
+
+bool ArcDiskFlush(ULONG Id) {
+	PARC_FILE_TABLE File = ArcIoGetFile(Id);
+	if (!File) return false;
+	if (File->DeviceEntryTable->GetReadStatus == IdeGetReadStatus)
+		return ob_ide_flush(File->u.DiskContext.IdeDrive);
+	if (File->DeviceEntryTable->GetReadStatus != UsbDiskGetReadStatus) return false;
+	PUSB_DEVICE_MOUNT_ENTRY Entry = File->u.DiskContext.DeviceMount;
+	return Entry && !usb_msc_sync(Entry->Mount);
+}
+
 ARC_STATUS ArcDiskTryEject(ULONG FileId) {
 	PARC_FILE_TABLE FileEntry = ArcIoGetFile(FileId);
 	if (FileEntry == NULL) return _EBADF;
@@ -842,7 +863,10 @@ void ArcDiskInit() {
 		for (ULONG DiskNumber = 0; DiskNumber < sizeof(IdeChannel->drives) / sizeof(IdeChannel->drives[0]); DiskNumber++) {
 			const IDE_DRIVE* IdeDrive = (const IDE_DRIVE*)&IdeChannel->drives[DiskNumber];
 			if (!IdeDrive->present) continue;
-			if (IdeIndex > sizeof(s_IdeTable) / sizeof(s_IdeTable[0])) break;
+			// ATAPI direct-access devices (including the internal Zip) do not
+			// implement our fixed ATA disk or optical media paths.
+			if (IdeDrive->type == ide_type_atapi && IdeDrive->media != ide_media_cdrom) continue;
+			if (IdeIndex >= sizeof(s_IdeTable) / sizeof(s_IdeTable[0])) break;
 
 			s_IdeTable[IdeIndex].Present = true;
 			s_IdeTable[IdeIndex].Channel = ChannelNumber;

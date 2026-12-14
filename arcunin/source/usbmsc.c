@@ -172,7 +172,7 @@ wrap_cbw (cbw_t *cbw, int datalen, cbw_direction dir, const u8 *cmd,
 
 	cbw->dCBWDataTransferLength = datalen;
 	cbw->bmCBWFlags = dir;
-	memcpy (cbw->CBWCB, cmd, sizeof (cbw->CBWCB));
+	memcpy (cbw->CBWCB, cmd, cmdlen);
 	cbw->bCBWCBLength = cmdlen;
 }
 
@@ -231,13 +231,13 @@ execute_command (usbdev_t *dev, cbw_direction dir, const u8 *cb, int cblen,
 		// return success, regardless of message
 		return 0;
 	}
-	if (csw.dCSWSignature != csw_signature || csw.bCSWStatus == 2) {
+	if (csw.dCSWSignature != csw_signature || csw.dCSWTag != cbw.dCBWTag || csw.bCSWStatus == 2) {
 		// invalid CSW or phase error, reset transport
 		reset_transport (dev);
 		return 1;
 	}
 	if (csw.bCSWStatus == 0) {
-		// no error, exit
+		if ((cb[0] == 0x28 || cb[0] == 0x2a || cb[0] == 0x25) && csw.dCSWDataResidue) return 1;
 		return 0;
 	}
 	// error "check condition" or reserved error (avoid infinite recursion if REQUEST_SENSE itself failed)
@@ -332,6 +332,11 @@ request_sense (usbdev_t *dev)
 
 	return execute_command (dev, cbw_direction_data_in, (u8 *) &cb,
 				sizeof (cb), buf, sizeof (buf));
+}
+
+int usb_msc_sync(usbdev_t *dev) {
+	cmdblock_t cb = { .command = 0x35 }; // SYNCHRONIZE CACHE (10)
+	return execute_command(dev, cbw_direction_data_out, (u8 *)&cb, sizeof(cb), NULL, 0);
 }
 
 static int

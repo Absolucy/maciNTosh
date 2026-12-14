@@ -7,6 +7,7 @@
 #include "hwdesc.h"
 #include "arcconfig.h"
 #include "arcdisk.h"
+#include "arcpart.h"
 #include "arcload.h"
 #include "arcio.h"
 #include "arcenv.h"
@@ -781,6 +782,7 @@ void ARC_NORETURN FwMain(PHW_DESCRIPTION Desc) {
 	setup_timers(Desc->DecrementerFrequency);
 	// PXI.
 	printf("Init pxi...\r\n");
+	ArcPartInit(Desc->MrFlags);
 	PxiInit(PciPhysToVirt(Desc->MacIoStart + 0x16000), (Desc->MrFlags & MRF_IN_EMULATOR) != 0);
 	// ADB.
 	if ((Desc->MrFlags & MRF_NO_ADB) == 0) {

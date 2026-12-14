@@ -35,7 +35,8 @@ NT HAL and drivers have no source present for now.
 	* ADB keyboard
 * Flat 32bpp video framebuffer, set up by the loader. Both ATI and nVidia hardware is supported, although some nVidia GPUs do not currently work.
 * Mac I/O internal IDE controllers, forked from OpenBIOS (**there are no drivers for PCI IDE controllers!**)
-** The ATA-6 controllers used on some later Mac99 systems (Intrepid, U2) are supported. Please note LBA48 is not yet supported.
+	* Includes the ATA-6 controllers used on some later Mac99 systems (Intrepid, U2).
+	* ARC uses LBA48 for transfers past 128 GiB on capable IDE drives. The disk must fit in 4,294,967,295 sectors (just under 2 TiB at 512 bytes per sector). The NT boot partition still has its own 8030 MiB limit. Check that the installed OS and its disk driver support high sectors before using them.
 * On pre-Mac99 systems, MESH SCSI controller.
 * USB OHCI forked from OpenBIOS (**on pre-Mac99 systems, broken, nonworking, and initialisation code commented out**)
 

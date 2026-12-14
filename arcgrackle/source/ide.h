@@ -97,7 +97,7 @@ enum {
 };
 
 /*
- * simple ata command that works for everything (except 48-bit lba commands)
+ * ATA command for ARC block transfers
  */
 struct ata_command {
         unsigned char *buffer;
@@ -116,10 +116,7 @@ struct ata_command {
 	unsigned char command;
 	unsigned char control;
 
-	/*
-	 * or tasklet, just for lba48 for now (above could be scrapped)
-	 */
-	unsigned char task[10];
+	unsigned char lba_high; /* bits 24-31 for EXT commands */
 
 	/*
 	 * output
@@ -216,7 +213,7 @@ enum {
 PIDE_DRIVE ob_ide_open(int channel, int unit);
 
 /*
- * 255 sectors for ata lba28, 65535 for lba48, and 31 sectors for atapi
+ * 255 sectors for ATA (including LBA48), 31 for ATAPI
  */
 static ARC_FORCEINLINE ULONG ob_ide_max_transfer(PIDE_DRIVE drive)
 {
