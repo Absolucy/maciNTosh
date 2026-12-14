@@ -182,3 +182,8 @@ VOID UsbDetachDevice(POHCI_CONTROLLER Hc, UCHAR DevAddr);
 VOID UsbPollHubs(POHCI_CONTROLLER Hc);
 VOID UsbRecoverStalledEndpoints(POHCI_CONTROLLER Hc);
 VOID UsbSetAllKeyboardLeds(POHCI_CONTROLLER Hc, UCHAR LedMask);
+
+VOID UsbTreeInit(PDRIVER_OBJECT driver);
+VOID UsbTreeStop(VOID);
+VOID UsbPublishTree(POHCI_CONTROLLER controllers, ULONG count);
+BOOLEAN UsbTreeQuery(PDEVICE_OBJECT object, PIRP irp);

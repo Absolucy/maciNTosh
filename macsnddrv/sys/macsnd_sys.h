@@ -38,6 +38,7 @@ typedef struct _MACSND_DEVEXT {
     ULONG               ControlReg;     // Cached AWACS_REG_CONTROL base bits
     ULONG               CodecReg[8];    // Cached codec regs 0..7
     BOOLEAN             HeadphonePlugged;
+    ULONG               OutputRoute;
 
     // Mixer state.
     ULONG               MasterVolLeft;  // 0..65535

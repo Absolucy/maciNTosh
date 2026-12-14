@@ -332,7 +332,9 @@ VOID MacSndHwApplyMixer(PMACSND_DEVEXT Dev) {
 
     r1 |= (AWACS_R1_MUTE_HEADPHONE | AWACS_R1_MUTE_SPEAKER);
     if (!muted) {
-        if (Dev->HeadphonePlugged) {
+        if (Dev->OutputRoute == MACSND_SPEAKER) {
+            r1 &= ~AWACS_R1_MUTE_SPEAKER;
+        } else if (Dev->OutputRoute == MACSND_HEADPHONE || Dev->HeadphonePlugged) {
             r1 &= ~AWACS_R1_MUTE_HEADPHONE;
         } else {
             // Nothing in rear jack: unmute internal speaker (and leave Route A unmuted).

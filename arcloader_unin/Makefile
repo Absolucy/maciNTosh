@@ -51,6 +51,7 @@ $(TARGET): $(OBJS)
 	@$(CC) $(LDFLAGS) $(OBJS) $(LIBS) -o $@
 	@cp $(TARGET) $(TARGET:%.elf=%_unstripped.elf)
 	@$(STRIP) $(TARGET)
+	@test "$$(wc -c < $@)" -le 16384 || { echo "stage1 exceeds the 16 KB boot.img slot"; rm -f $@; exit 1; }
 
 ifneq ($(LDSCRIPT),)
 $(TARGET): $(LDSCRIPT)

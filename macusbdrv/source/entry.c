@@ -61,6 +61,7 @@ static NTSTATUS MacUsbWrite(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
 }
 
 static NTSTATUS MacUsbDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+    if (UsbTreeQuery(DeviceObject, Irp)) return STATUS_SUCCESS;
     if (DeviceObject == RamdiskDeviceObject) {
         return RamdiskIoctl(DeviceObject, Irp);
     }
@@ -105,6 +106,7 @@ static VOID MacUsbPollThread(PVOID Context) {
                 UsbPollHubs(hc);
             }
         }
+        if (tick % 100u == 0) UsbPublishTree(g_Controllers, g_ControllerCount);
         tick++;
         OhciSleepMs(5);
     }
@@ -124,6 +126,7 @@ static VOID MacUsbUnload(PDRIVER_OBJECT DriverObject) {
         g_PollThreadObject = NULL;
     }
 
+    UsbTreeStop();
     UsbMsShutdown();
     for (i = 0; i < g_ControllerCount; i++) {
         OhciShutdownController(&g_Controllers[i]);
@@ -194,6 +197,9 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
 
     OhciBootLog("[macusb] init done\r\n");
     OhciSetBootLog(FALSE);
+
+    UsbTreeInit(DriverObject);
+    UsbPublishTree(g_Controllers, g_ControllerCount);
 
     status = PsCreateSystemThread(
         &threadHandle,

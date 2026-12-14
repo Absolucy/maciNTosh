@@ -27,7 +27,7 @@ The following systems are theoretically supported, but currently not practically
 
 There may be issues on your hardware.
 
-NT HAL and drivers have no source present for now.
+See [Macintosh Properties](macpanel/README.md) for the NT 4.0 PowerPC Control Panel applet, its companion driver and the Mac99 firmware and driver updates.
 
 ## Drivers present in ARC firmware
 

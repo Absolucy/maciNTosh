@@ -42,6 +42,33 @@ static ULONG s_MrpFlags = 0;
 
 //FILE* stdout = NULL;
 
+static void ReadString(OFHANDLE Node, const char *Key, char *Value, ULONG Capacity) {
+	ULONG Length = Capacity;
+	if (!Node || ARC_FAIL(OfGetProperty(Node, Key, Value, &Length)) || Length >= Capacity)
+		Value[0] = 0;
+	else Value[Length] = 0;
+}
+
+// Only advertise known thermostats on the direct Mac-IO Keywest channel.
+static ULONG FindThermostat(void) {
+	OFHANDLE Bus = OfFindDevice("mac-io/i2c");
+	ULONG Base, Step = 16;
+	if (!Bus || ARC_FAIL(OfGetPropInt(Bus, "AAPL,address", &Base)) ||
+	    Base != s_MacIoStart + 0x18000) return 0;
+	OfGetPropInt(Bus, "AAPL,address-step", &Step);
+	if (Step != 16) return 0;
+	for (OFHANDLE Node = OfChild(Bus); Node; Node = OfPeer(Node)) {
+		char Type[32];
+		ULONG Address;
+		ReadString(Node, "compatible", Type, sizeof(Type));
+		if (strcmp(Type, "adt7460") && strcmp(Type, "adt7467")) continue;
+		if (ARC_SUCCESS(OfGetPropInt(Node, "reg", &Address)) &&
+		    (Address == 0x58 || Address == 0x5a || Address == 0x5c))
+			return Base | Address;
+	}
+	return 0;
+}
+
 static bool InitStdout(void) {
 	OFHANDLE Handle = OfGetChosen();
 	return ARC_SUCCESS(OfGetPropInt(Handle, "stdout", &s_stdout));
@@ -1570,6 +1597,31 @@ int _start(int argc, char** argv, tfpOpenFirmwareCall of) {
 			return -10;
 		}
 		Desc->DecrementerFrequency = DecrementerFrequency;
+
+		MAC_BOOT *Mac = &Desc->Mac;
+		memset(Mac, 0, sizeof(*Mac));
+		Mac->Magic = MAC_BOOT_MAGIC;
+		OfGetPropInt(Cpu, "clock-frequency", &Mac->Clock);
+		OfGetPropInt(Cpu, "i-cache-size", &Mac->ICache);
+		OfGetPropInt(Cpu, "d-cache-size", &Mac->DCache);
+		OFHANDLE Cache = OfChild(Cpu);
+		if (Cache != OFNULL) OfGetPropInt(Cache, "cache-size", &Mac->L2);
+		OFHANDLE Options = OfFindDevice("/options");
+		OFHANDLE Root = OfFindDevice("/");
+		Mac->Sensor = FindThermostat();
+#define READ_STRING(Node, Key, Field) ReadString(Node, Key, Mac->Field, sizeof(Mac->Field))
+		READ_STRING(Root, "model", Model);
+		READ_STRING(Options, "boot-device", BootDevice);
+		READ_STRING(Options, "boot-file", BootFile);
+		READ_STRING(Options, "auto-boot?", AutoBoot);
+		READ_STRING(Options, "input-device", Input);
+		READ_STRING(Options, "output-device", Output);
+#undef READ_STRING
+		// MsrLeMunge32 handles word order. Reverse bytes inside the string words.
+		for (ULONG i = 6; i < sizeof(*Mac) / 4; ++i) {
+			ULONG *Word = (ULONG *)Mac + i;
+			*Word = __builtin_bswap32(*Word);
+		}
 	}
 	
 	if (OfFindDevice("pmu") == OFNULL && OfFindDevice("via-pmu") == OFNULL) s_MrpFlags |= MRF_VIA_IS_CUDA;

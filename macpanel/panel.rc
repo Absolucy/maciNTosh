@@ -1,0 +1,99 @@
+#include "ids.h"
+CLASSIC ICON "classic.ico"
+IMAC ICON "imac.ico"
+TOWER ICON "tower.ico"
+STRINGTABLE
+BEGIN
+  1 "Macintosh"
+  2 "Displays Macintosh hardware information and changes startup, monitor and sound settings."
+END
+
+#define PAGE(id,title) id DIALOG 0,0,288,206 STYLE 0x40000448 CAPTION title FONT 8,"MS Sans Serif"
+#define SLIDER(id,x,y,w) CONTROL "",id,"msctls_trackbar32",0x50010001,x,y,w,21
+#define PICK(id,x,y,w) COMBOBOX id,x,y,w,84,0x50210003
+#define READBOX(id,x,y,w) EDITTEXT id,x,y,w,14,0x50810880
+PAGE(GENERAL,"General")
+BEGIN
+  ICON CLASSIC,MODEL,17,12,22,22
+  LTEXT "Power Macintosh",MACHINE,52,12,222,10
+  LTEXT "",MEMORY,52,25,222,10
+  GROUPBOX "PowerPC processor",-1,7,44,274,85
+  LTEXT "Processor",-1,18,58,65,10
+  LTEXT "",CPU,89,58,182,10
+  LTEXT "Clock speed",-1,18,75,65,10
+  LTEXT "",CLOCK,89,75,182,10
+  LTEXT "Level 1 cache",-1,18,92,65,10
+  LTEXT "",CACHE,89,92,182,10
+  LTEXT "Level 2 cache",-1,18,109,65,10
+  LTEXT "",LEVEL2,89,109,182,10
+  GROUPBOX "Cooling",-1,7,135,274,48
+  LTEXT "CPU temperature",-1,18,148,69,10
+  LTEXT "",TEMP,89,148,182,10
+  LTEXT "Fan speed",-1,18,164,69,10
+  LTEXT "",FAN,89,164,182,10
+  LTEXT "",STATUSLINE,9,189,270,12
+END
+PAGE(MONITOR,"Monitor")
+BEGIN
+  GROUPBOX "Desktop",-1,7,6,274,53
+  ICON IMAC,-1,17,22,22,22
+  LTEXT "",STATUSLINE,51,21,220,10
+  PUSHBUTTON "&Display Properties...",ACTION,51,35,91,15
+  GROUPBOX "Gamma correction",-1,7,66,274,130
+  CONTROL "",PATCHES,"Static",0x5000000d,21,84,246,28
+  LTEXT "Darker",-1,21,123,33,10
+  SLIDER(CURVE,56,118,173)
+  RTEXT "Lighter",-1,231,123,36,10
+  CTEXT "",VALUE,81,141,122,10
+  LTEXT "",COMMAND,21,160,245,27
+END
+PAGE(SOUND,"Sound")
+BEGIN
+  GROUPBOX "Speakers and headphones",-1,7,6,274,68
+  LTEXT "&Output",-1,18,24,48,10
+  PICK(OUTPUT,68,21,198)
+  LTEXT "",STATUSLINE,18,46,249,22
+  GROUPBOX "Master volume",-1,7,81,274,92
+  LTEXT "Left",-1,18,101,32,10
+  SLIDER(LEFTVOL,50,96,214)
+  LTEXT "Right",-1,18,126,32,10
+  SLIDER(RIGHTVOL,50,121,214)
+  CONTROL "&Mute all",MUTED,"Button",0x50010003,54,148,100,12
+  PUSHBUTTON "&Test sound",ACTION,202,182,78,15
+END
+PAGE(STARTUP,"Startup")
+BEGIN
+  ICON TOWER,-1,17,12,22,22
+  LTEXT "Choose the default Windows NT startup disk. The ARC menu will still let you select a different entry at startup.",-1,51,12,219,28
+  GROUPBOX "Startup disk",-1,7,48,274,116
+  LISTBOX ENTRIES,17,63,254,89,0x50b10401
+  LTEXT "",STATUSLINE,11,174,263,28
+END
+PAGE(FIRMWARE,"Firmware")
+BEGIN
+  GROUPBOX "Open Firmware NVRAM",-1,7,6,274,100
+  LTEXT "&Setting",-1,18,24,55,10
+  PICK(KEYLIST,76,21,191)
+  LTEXT "At startup",-1,18,50,55,10
+  READBOX(STATUSLINE,76,47,191)
+  LTEXT "&New value",-1,18,76,55,10
+  EDITTEXT VALUE,76,73,191,14,0x50810080
+  GROUPBOX "Open Firmware command",-1,7,113,274,82
+  READBOX(COMMAND,17,129,254)
+  LTEXT "To change this setting, restart while holding Command, Option, O and F. Enter the command at the firmware prompt. Windows does not write to flash.",-1,18,154,251,35
+END
+PAGE(USB,"USB")
+BEGIN
+  CONTROL "",DEVICES,"SysTreeView32",0x50810027,8,9,272,154
+  LTEXT "",STATUSLINE,10,174,188,25
+  PUSHBUTTON "&Refresh",ACTION,209,172,71,15
+END
+PAGE(TESTS,"Tests")
+BEGIN
+  ICON CLASSIC,-1,17,12,22,22
+  LTEXT "Check memory, the system timer and Macintosh drivers. You can run these tests while Windows is in use.",-1,52,12,218,26
+  GROUPBOX "Hardware diagnostics",-1,7,45,274,121
+  EDITTEXT REPORT,16,59,256,97,0x50a10844
+  LTEXT "",STATUSLINE,10,178,183,17
+  PUSHBUTTON "&Run tests",ACTION,208,175,72,15
+END

@@ -48,6 +48,7 @@ typedef struct _R128_PDEV {
     ULONG    cxScreen;
     ULONG    cyScreen;
     ULONG    ulBitCount;
+    ULONG    GammaTenths;
     LONG     lDelta;
     FLONG    flRed;
     FLONG    flGreen;

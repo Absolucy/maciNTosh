@@ -30,7 +30,7 @@ MACHDEP := \
 CFLAGS   := -O2 -Wall -Wno-unused-function -Wno-pragma-pack \
             -Wno-ignored-attributes -Wno-nonportable-include-path \
             -Wno-visibility $(MACHDEP) $(INCLUDE) -D_NTDRIVER_
-LDFLAGS  := -DLL -NOIMPLIB -SECTION:INIT,d -NODEFAULTLIB -ALIGN:0x20 \
+LDFLAGS  := -DRIVER -DLL -NOIMPLIB -SECTION:INIT,d -NODEFAULTLIB -ALIGN:0x20 \
             -SUBSYSTEM:NATIVE,3.50 -VERSION:3.50 -OSVERSION:3.50 \
             -ENTRY:DrvEnableDriver -BASE:0x62200000
 LIBS     := $(ENTII_DIR)/lib/WIN32K.LIB
@@ -66,3 +66,7 @@ clean:
 	@rm -rf $(BUILD) $(TARGET).dll $(TARGET).dbg
 
 -include $(wildcard $(BUILD)/*.d)
+
+$(BUILD)/enable.obj: $(BUILD)/gamma.h
+$(BUILD)/gamma.h: gamma.py | $(BUILD)
+	python3 $< > $@

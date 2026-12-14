@@ -1,4 +1,5 @@
 #pragma once
+#include "../../inc/macinfo.h"
 
 enum { // MRF = "MacRISC Flag"
 	MRF_IN_EMULATOR = ARC_BIT(0),
@@ -37,6 +38,7 @@ typedef struct _HW_DESCRIPTION {
 	// EthernetMacLo = (1<<31)|(mac[4]<<8)|mac[5] (0 if unavailable)
 	ULONG EthernetMacHi;
 	ULONG EthernetMacLo;
+	MAC_BOOT Mac;
 } HW_DESCRIPTION, *PHW_DESCRIPTION;
 
 _Static_assert(sizeof(HW_DESCRIPTION) % 8 == 0, "HW_DESCRIPTION struct must be a multiple of 8 bytes");

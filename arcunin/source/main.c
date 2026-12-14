@@ -320,6 +320,24 @@ static void ArcMain() {
 	while (1) {
 		// Initialise the boot entries.
 		InitBootEntries(Api);
+		ULONG Startup = 0;
+		PCHAR Saved = Api->GetEnvironmentRoutine("MACDEFAULT");
+		if (Saved && Saved[0] >= '0' && Saved[0] < '0' + s_BootEntryCount && !Saved[1])
+			Startup = Saved[0] - '0';
+		if (Timeout) DefaultChoice = Startup;
+		MAC_FIRMWARE *Mac = (MAC_FIRMWARE *)s_RuntimePointers[MAC_SLOT].v;
+		if (Mac) {
+			_Static_assert(BOOT_ENTRY_MAXIMUM_COUNT == MAC_ENTRIES, "menu size");
+			Mac->Count = s_BootEntryCount;
+			Mac->Selected = Startup;
+			for (int i = 0; i < s_BootEntryCount; ++i) {
+				// baselibc printf has no string precision. Leave room for the ARC path.
+				char Name[49];
+				snprintf(Name, sizeof(Name), "%s", s_BootEntryTable[i].LoadIdentifier);
+				snprintf(Mac->Entries[i], sizeof(Mac->Entries[i]), "%s  %s",
+					Name, s_BootEntryTable[i].OsLoadPartition);
+			}
+		}
 
 		// Initialise the menu.
 		PCHAR MenuChoices[BOOT_ENTRY_MAXIMUM_COUNT + 3] = { 0 };
@@ -424,7 +442,7 @@ static void ArcMain() {
 			}
 
 			// if menu option got moved, cancel the timeout
-			if (Timeout && DefaultChoice != 0) {
+			if (Timeout && DefaultChoice != Startup) {
 				Timeout = false;
 				ArcSetPosition(NumberOfMenuChoices + 8, 0);
 				printf("%s", "\x1B[2K");
@@ -806,6 +824,15 @@ void ARC_NORETURN FwMain(PHW_DESCRIPTION Desc) {
 
 
 	printf("Early driver init done.\r\n");
+
+	// Keep slot 8 inside the reserved runtime page, beyond RUNTIME_AREA.
+	_Static_assert(sizeof(*s_RuntimeArea) <= 0x400 && sizeof(MAC_FIRMWARE) <= 0xc00, "runtime page");
+	if (Desc->Mac.Magic == MAC_BOOT_MAGIC) {
+		MAC_FIRMWARE *Mac = (MAC_FIRMWARE *)MAC_RUNTIME_ADDRESS;
+		memset(Mac, 0, sizeof(*Mac));
+		Mac->Boot = Desc->Mac;
+		s_RuntimePointers[MAC_SLOT].v = (ULONG)Mac;
+	}
 
 	// Emulator status.
 	s_RuntimePointers[RUNTIME_IN_EMULATOR].v = (Desc->MrFlags & MRF_IN_EMULATOR) != 0;

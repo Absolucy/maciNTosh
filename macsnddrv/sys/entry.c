@@ -274,6 +274,26 @@ static NTSTATUS MacSndDispatchIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
         }
         break;
 
+    case IOCTL_MACSND_GET_ROUTE:
+        if (outLen < sizeof(ULONG)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            *(PULONG)buf = dev->OutputRoute;
+            info = sizeof(ULONG);
+        }
+        break;
+
+    case IOCTL_MACSND_SET_ROUTE:
+        if (inLen != sizeof(ULONG) || *(PULONG)buf > MACSND_HEADPHONE) {
+            status = STATUS_INVALID_PARAMETER;
+        } else {
+            KeAcquireSpinLock(&dev->StreamLock, &oldIrql);
+            dev->OutputRoute = *(PULONG)buf;
+            MacSndHwApplyMixer(dev);
+            KeReleaseSpinLock(&dev->StreamLock, oldIrql);
+        }
+        break;
+
     case IOCTL_MACSND_GET_MIXER:
         if (outLen < sizeof(MACSND_MIXER_STATE)) {
             status = STATUS_BUFFER_TOO_SMALL;

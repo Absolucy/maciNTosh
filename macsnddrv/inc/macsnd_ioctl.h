@@ -55,3 +55,10 @@ typedef struct _MACSND_MIXER_STATE {
     ULONG WaveMute;         // 0 or 1
     ULONG HeadphonePlugged; // Read-only jack sense status
 } MACSND_MIXER_STATE, *PMACSND_MIXER_STATE;
+
+// Separate commands preserve the original WinMM mixer ABI.
+#define IOCTL_MACSND_GET_ROUTE CTL_CODE(FILE_DEVICE_SOUND, 0x807, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_MACSND_SET_ROUTE CTL_CODE(FILE_DEVICE_SOUND, 0x808, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+#define MACSND_AUTO 0
+#define MACSND_SPEAKER 1
+#define MACSND_HEADPHONE 2

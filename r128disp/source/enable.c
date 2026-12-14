@@ -1,7 +1,41 @@
 // ATI Rage 128 NT4 GDI display driver lifecycle, mode enumeration, and surface setup.
 #include "r128disp.h"
+#include "../../inc/macinfo.h"
+#include "../build/gamma.h"
+
+// ExtEscape returns the current correction factor in tenths. Only allow
+// predefined curves, with no access to arbitrary DAC or MMIO registers.
+ULONG APIENTRY DrvEscape(SURFOBJ *pso, ULONG code, ULONG inBytes, PVOID input,
+                         ULONG outBytes, PVOID output) {
+    PR128_PDEV dev;
+    ULONG i, factor, returned;
+    BYTE data[FIELD_OFFSET(VIDEO_CLUT, LookupTable) + 256 * sizeof(VIDEO_CLUTDATA)];
+    PVIDEO_CLUT clut = (PVIDEO_CLUT)data;
+    PVIDEO_CLUTDATA colors = (PVIDEO_CLUTDATA)clut->LookupTable;
+    const BYTE *curve;
+    if (!pso || code != MAC_GAMMA || !pso->dhpdev) return 0;
+    dev = (PR128_PDEV)pso->dhpdev;
+    if (dev->ulBitCount != 16 && dev->ulBitCount != 32) return 0;
+    if (!inBytes) return dev->GammaTenths ? dev->GammaTenths : 10;
+    if (inBytes != 1 || !input) return 0;
+    factor = *(BYTE *)input;
+    if (factor < 7 || factor > 15) return 0;
+    curve = ramp[factor - 7];
+    clut->NumEntries = 256;
+    clut->FirstEntry = 0;
+    for (i = 0; i < 256; i++) {
+        BOOL rgb565 = dev->ulBitCount == 16;
+        colors[i].Red = colors[i].Blue = curve[rgb565 ? ((i & 248) | (i >> 5)) : i];
+        colors[i].Green = curve[rgb565 ? ((i & 252) | (i >> 6)) : i];
+        colors[i].Unused = 0;
+    }
+    if (EngDeviceIoControl(dev->hDriver, IOCTL_VIDEO_SET_COLOR_REGISTERS,
+                           data, sizeof(data), NULL, 0, &returned)) return 0;
+    return dev->GammaTenths = factor;
+}
 
 static DRVFN s_DrvFns[] = {
+    { INDEX_DrvEscape,              (PFN)DrvEscape              },
     { INDEX_DrvEnablePDEV,          (PFN)DrvEnablePDEV          },
     { INDEX_DrvCompletePDEV,        (PFN)DrvCompletePDEV        },
     { INDEX_DrvDisablePDEV,         (PFN)DrvDisablePDEV         },
@@ -419,6 +453,7 @@ static BOOL R128EnableHardware(PR128_PDEV ppdev, BOOL mapMemory) {
         return FALSE;
     }
 
+    ppdev->GammaTenths = 10;
     if (mapMemory) {
         VIDEO_MEMORY vidMem;
         VIDEO_MEMORY_INFORMATION vidInfo;
