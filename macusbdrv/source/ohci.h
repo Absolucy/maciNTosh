@@ -9,7 +9,7 @@
 #define OHCI_MAX_CONTROLLERS    4
 #define OHCI_MAX_ROOT_PORTS     15
 #define OHCI_MAX_USB_DEVICES    32
-#define OHCI_MAX_INTR_SLOTS     10
+#define OHCI_MAX_INTR_SLOTS     9
 
 // OHCI operational register offsets (OHCI 1.0a spec section 7).
 #define OHCI_REG_REVISION           0x00
@@ -155,17 +155,21 @@
 #define DMA_OFF_CTRL_TD(i)          (0x120u + ((i) * 16u)) // 6 TDs (96 B)
 #define DMA_OFF_CTRL_SETUP          0x180u //  32 B (8-byte USB SETUP packet)
 #define DMA_OFF_BULK_ED             0x1A0u //  16 B
-#define DMA_OFF_BULK_TD             0x1B0u //  16 B
-#define DMA_OFF_BULK_DUMMY_TD       0x1C0u //  16 B
 #define DMA_OFF_CTRL_DATA           0x200u // 1024 B (control transfer payload)
 #define DMA_CTRL_DATA_MAX           1024u
-#define DMA_BULK_CHUNK_MAX          PAGE_SIZE
 
-// 10 interrupt endpoint slots at 0x600..0xFFF (256 B each):
+// Bulk TDs at 0x600..0x6FF: one per 4 KB page of the bulk buffer plus the
+// dummy tail. They sit below DMA_OFF_INTR_BASE, so the done-queue drain
+// skips them the same way it skips control TDs.
+#define DMA_OFF_BULK_TD(i)          (0x600u + ((i) * 16u))
+#define DMA_BULK_TD_MAX             8u
+#define DMA_BULK_BUF_SIZE           (DMA_BULK_TD_MAX * PAGE_SIZE)
+
+// 9 interrupt endpoint slots at 0x700..0xFFF (256 B each):
 //   +0x00: ED (16 B)
 //   +0x10..+0x8F: 8 TDs (128 B: 7 active + 1 dummy)
 //   +0x90..+0xFF: 7 x 16 B data buffers (112 B)
-#define DMA_OFF_INTR_BASE           0x600u
+#define DMA_OFF_INTR_BASE           0x700u
 #define DMA_INTR_SLOT_STRIDE        0x100u
 #define DMA_INTR_TD_COUNT           8u
 #define DMA_INTR_BUF_COUNT          7u
@@ -216,7 +220,7 @@ typedef struct _OHCI_CONTROLLER {
     PUCHAR DmaVirt;
     ULONG DmaPhys;
     PUCHAR BulkBufVirt;
-    ULONG BulkBufPhys;
+    ULONG BulkPagePhys[DMA_BULK_TD_MAX];
     KMUTEX IoMutex;
 
     ULONG NumPorts;

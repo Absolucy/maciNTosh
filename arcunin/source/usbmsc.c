@@ -73,11 +73,31 @@ static const char *msc_protocol_strings[0x51] = {
 };
 
 
+// setupldr's FAT code reads directories 512 bytes at a time and \PPC is 160
+// sectors long, so every file open rescans it, at ~25 ms per USB command.
+// small reads come out of 4 KB lines; bigger ones go straight through.
+#define MSC_CACHE_LINES 32
+#define MSC_CACHE_LINE_BYTES 4096
+
+struct msc_cache_line {
+	int valid;
+	unsigned int first;
+	u8 data[MSC_CACHE_LINE_BYTES];
+};
+
+struct msc_cache {
+	int victim;
+	struct msc_cache_line lines[MSC_CACHE_LINES];
+};
+
 static void
 usb_msc_destroy (usbdev_t *dev)
 {
 	if (usbdisk_remove)
 		usbdisk_remove (dev);
+	// init bails out before allocating data for unsupported interfaces
+	if (dev->data)
+		free (MSC_INST (dev)->cache);
 	free (dev->data);
 	dev->data = 0;
 }
@@ -291,20 +311,8 @@ readwrite_blocks_512 (usbdev_t *dev, int start, int n,
 		n / blocksize_divider, dir, buf);
 }
 
-/**
- * Reads or writes a number of sequential blocks on a USB storage device.
- * As it uses the READ(10) SCSI-2 command, it's limited to storage devices
- * of at most 2TB. It assumes sectors of 512 bytes.
- *
- * @param dev device to access
- * @param start first sector to access
- * @param n number of sectors to access
- * @param dir direction of access: cbw_direction_data_in == read, cbw_direction_data_out == write
- * @param buf buffer to read into or write from. Must be at least n*sectorsize bytes
- * @return 0 on success, 1 on failure
- */
-int
-readwrite_blocks (usbdev_t *dev, int start, int n, cbw_direction dir, u8 *buf)
+static int
+transfer_blocks (usbdev_t *dev, int start, int n, cbw_direction dir, u8 *buf)
 {
 	cmdblock_t cb;
 	memset (&cb, 0, sizeof (cb));
@@ -320,6 +328,91 @@ readwrite_blocks (usbdev_t *dev, int start, int n, cbw_direction dir, u8 *buf)
 
 	return execute_command (dev, dir, (u8 *) &cb, sizeof (cb), buf,
 				n * MSC_INST(dev)->blocksize);
+}
+
+static struct msc_cache_line *
+cache_find (struct msc_cache *cache, unsigned int first)
+{
+	int i;
+	for (i = 0; i < MSC_CACHE_LINES; i++) {
+		if (cache->lines[i].valid && cache->lines[i].first == first)
+			return &cache->lines[i];
+	}
+	return 0;
+}
+
+static int
+read_cached (usbdev_t *dev, unsigned int start, int n, u8 *buf)
+{
+	unsigned int bs = MSC_INST (dev)->blocksize;
+	unsigned int line_blocks = MSC_CACHE_LINE_BYTES / bs;
+	struct msc_cache *cache = MSC_INST (dev)->cache;
+
+	if (!cache) {
+		cache = calloc (1, sizeof (*cache));
+		if (!cache)
+			return transfer_blocks (dev, start, n, cbw_direction_data_in, buf);
+		MSC_INST (dev)->cache = cache;
+	}
+
+	while (n > 0) {
+		unsigned int first = start - start % line_blocks;
+		unsigned int off = start - first;
+		unsigned int count = line_blocks - off;
+		struct msc_cache_line *line = cache_find (cache, first);
+
+		if (count > (unsigned int) n)
+			count = n;
+		if (!line) {
+			// the last partial line of the disk can't be filled with one 4 KB read
+			if (first + line_blocks > MSC_INST (dev)->numblocks)
+				return transfer_blocks (dev, start, n, cbw_direction_data_in, buf);
+			line = &cache->lines[cache->victim];
+			cache->victim = (cache->victim + 1) % MSC_CACHE_LINES;
+			line->valid = 0;
+			int err = transfer_blocks (dev, first, line_blocks, cbw_direction_data_in, line->data);
+			if (err)
+				return err;
+			line->valid = 1;
+			line->first = first;
+		}
+		memcpy (buf, line->data + off * bs, count * bs);
+		buf += count * bs;
+		start += count;
+		n -= count;
+	}
+	return 0;
+}
+
+/**
+ * Reads or writes a number of sequential blocks on a USB storage device.
+ * As it uses the READ(10) SCSI-2 command, it's limited to storage devices
+ * of at most 2TB. It assumes sectors of 512 bytes.
+ *
+ * @param dev device to access
+ * @param start first sector to access
+ * @param n number of sectors to access
+ * @param dir direction of access: cbw_direction_data_in == read, cbw_direction_data_out == write
+ * @param buf buffer to read into or write from. Must be at least n*sectorsize bytes
+ * @return 0 on success, 1 on failure
+ */
+int
+readwrite_blocks (usbdev_t *dev, int start, int n, cbw_direction dir, u8 *buf)
+{
+	unsigned int bs = MSC_INST (dev)->blocksize;
+	struct msc_cache *cache = MSC_INST (dev)->cache;
+
+	if (dir == cbw_direction_data_out) {
+		// every write to the stick (arcpart, recovery) goes through here
+		if (cache) {
+			int i;
+			for (i = 0; i < MSC_CACHE_LINES; i++)
+				cache->lines[i].valid = 0;
+		}
+	} else if (bs && bs <= MSC_CACHE_LINE_BYTES && n * bs < MSC_CACHE_LINE_BYTES) {
+		return read_cached (dev, start, n, buf);
+	}
+	return transfer_blocks (dev, start, n, dir, buf);
 }
 
 // Clear contingent allegiance. Only current fixed-format sense 05/20/00
@@ -440,6 +533,7 @@ usb_msc_init (usbdev_t *dev)
 	MSC_INST (dev)->protocol = interface->bInterfaceSubClass;
 	MSC_INST (dev)->bulk_in = 0;
 	MSC_INST (dev)->bulk_out = 0;
+	MSC_INST (dev)->cache = 0;
 
 	for (i = 1; i <= dev->num_endp; i++) {
 		if (dev->endpoints[i].endpoint == 0)

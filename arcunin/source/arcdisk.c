@@ -25,7 +25,9 @@
 
 enum {
 	MAXIMUM_SECTOR_SIZE = 2048,
-	USB_CLASS_MASS_STORAGE = 0x08
+	USB_CLASS_MASS_STORAGE = 0x08,
+	USB_MAX_READ_BYTES = 0x8000,
+	USB_MAX_WRITE_BYTES = 0x1000
 };
 
 typedef struct _USB_DEVICE_MOUNT_TABLE {
@@ -248,10 +250,10 @@ static ARC_STATUS UsbDiskOpen(PCHAR OpenPath, OPEN_MODE OpenMode, PULONG FileId)
 
 	// Stash the mount handle into the file table.
 	FileEntry->u.DiskContext.DeviceMount = Handle;
-	// Cap USB mass-storage transfers to 4 KB (1 single 4 KB page, 1 OHCI TD, zero page crossings)
-	// for maximum compatibility with KeyLargo OHCI and real USB flash drives.
-	FileEntry->u.DiskContext.MaxSectorTransfer = (Handle->SectorSize > 0 && Handle->SectorSize <= 4096)
-		? (4096 / Handle->SectorSize) : 1;
+	// 32 KB per USB command (4 OHCI TDs), the same size macusb.sys reads on the G4's KeyLargo.
+	// writes stay at 4 KB in UsbDiskWrite, multi-TD OUT hasn't been tried on real hardware.
+	FileEntry->u.DiskContext.MaxSectorTransfer = (Handle->SectorSize > 0 && Handle->SectorSize <= USB_MAX_READ_BYTES)
+		? (USB_MAX_READ_BYTES / Handle->SectorSize) : 1;
 	// Stash the GetSectorSize ptr into the file table.
 	FileEntry->GetSectorSize = UsbDiskGetSectorSize;
 	FileEntry->ReadSectors = UsbDiskRead;
@@ -504,8 +506,15 @@ static ARC_STATUS UsbDiskWrite(PARC_FILE_TABLE FileEntry, ULONG StartSector, ULO
 	PUSB_DEVICE_MOUNT_ENTRY MountEntry = FileEntry->u.DiskContext.DeviceMount;
 	if (MountEntry == NULL) return _EBADF;
 
-	int LowError = readwrite_blocks(MountEntry->Mount, StartSector, CountSectors, cbw_direction_data_out, Buffer);
-	if (LowError != 0) return _EIO;
+	ULONG Chunk = (MountEntry->SectorSize > 0 && MountEntry->SectorSize <= USB_MAX_WRITE_BYTES)
+		? (USB_MAX_WRITE_BYTES / MountEntry->SectorSize) : 1;
+	while (CountSectors != 0) {
+		ULONG Count = CountSectors < Chunk ? CountSectors : Chunk;
+		if (readwrite_blocks(MountEntry->Mount, StartSector, Count, cbw_direction_data_out, Buffer) != 0) return _EIO;
+		StartSector += Count;
+		CountSectors -= Count;
+		Buffer = (PVOID)((size_t)Buffer + Count * MountEntry->SectorSize);
+	}
 	return _ESUCCESS;
 }
 

@@ -393,7 +393,7 @@ static int
 wait_for_ed(usbdev_t* dev, ed_t* head, int pages)
 {
 	usb_debug("Waiting for %d pages on dev %08x with head %08x\n", pages, dev, head);
-	mdelay(1);
+	udelay(100);
 #if 0
 	printf("config:%x, head:%x, tail:%x, next:%x\r\n",
 		__le32_to_cpu(head->config),
@@ -411,22 +411,24 @@ wait_for_ed(usbdev_t* dev, ed_t* head, int pages)
 	/* wait for results */
 	/* TOTEST: how long to wait?
 	 *         give 2s per TD (2 pages) plus another 2s for now
+	 * polled in 100 us steps, since setupldr does thousands of these
+	 * done means HeadP reached the tail or the ED halted. a CC on the head TD
+	 * isn't enough: the HC writes it before moving HeadP and the toggle, and
+	 * the old mdelay(4) after this was all that covered the gap on KeyLargo
 	 */
 	int timed_out = 0;
-	int timeout = pages * 1000 + 2000;
+	int timeout = (pages * 1000 + 2000) * 10;
 	while (((__le32_to_cpu(head->head_pointer) & ~3) != __le32_to_cpu(head->tail_pointer)) &&
-		!(__le32_to_cpu(head->head_pointer) & 1) &&
-		((__le32_to_cpu((((td_t*)phys_to_virt(__le32_to_cpu(head->head_pointer) & ~3)))->config)
-			& TD_CC_MASK) >= TD_CC_NOACCESS) && timeout--) {
+		!(__le32_to_cpu(head->head_pointer) & 1) && timeout--) {
 		if ((READ_OPREG(OHCI_INST(dev->controller), HcInterruptStatus) & UnrecoverableError) != 0) {
 			break;
 		}
-		mdelay(1);
+		udelay(100);
 	}
 	if (timeout < 0) {
 		timed_out = 1;
-		usb_debug("Error: ohci: endpoint "
-			"descriptor processing timed out.\n");
+		printf("ohci: ED timeout hp=%08x tp=%08x\r\n",
+			__le32_to_cpu(head->head_pointer), __le32_to_cpu(head->tail_pointer));
 	}
 
 	if ((__le32_to_cpu(head->head_pointer) & ~3) >= 0x10000000) {
@@ -471,6 +473,21 @@ wait_for_ed(usbdev_t* dev, ed_t* head, int pages)
 		return 1;
 	}
 	return 0;
+}
+
+// with the list disabled the HC can still hold the ED until the next frame
+// starts, so wait for that SOF before freeing it.
+// fixed sleeps here get paid three times per SCSI command
+static void
+wait_for_sof (ohci_t *const ohci)
+{
+	int i;
+	WRITE_OPREG(ohci->opreg->HcInterruptStatus, __cpu_to_le32(StartofFrame));
+	for (i = 0; i < 20; i++) {
+		if (READ_OPREG(ohci, HcInterruptStatus) & StartofFrame)
+			return;
+		udelay(100);
+	}
 }
 
 static void
@@ -798,10 +815,8 @@ ohci_bulk (endpoint_t *ep, int dalen, u8 *data, int finalize)
 	WRITE_OPREG(OHCI_INST(ep->dev->controller)->opreg->HcCommandStatus, __cpu_to_le32(BulkListFilled));
 
 	int failure = wait_for_ed(ep->dev, head, pages);
-	/* Wait some frames before and one after disabling list access. */
-	mdelay(4);
 	WRITE_OPREG(OHCI_INST(ep->dev->controller)->opreg->HcControl, READ_OPREG(OHCI_INST(ep->dev->controller), HcControl) & __cpu_to_le32(~BulkListEnable));
-	mdelay(1);
+	wait_for_sof(OHCI_INST(ep->dev->controller));
 	WRITE_OPREG(OHCI_INST(ep->dev->controller)->opreg->HcBulkHeadED, 0);
 	WRITE_OPREG(OHCI_INST(ep->dev->controller)->opreg->HcBulkCurrentED, 0);
 
