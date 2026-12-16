@@ -207,6 +207,10 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
         UsbPollHubs(&g_Controllers[i]);
     }
 
+    // Boot-time USB drives get drive letters from NT4's IoAssignDriveLetters;
+    // drives hot-plugged after this point assign their own \DosDevices\X: links.
+    UsbMsSetBootScanComplete();
+
 #ifdef USB_DIAG
     OhciBootLog("[probe] scan done, creating USB tree\r\n");
 #else

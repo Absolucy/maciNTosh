@@ -4,6 +4,7 @@
 #include "usb.h"
 
 NTSTATUS UsbMsInit(PDRIVER_OBJECT Driver);
+VOID UsbMsSetBootScanComplete(VOID);
 VOID UsbMsShutdown(VOID);
 
 NTSTATUS UsbMsAttachDevice(

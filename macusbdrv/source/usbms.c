@@ -30,6 +30,7 @@
 #define SCSI_SENSE_UNIT_ATTN    0x06u
 
 #define USBMS_MAX_DEVICES       8
+#define USBMS_MAX_DISKS         16
 #define USBMS_MAX_PARTITIONS    16
 #define USBMS_MAX_SCSI_BYTES    32768u
 
@@ -61,6 +62,7 @@ typedef char UsbMsCheckCswLayout[(__builtin_offsetof(USBMS_CSW, Status) == 12) ?
 typedef struct _USBMS_TARGET {
     BOOLEAN InUse;
     volatile BOOLEAN Detached;
+    ULONG Generation;
     PUSB_DEVICE UsbDev;
     UCHAR InterfaceNumber;
     UCHAR BulkInEp;
@@ -85,6 +87,10 @@ typedef struct _USBMS_PART_EXT {
     ULONG PartitionNumber;
     UCHAR PartitionType;
     BOOLEAN RecognizedPartition;
+    volatile BOOLEAN Active;
+    BOOLEAN AssignedAtBoot;
+    CHAR DriveLetter;
+    CHAR NtDeviceName[96];
 } USBMS_PART_EXT, *PUSBMS_PART_EXT;
 
 struct _USBMS_DISK_EXT {
@@ -92,9 +98,15 @@ struct _USBMS_DISK_EXT {
     // Offset +4 holds a valid PDEVICE_OBJECT for NT4 changer.sys compatibility.
     PDEVICE_OBJECT DeviceObject;
     PUSBMS_TARGET Target;
+    ULONG TargetGeneration;
     UCHAR Lun;
     BOOLEAN IsCdRom;
     BOOLEAN WriteProtected;
+    volatile BOOLEAN MediaPresent;
+    volatile ULONG MediaChangeCount;
+    BOOLEAN AssignedAtBoot;
+    CHAR DriveLetter;
+    CHAR NtDeviceName[96];
     ULONG DiskNumber;
     ULONG SectorSize;
     ULONG SectorShift;
@@ -106,6 +118,9 @@ struct _USBMS_DISK_EXT {
 
 static PDRIVER_OBJECT s_DriverObject = NULL;
 static USBMS_TARGET s_Targets[USBMS_MAX_DEVICES];
+static PUSBMS_DISK_EXT s_Disks[USBMS_MAX_DISKS];
+static ULONG s_DiskCount = 0;
+static volatile BOOLEAN s_BootScanComplete = FALSE;
 
 static KSPIN_LOCK s_QueueLock;
 static LIST_ENTRY s_IrpQueue;
@@ -330,6 +345,7 @@ static NTSTATUS UsbMsBotTransactionLocked(
 
 static NTSTATUS UsbMsScsiExec(
     PUSBMS_TARGET Target,
+    ULONG ExpectedGeneration,
     UCHAR Lun,
     const UCHAR *Cdb,
     UCHAR CdbLen,
@@ -343,10 +359,15 @@ static NTSTATUS UsbMsScsiExec(
     NTSTATUS status = STATUS_IO_DEVICE_ERROR;
 
     if (Target == NULL || Target->Detached) {
-        return STATUS_DEVICE_NOT_CONNECTED;
+        return STATUS_NO_MEDIA_IN_DEVICE;
     }
 
     KeWaitForSingleObject(&Target->TargetMutex, Executive, KernelMode, FALSE, NULL);
+
+    if (Target->Detached || Target->UsbDev == NULL || Target->Generation != ExpectedGeneration) {
+        KeReleaseMutex(&Target->TargetMutex, FALSE);
+        return STATUS_NO_MEDIA_IN_DEVICE;
+    }
 
     for (attempt = 0; attempt < 5; attempt++) {
         UCHAR cswStatus = 0xFF;
@@ -356,6 +377,7 @@ static NTSTATUS UsbMsScsiExec(
             );
         if (!NT_SUCCESS(status)) {
             if (Target->Detached) {
+                status = STATUS_NO_MEDIA_IN_DEVICE;
                 break;
             }
             OhciSleepMs(20);
@@ -407,14 +429,14 @@ static NTSTATUS UsbMsScsiExec(
     return status;
 }
 
-static NTSTATUS UsbMsTestUnitReady(PUSBMS_TARGET Target, UCHAR Lun) {
+static NTSTATUS UsbMsTestUnitReady(PUSBMS_TARGET Target, ULONG ExpectedGeneration, UCHAR Lun) {
     UCHAR cdb[6];
     RtlZeroMemory(cdb, sizeof(cdb));
     cdb[0] = SCSI_TEST_UNIT_READY;
-    return UsbMsScsiExec(Target, Lun, cdb, 6, NULL, 0, TRUE, NULL);
+    return UsbMsScsiExec(Target, ExpectedGeneration, Lun, cdb, 6, NULL, 0, TRUE, NULL);
 }
 
-static NTSTATUS UsbMsInquiry(PUSBMS_TARGET Target, UCHAR Lun, UCHAR OutBuf[36]) {
+static NTSTATUS UsbMsInquiry(PUSBMS_TARGET Target, ULONG ExpectedGeneration, UCHAR Lun, UCHAR OutBuf[36]) {
     UCHAR cdb[6];
     ULONG got = 0;
     NTSTATUS st;
@@ -422,7 +444,7 @@ static NTSTATUS UsbMsInquiry(PUSBMS_TARGET Target, UCHAR Lun, UCHAR OutBuf[36]) 
     RtlZeroMemory(OutBuf, 36);
     cdb[0] = SCSI_INQUIRY;
     cdb[4] = 36;
-    st = UsbMsScsiExec(Target, Lun, cdb, 6, OutBuf, 36, TRUE, &got);
+    st = UsbMsScsiExec(Target, ExpectedGeneration, Lun, cdb, 6, OutBuf, 36, TRUE, &got);
     if (NT_SUCCESS(st) && got < 8) {
         return STATUS_IO_DEVICE_ERROR;
     }
@@ -431,6 +453,7 @@ static NTSTATUS UsbMsInquiry(PUSBMS_TARGET Target, UCHAR Lun, UCHAR OutBuf[36]) 
 
 static NTSTATUS UsbMsReadCapacity(
     PUSBMS_TARGET Target,
+    ULONG ExpectedGeneration,
     UCHAR Lun,
     PULONG SectorCountOut,
     PULONG SectorSizeOut
@@ -444,7 +467,7 @@ static NTSTATUS UsbMsReadCapacity(
     RtlZeroMemory(cdb, sizeof(cdb));
     RtlZeroMemory(cap, sizeof(cap));
     cdb[0] = SCSI_READ_CAPACITY;
-    st = UsbMsScsiExec(Target, Lun, cdb, 10, cap, sizeof(cap), TRUE, &got);
+    st = UsbMsScsiExec(Target, ExpectedGeneration, Lun, cdb, 10, cap, sizeof(cap), TRUE, &got);
     if (!NT_SUCCESS(st) || got < 8) {
         return NT_SUCCESS(st) ? STATUS_IO_DEVICE_ERROR : st;
     }
@@ -455,6 +478,8 @@ static NTSTATUS UsbMsReadCapacity(
 
 static NTSTATUS UsbMsReadWriteBlocks(
     PUSBMS_DISK_EXT Disk,
+    PUSBMS_TARGET Target,
+    ULONG ExpectedGeneration,
     ULONG StartLba,
     ULONG NumBlocks,
     PVOID Buffer,
@@ -480,7 +505,8 @@ static NTSTATUS UsbMsReadWriteBlocks(
         UsbMsWriteBe16(&cdb[7], (USHORT)chunkBlocks);
 
         st = UsbMsScsiExec(
-            Disk->Target,
+            Target,
+            ExpectedGeneration,
             Disk->Lun,
             cdb,
             10,
@@ -525,13 +551,24 @@ static VOID UsbMsProcessIrp(PIRP Irp) {
     PDEVICE_OBJECT devObj = stack->DeviceObject;
     PUSBMS_DISK_EXT disk = NULL;
     PUSBMS_PART_EXT part = NULL;
+    PUSBMS_TARGET target = NULL;
+    ULONG targetGen = 0;
     NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
     ULONG info = 0;
 
     UsbMsResolveExt(devObj, &disk, &part);
 
-    if (disk == NULL || disk->Target == NULL || disk->Target->Detached) {
-        Irp->IoStatus.Status = STATUS_DEVICE_NOT_CONNECTED;
+    if (disk != NULL) {
+        target = disk->Target;
+        targetGen = disk->TargetGeneration;
+    }
+
+    if (disk == NULL || !disk->MediaPresent || target == NULL || target->Detached ||
+        (part != NULL && !part->Active)) {
+        if (Irp->Tail.Overlay.Thread != NULL) {
+            IoSetHardErrorOrVerifyDevice(Irp, devObj);
+        }
+        Irp->IoStatus.Status = STATUS_NO_MEDIA_IN_DEVICE;
         Irp->IoStatus.Information = 0;
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
         return;
@@ -545,6 +582,17 @@ static VOID UsbMsProcessIrp(PIRP Irp) {
             ? (ULONGLONG)part->PartitionLength.QuadPart
             : ((ULONGLONG)disk->SectorCount << disk->SectorShift);
         ULONGLONG startOff = (part != NULL) ? (ULONGLONG)part->StartingOffset.QuadPart : 0ULL;
+
+        if ((devObj->Flags & DO_VERIFY_VOLUME) &&
+            !(stack->Flags & SL_OVERRIDE_VERIFY_VOLUME)) {
+            if (Irp->Tail.Overlay.Thread != NULL) {
+                IoSetHardErrorOrVerifyDevice(Irp, devObj);
+            }
+            Irp->IoStatus.Status = STATUS_VERIFY_REQUIRED;
+            Irp->IoStatus.Information = 0;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return;
+        }
 
         if (isWrite && (disk->WriteProtected || disk->IsCdRom)) {
             status = STATUS_MEDIA_WRITE_PROTECTED;
@@ -571,7 +619,7 @@ static VOID UsbMsProcessIrp(PIRP Irp) {
                 absOff = startOff + (ULONGLONG)byteOff.QuadPart;
                 startLba = (ULONG)(absOff >> disk->SectorShift);
                 numBlocks = length >> disk->SectorShift;
-                status = UsbMsReadWriteBlocks(disk, startLba, numBlocks, sysBuf, isWrite);
+                status = UsbMsReadWriteBlocks(disk, target, targetGen, startLba, numBlocks, sysBuf, isWrite);
                 if (NT_SUCCESS(status)) {
                     info = length;
                     // The CPU copied this in, so it may still sit in the D-cache, and
@@ -581,6 +629,9 @@ static VOID UsbMsProcessIrp(PIRP Irp) {
                         KeFlushIoBuffers(Irp->MdlAddress, TRUE, FALSE);
                     }
                 } else {
+                    if (status == STATUS_NO_MEDIA_IN_DEVICE && Irp->Tail.Overlay.Thread != NULL) {
+                        IoSetHardErrorOrVerifyDevice(Irp, devObj);
+                    }
                     DbgPrint("[macusb] USBMS %s fail lba=%u cnt=%u st=%08x\n",
                         isWrite ? "WR" : "RD", startLba, numBlocks, status);
                 }
@@ -597,11 +648,21 @@ static VOID UsbMsProcessIrp(PIRP Irp) {
         switch (code) {
         case IOCTL_DISK_CHECK_VERIFY:
         case IOCTL_CDROM_CHECK_VERIFY:
-            status = UsbMsTestUnitReady(disk->Target, disk->Lun);
+            if ((devObj->Flags & DO_VERIFY_VOLUME) &&
+                !(stack->Flags & SL_OVERRIDE_VERIFY_VOLUME)) {
+                if (Irp->Tail.Overlay.Thread != NULL) {
+                    IoSetHardErrorOrVerifyDevice(Irp, devObj);
+                }
+                status = STATUS_VERIFY_REQUIRED;
+                break;
+            }
+            status = UsbMsTestUnitReady(target, targetGen, disk->Lun);
             if (NT_SUCCESS(status) && outLen >= sizeof(ULONG) &&
                 Irp->AssociatedIrp.SystemBuffer != NULL) {
-                *(PULONG)Irp->AssociatedIrp.SystemBuffer = 1;
+                *(PULONG)Irp->AssociatedIrp.SystemBuffer = disk->MediaChangeCount;
                 info = sizeof(ULONG);
+            } else if (status == STATUS_NO_MEDIA_IN_DEVICE && Irp->Tail.Overlay.Thread != NULL) {
+                IoSetHardErrorOrVerifyDevice(Irp, devObj);
             }
             break;
 
@@ -779,6 +840,224 @@ static ULONG UsbMsLog2(ULONG Val) {
     return s;
 }
 
+static VOID UsbMsMarkVerifyIfMounted(PDEVICE_OBJECT DevObj) {
+    if (DevObj != NULL && DevObj->Vpb != NULL && (DevObj->Vpb->Flags & VPB_MOUNTED)) {
+        DevObj->Flags |= DO_VERIFY_VOLUME;
+    }
+}
+
+static VOID UsbMsAssignDriveLetter(const CHAR *TargetNtName, CHAR *LetterOut) {
+    CHAR ch;
+    STRING targetStr;
+    UNICODE_STRING targetUs;
+
+    if (LetterOut == NULL || *LetterOut != 0 || TargetNtName == NULL || TargetNtName[0] == '\0') {
+        return;
+    }
+
+    RtlInitString(&targetStr, (PCSZ)TargetNtName);
+    if (!NT_SUCCESS(RtlAnsiStringToUnicodeString(&targetUs, &targetStr, TRUE))) {
+        return;
+    }
+
+    for (ch = 'D'; ch <= 'Z'; ch++) {
+        CHAR linkName[32];
+        STRING linkStr;
+        UNICODE_STRING linkUs;
+        NTSTATUS st;
+
+        _snprintf(linkName, sizeof(linkName), "\\DosDevices\\%c:", ch);
+        RtlInitString(&linkStr, linkName);
+        if (!NT_SUCCESS(RtlAnsiStringToUnicodeString(&linkUs, &linkStr, TRUE))) {
+            continue;
+        }
+
+        st = IoCreateSymbolicLink(&linkUs, &targetUs);
+        RtlFreeUnicodeString(&linkUs);
+        if (NT_SUCCESS(st)) {
+            *LetterOut = ch;
+            DbgPrint("[macusb] USBMS assigned %c: -> %s\n", ch, TargetNtName);
+            break;
+        }
+        if (st != STATUS_OBJECT_NAME_COLLISION) {
+            DbgPrint("[macusb] USBMS IoCreateSymbolicLink(%c: -> %s) fail %08x\n",
+                ch, TargetNtName, st);
+            break;
+        }
+    }
+
+    RtlFreeUnicodeString(&targetUs);
+}
+
+static VOID UsbMsRemoveDriveLetter(CHAR *Letter) {
+    CHAR linkName[32];
+    STRING linkStr;
+    UNICODE_STRING linkUs;
+
+    if (Letter == NULL || *Letter == 0) {
+        return;
+    }
+
+    _snprintf(linkName, sizeof(linkName), "\\DosDevices\\%c:", *Letter);
+    RtlInitString(&linkStr, linkName);
+    if (NT_SUCCESS(RtlAnsiStringToUnicodeString(&linkUs, &linkStr, TRUE))) {
+        IoDeleteSymbolicLink(&linkUs);
+        RtlFreeUnicodeString(&linkUs);
+    }
+    DbgPrint("[macusb] USBMS removed %c:\n", *Letter);
+    *Letter = 0;
+}
+
+static PUSBMS_PART_EXT UsbMsEnsurePartitionDevice(PUSBMS_DISK_EXT Ext, ULONG Index) {
+    CHAR ntName[96];
+    STRING ntNameStr;
+    UNICODE_STRING ntNameUs;
+    PDEVICE_OBJECT partDev = NULL;
+    PUSBMS_PART_EXT partExt;
+    NTSTATUS status;
+
+    if (Index >= USBMS_MAX_PARTITIONS) {
+        return NULL;
+    }
+    if (Ext->Partitions[Index] != NULL) {
+        return Ext->Partitions[Index];
+    }
+
+    _snprintf(ntName, sizeof(ntName), "\\Device\\Harddisk%u\\Partition%u", Ext->DiskNumber, Index + 1);
+    RtlInitString(&ntNameStr, ntName);
+    if (!NT_SUCCESS(RtlAnsiStringToUnicodeString(&ntNameUs, &ntNameStr, TRUE))) {
+        return NULL;
+    }
+
+    status = IoCreateDevice(
+        s_DriverObject,
+        sizeof(USBMS_PART_EXT),
+        &ntNameUs,
+        FILE_DEVICE_DISK,
+        FILE_REMOVABLE_MEDIA,
+        FALSE,
+        &partDev
+        );
+    RtlFreeUnicodeString(&ntNameUs);
+    if (!NT_SUCCESS(status)) {
+        return NULL;
+    }
+
+    partDev->Flags |= DO_DIRECT_IO;
+    partDev->AlignmentRequirement = FILE_BYTE_ALIGNMENT;
+    partDev->StackSize = 1;
+
+    partExt = (PUSBMS_PART_EXT)partDev->DeviceExtension;
+    RtlZeroMemory(partExt, sizeof(*partExt));
+    partExt->Signature = SIGNATURE_USBMS_PART;
+    partExt->DeviceObject = partDev;
+    partExt->Disk = Ext;
+    partExt->AssignedAtBoot = (BOOLEAN)(!s_BootScanComplete);
+    _snprintf(partExt->NtDeviceName, sizeof(partExt->NtDeviceName), "%s", ntName);
+    partDev->Flags &= ~DO_DEVICE_INITIALIZING;
+
+    Ext->Partitions[Index] = partExt;
+    return partExt;
+}
+
+static VOID UsbMsRefreshPartitions(PUSBMS_DISK_EXT Ext) {
+    PDRIVE_LAYOUT_INFORMATION layout = NULL;
+    NTSTATUS status;
+    ULONG newCount = 0;
+    ULONG p;
+
+    // Partition0 must stay readable while IoReadPartitionTable parses the MBR.
+    Ext->DeviceObject->Flags &= ~DO_VERIFY_VOLUME;
+
+    status = IoReadPartitionTable(Ext->DeviceObject, Ext->SectorSize, TRUE, &layout);
+    if (NT_SUCCESS(status) && layout != NULL) {
+        ULONG partCount = layout->PartitionCount;
+        if (partCount > USBMS_MAX_PARTITIONS) {
+            partCount = USBMS_MAX_PARTITIONS;
+        }
+        Ext->DiskSignature = layout->Signature;
+
+        for (p = 0; p < partCount; p++) {
+            PPARTITION_INFORMATION pi = &layout->PartitionEntry[p];
+            PUSBMS_PART_EXT partExt = UsbMsEnsurePartitionDevice(Ext, p);
+            if (partExt == NULL) {
+                continue;
+            }
+            partExt->StartingOffset = pi->StartingOffset;
+            partExt->PartitionLength = pi->PartitionLength;
+            partExt->HiddenSectors = pi->HiddenSectors;
+            partExt->PartitionNumber = p + 1;
+            partExt->PartitionType = pi->PartitionType;
+            partExt->RecognizedPartition = pi->RecognizedPartition;
+            partExt->Active = TRUE;
+            UsbMsMarkVerifyIfMounted(partExt->DeviceObject);
+
+            if (s_BootScanComplete && !partExt->AssignedAtBoot &&
+                partExt->DriveLetter == 0 &&
+                partExt->RecognizedPartition &&
+                partExt->PartitionLength.QuadPart > 0) {
+                UsbMsAssignDriveLetter(partExt->NtDeviceName, &partExt->DriveLetter);
+            }
+
+            DbgPrint("[macusb]   Partition%u: type=%02x start=%u len=%u KB\n",
+                p + 1, pi->PartitionType,
+                (ULONG)(pi->StartingOffset.QuadPart >> 9),
+                (ULONG)(pi->PartitionLength.QuadPart >> 10));
+            newCount = p + 1;
+        }
+        ExFreePool(layout);
+    } else {
+        Ext->DiskSignature = 0;
+    }
+
+    // Superfloppy fallback (no MBR): expose whole removable disk as Partition1.
+    if (newCount == 0) {
+        PUSBMS_PART_EXT partExt = UsbMsEnsurePartitionDevice(Ext, 0);
+        if (partExt != NULL) {
+            partExt->StartingOffset.QuadPart = 0;
+            partExt->PartitionLength.QuadPart =
+                (LONGLONG)((ULONGLONG)Ext->SectorCount << Ext->SectorShift);
+            partExt->HiddenSectors = 0;
+            partExt->PartitionNumber = 1;
+            partExt->PartitionType = PARTITION_FAT_16;
+            partExt->RecognizedPartition = TRUE;
+            partExt->Active = TRUE;
+            UsbMsMarkVerifyIfMounted(partExt->DeviceObject);
+
+            if (s_BootScanComplete && !partExt->AssignedAtBoot && partExt->DriveLetter == 0) {
+                UsbMsAssignDriveLetter(partExt->NtDeviceName, &partExt->DriveLetter);
+            }
+            newCount = 1;
+        }
+    }
+
+    // Deactivate any extra partition devices left over from a previous larger stick.
+    for (p = newCount; p < USBMS_MAX_PARTITIONS; p++) {
+        PUSBMS_PART_EXT oldPart = Ext->Partitions[p];
+        if (oldPart != NULL) {
+            oldPart->Active = FALSE;
+            oldPart->PartitionLength.QuadPart = 0;
+            UsbMsMarkVerifyIfMounted(oldPart->DeviceObject);
+            if (oldPart->DriveLetter != 0) {
+                UsbMsRemoveDriveLetter(&oldPart->DriveLetter);
+            }
+        }
+    }
+
+    Ext->PartitionCount = newCount;
+}
+
+static PUSBMS_DISK_EXT UsbMsFindReusableDisk(BOOLEAN IsCdRom) {
+    ULONG i;
+    for (i = 0; i < s_DiskCount; i++) {
+        PUSBMS_DISK_EXT disk = s_Disks[i];
+        if (disk != NULL && !disk->MediaPresent && disk->IsCdRom == IsCdRom) {
+            return disk;
+        }
+    }
+    return NULL;
+}
+
 static NTSTATUS UsbMsCreateLunDevice(PUSBMS_TARGET Target, UCHAR Lun) {
     UCHAR inq[36];
     ULONG sectorCount = 0, sectorSize = 0;
@@ -792,8 +1071,10 @@ static NTSTATUS UsbMsCreateLunDevice(PUSBMS_TARGET Target, UCHAR Lun) {
     PUSBMS_DISK_EXT ext;
     HANDLE hDir = NULL;
     NTSTATUS status;
+    ULONG turAttempt;
+    ULONG gen = Target->Generation;
 
-    status = UsbMsInquiry(Target, Lun, inq);
+    status = UsbMsInquiry(Target, gen, Lun, inq);
     if (!NT_SUCCESS(status)) {
         OhciBootLog("[macusb] USBMS dev %u lun %u: INQUIRY fail %08x\r\n",
             Target->UsbDev->Address, Lun, status);
@@ -801,14 +1082,21 @@ static NTSTATUS UsbMsCreateLunDevice(PUSBMS_TARGET Target, UCHAR Lun) {
     }
     pdt = inq[0] & 0x1Fu;
 
-    status = UsbMsTestUnitReady(Target, Lun);
+    // Hot-plugged flash drives can need a brief spin-up window right after USB reset.
+    for (turAttempt = 0; turAttempt < 10; turAttempt++) {
+        status = UsbMsTestUnitReady(Target, gen, Lun);
+        if (NT_SUCCESS(status) || Target->Detached) {
+            break;
+        }
+        OhciSleepMs(150);
+    }
     if (!NT_SUCCESS(status)) {
         OhciBootLog("[macusb] USBMS dev %u lun %u: TUR fail %08x\r\n",
             Target->UsbDev->Address, Lun, status);
         return status;
     }
 
-    status = UsbMsReadCapacity(Target, Lun, &sectorCount, &sectorSize);
+    status = UsbMsReadCapacity(Target, gen, Lun, &sectorCount, &sectorSize);
     if (!NT_SUCCESS(status) || sectorCount == 0 || (sectorSize != 512u && sectorSize != 2048u)) {
         OhciBootLog("[macusb] USBMS dev %u lun %u: cap fail %08x cnt=%u sz=%u\r\n",
             Target->UsbDev->Address, Lun, status, sectorCount, sectorSize);
@@ -816,6 +1104,36 @@ static NTSTATUS UsbMsCreateLunDevice(PUSBMS_TARGET Target, UCHAR Lun) {
     }
 
     isCdRom = (BOOLEAN)(pdt == 0x05u || sectorSize == 2048u);
+
+    // Reuse a previously detached disk/CD-ROM device object so NT4 never orphans
+    // mounted VPBs and replugging a boot-time stick keeps its original drive letter.
+    ext = UsbMsFindReusableDisk(isCdRom);
+    if (ext != NULL) {
+        ext->Target = Target;
+        ext->TargetGeneration = gen;
+        ext->Lun = Lun;
+        ext->WriteProtected = isCdRom;
+        ext->SectorSize = sectorSize;
+        ext->SectorShift = UsbMsLog2(sectorSize);
+        ext->SectorCount = sectorCount;
+        ext->MediaChangeCount++;
+        ext->MediaPresent = TRUE;
+
+        if (isCdRom) {
+            UsbMsMarkVerifyIfMounted(ext->DeviceObject);
+            if (s_BootScanComplete && !ext->AssignedAtBoot && ext->DriveLetter == 0) {
+                UsbMsAssignDriveLetter(ext->NtDeviceName, &ext->DriveLetter);
+            }
+            DbgPrint("[macusb] USBMS reused %s (%u x %u B, gen=%u)\n",
+                ext->NtDeviceName, sectorCount, sectorSize, ext->MediaChangeCount);
+        } else {
+            DbgPrint("[macusb] USBMS reused %s (%u MB, gen=%u)\n",
+                ext->NtDeviceName, sectorCount / 2048u, ext->MediaChangeCount);
+            UsbMsRefreshPartitions(ext);
+        }
+        return STATUS_SUCCESS;
+    }
+
     cfgInfo = IoGetConfigurationInformation();
 
     if (isCdRom) {
@@ -850,9 +1168,14 @@ static NTSTATUS UsbMsCreateLunDevice(PUSBMS_TARGET Target, UCHAR Lun) {
         ext->Signature = SIGNATURE_USBMS_DISK;
         ext->DeviceObject = devObj;
         ext->Target = Target;
+        ext->TargetGeneration = gen;
         ext->Lun = Lun;
         ext->IsCdRom = TRUE;
         ext->WriteProtected = TRUE;
+        ext->MediaPresent = TRUE;
+        ext->MediaChangeCount = 1;
+        ext->AssignedAtBoot = (BOOLEAN)(!s_BootScanComplete);
+        _snprintf(ext->NtDeviceName, sizeof(ext->NtDeviceName), "%s", ntName);
         ext->DiskNumber = cdNum;
         ext->SectorSize = sectorSize;
         ext->SectorShift = UsbMsLog2(sectorSize);
@@ -860,8 +1183,11 @@ static NTSTATUS UsbMsCreateLunDevice(PUSBMS_TARGET Target, UCHAR Lun) {
 
         devObj->Flags &= ~DO_DEVICE_INITIALIZING;
         cfgInfo->CdRomCount++;
+        if (s_DiskCount < USBMS_MAX_DISKS) {
+            s_Disks[s_DiskCount++] = ext;
+        }
 
-        {
+        if (!s_BootScanComplete) {
             CHAR arcName[96];
             STRING arcNameStr;
             UNICODE_STRING arcNameUs;
@@ -874,6 +1200,10 @@ static NTSTATUS UsbMsCreateLunDevice(PUSBMS_TARGET Target, UCHAR Lun) {
             }
             DbgPrint("[macusb] USBMS created %s -> %s (%u x %u B)\n",
                 ntName, arcName, sectorCount, sectorSize);
+        } else {
+            UsbMsAssignDriveLetter(ext->NtDeviceName, &ext->DriveLetter);
+            DbgPrint("[macusb] USBMS hot-plugged %s (%u x %u B)\n",
+                ntName, sectorCount, sectorSize);
         }
 
         RtlFreeUnicodeString(&ntNameUs);
@@ -884,7 +1214,6 @@ static NTSTATUS UsbMsCreateLunDevice(PUSBMS_TARGET Target, UCHAR Lun) {
     {
         ULONG diskNum = cfgInfo->DiskCount;
         OBJECT_ATTRIBUTES oa;
-        PDRIVE_LAYOUT_INFORMATION layout = NULL;
 
         _snprintf(ntName, sizeof(ntName), "\\Device\\Harddisk%u", diskNum);
         RtlInitString(&ntNameStr, ntName);
@@ -935,9 +1264,14 @@ static NTSTATUS UsbMsCreateLunDevice(PUSBMS_TARGET Target, UCHAR Lun) {
         ext->Signature = SIGNATURE_USBMS_DISK;
         ext->DeviceObject = devObj;
         ext->Target = Target;
+        ext->TargetGeneration = gen;
         ext->Lun = Lun;
         ext->IsCdRom = FALSE;
         ext->WriteProtected = FALSE;
+        ext->MediaPresent = TRUE;
+        ext->MediaChangeCount = 1;
+        ext->AssignedAtBoot = (BOOLEAN)(!s_BootScanComplete);
+        _snprintf(ext->NtDeviceName, sizeof(ext->NtDeviceName), "%s", ntName);
         ext->DiskNumber = diskNum;
         ext->SectorSize = sectorSize;
         ext->SectorShift = UsbMsLog2(sectorSize);
@@ -945,104 +1279,14 @@ static NTSTATUS UsbMsCreateLunDevice(PUSBMS_TARGET Target, UCHAR Lun) {
 
         devObj->Flags &= ~DO_DEVICE_INITIALIZING;
         cfgInfo->DiskCount++;
+        if (s_DiskCount < USBMS_MAX_DISKS) {
+            s_Disks[s_DiskCount++] = ext;
+        }
 
         OhciBootLog("[macusb] USBMS hd%u (%u MB)\r\n",
             diskNum, sectorCount / 2048u);
 
-        status = IoReadPartitionTable(devObj, sectorSize, TRUE, &layout);
-        if (NT_SUCCESS(status) && layout != NULL) {
-            ULONG p;
-            ULONG partCount = layout->PartitionCount;
-            if (partCount > USBMS_MAX_PARTITIONS) {
-                partCount = USBMS_MAX_PARTITIONS;
-            }
-            ext->DiskSignature = layout->Signature;
-            ext->PartitionCount = partCount;
-
-            for (p = 0; p < partCount; p++) {
-                PPARTITION_INFORMATION pi = &layout->PartitionEntry[p];
-                PDEVICE_OBJECT partDev = NULL;
-                PUSBMS_PART_EXT partExt;
-
-                _snprintf(ntName, sizeof(ntName), "\\Device\\Harddisk%u\\Partition%u", diskNum, p + 1);
-                RtlInitString(&ntNameStr, ntName);
-                if (!NT_SUCCESS(RtlAnsiStringToUnicodeString(&ntNameUs, &ntNameStr, TRUE))) {
-                    continue;
-                }
-                status = IoCreateDevice(
-                    s_DriverObject,
-                    sizeof(USBMS_PART_EXT),
-                    &ntNameUs,
-                    FILE_DEVICE_DISK,
-                    FILE_REMOVABLE_MEDIA,
-                    FALSE,
-                    &partDev
-                    );
-                RtlFreeUnicodeString(&ntNameUs);
-                if (!NT_SUCCESS(status)) {
-                    continue;
-                }
-
-                partDev->Flags |= DO_DIRECT_IO;
-                partDev->AlignmentRequirement = FILE_BYTE_ALIGNMENT;
-                partDev->StackSize = 1;
-
-                partExt = (PUSBMS_PART_EXT)partDev->DeviceExtension;
-                RtlZeroMemory(partExt, sizeof(*partExt));
-                partExt->Signature = SIGNATURE_USBMS_PART;
-                partExt->DeviceObject = partDev;
-                partExt->Disk = ext;
-                partExt->StartingOffset = pi->StartingOffset;
-                partExt->PartitionLength = pi->PartitionLength;
-                partExt->HiddenSectors = pi->HiddenSectors;
-                partExt->PartitionNumber = p + 1;
-                partExt->PartitionType = pi->PartitionType;
-                partExt->RecognizedPartition = pi->RecognizedPartition;
-                partDev->Flags &= ~DO_DEVICE_INITIALIZING;
-                ext->Partitions[p] = partExt;
-
-                DbgPrint("[macusb]   Partition%u: type=%02x start=%u len=%u KB\n",
-                    p + 1, pi->PartitionType,
-                    (ULONG)(pi->StartingOffset.QuadPart >> 9),
-                    (ULONG)(pi->PartitionLength.QuadPart >> 10));
-            }
-            ExFreePool(layout);
-        }
-
-        // Superfloppy fallback (no MBR): expose whole removable disk as Partition1.
-        if (ext->PartitionCount == 0) {
-            PDEVICE_OBJECT partDev = NULL;
-            _snprintf(ntName, sizeof(ntName), "\\Device\\Harddisk%u\\Partition1", diskNum);
-            RtlInitString(&ntNameStr, ntName);
-            if (NT_SUCCESS(RtlAnsiStringToUnicodeString(&ntNameUs, &ntNameStr, TRUE))) {
-                if (NT_SUCCESS(IoCreateDevice(
-                        s_DriverObject,
-                        sizeof(USBMS_PART_EXT),
-                        &ntNameUs,
-                        FILE_DEVICE_DISK,
-                        FILE_REMOVABLE_MEDIA,
-                        FALSE,
-                        &partDev))) {
-                    PUSBMS_PART_EXT partExt = (PUSBMS_PART_EXT)partDev->DeviceExtension;
-                    partDev->Flags |= DO_DIRECT_IO;
-                    partDev->AlignmentRequirement = FILE_BYTE_ALIGNMENT;
-                    partDev->StackSize = 1;
-                    RtlZeroMemory(partExt, sizeof(*partExt));
-                    partExt->Signature = SIGNATURE_USBMS_PART;
-                    partExt->DeviceObject = partDev;
-                    partExt->Disk = ext;
-                    partExt->StartingOffset.QuadPart = 0;
-                    partExt->PartitionLength.QuadPart = (LONGLONG)((ULONGLONG)sectorCount << ext->SectorShift);
-                    partExt->PartitionNumber = 1;
-                    partExt->PartitionType = PARTITION_FAT_16;
-                    partExt->RecognizedPartition = TRUE;
-                    partDev->Flags &= ~DO_DEVICE_INITIALIZING;
-                    ext->Partitions[0] = partExt;
-                    ext->PartitionCount = 1;
-                }
-                RtlFreeUnicodeString(&ntNameUs);
-            }
-        }
+        UsbMsRefreshPartitions(ext);
     }
 
     return STATUS_SUCCESS;
@@ -1078,16 +1322,20 @@ NTSTATUS UsbMsAttachDevice(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    RtlZeroMemory(target, sizeof(*target));
+    KeWaitForSingleObject(&target->TargetMutex, Executive, KernelMode, FALSE, NULL);
     target->InUse = TRUE;
     target->Detached = FALSE;
+    target->Generation++;
     target->UsbDev = Dev;
     target->InterfaceNumber = InterfaceNumber;
     target->BulkInEp = BulkInEp;
     target->BulkInMps = (BulkInMps != 0) ? BulkInMps : 64u;
     target->BulkOutEp = BulkOutEp;
     target->BulkOutMps = (BulkOutMps != 0) ? BulkOutMps : 64u;
-    KeInitializeMutex(&target->TargetMutex, 0);
+    target->ToggleIn = 0;
+    target->ToggleOut = 0;
+    target->NextTag = 0;
+    KeReleaseMutex(&target->TargetMutex, FALSE);
 
     // Query GET_MAX_LUN (STALL is valid per BOT spec and means single LUN 0).
     setup[0] = USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE;
@@ -1116,24 +1364,63 @@ NTSTATUS UsbMsAttachDevice(
 }
 
 VOID UsbMsDetachDevice(PUSB_DEVICE Dev) {
-    ULONG i;
+    ULONG i, d, p;
     for (i = 0; i < USBMS_MAX_DEVICES; i++) {
         if (s_Targets[i].InUse && s_Targets[i].UsbDev == Dev) {
-            s_Targets[i].Detached = TRUE;
-            KeWaitForSingleObject(&s_Targets[i].TargetMutex, Executive, KernelMode, FALSE, NULL);
-            s_Targets[i].UsbDev = NULL;
-            KeReleaseMutex(&s_Targets[i].TargetMutex, FALSE);
+            PUSBMS_TARGET target = &s_Targets[i];
+            target->Detached = TRUE;
+            KeWaitForSingleObject(&target->TargetMutex, Executive, KernelMode, FALSE, NULL);
+            target->UsbDev = NULL;
+            target->Generation++;
+
+            for (d = 0; d < s_DiskCount; d++) {
+                PUSBMS_DISK_EXT disk = s_Disks[d];
+                if (disk == NULL || disk->Target != target) {
+                    continue;
+                }
+                disk->MediaPresent = FALSE;
+                disk->MediaChangeCount++;
+                disk->Target = NULL;
+                UsbMsMarkVerifyIfMounted(disk->DeviceObject);
+                if (disk->IsCdRom && disk->DriveLetter != 0) {
+                    UsbMsRemoveDriveLetter(&disk->DriveLetter);
+                }
+                for (p = 0; p < USBMS_MAX_PARTITIONS; p++) {
+                    PUSBMS_PART_EXT part = disk->Partitions[p];
+                    if (part != NULL) {
+                        part->Active = FALSE;
+                        UsbMsMarkVerifyIfMounted(part->DeviceObject);
+                        if (part->DriveLetter != 0) {
+                            UsbMsRemoveDriveLetter(&part->DriveLetter);
+                        }
+                    }
+                }
+            }
+
+            target->InUse = FALSE;
+            KeReleaseMutex(&target->TargetMutex, FALSE);
             DbgPrint("[macusb] USBMS target %u detached\n", i);
         }
     }
 }
 
+VOID UsbMsSetBootScanComplete(VOID) {
+    s_BootScanComplete = TRUE;
+}
+
 NTSTATUS UsbMsInit(PDRIVER_OBJECT Driver) {
     HANDLE threadHandle = NULL;
     NTSTATUS status;
+    ULONG i;
 
     s_DriverObject = Driver;
     RtlZeroMemory(s_Targets, sizeof(s_Targets));
+    RtlZeroMemory(s_Disks, sizeof(s_Disks));
+    s_DiskCount = 0;
+    s_BootScanComplete = FALSE;
+    for (i = 0; i < USBMS_MAX_DEVICES; i++) {
+        KeInitializeMutex(&s_Targets[i].TargetMutex, 0);
+    }
     KeInitializeSpinLock(&s_QueueLock);
     InitializeListHead(&s_IrpQueue);
     KeInitializeEvent(&s_QueueEvent, SynchronizationEvent, FALSE);
@@ -1163,9 +1450,24 @@ NTSTATUS UsbMsInit(PDRIVER_OBJECT Driver) {
 }
 
 VOID UsbMsShutdown(VOID) {
-    ULONG i;
+    ULONG i, d, p;
     for (i = 0; i < USBMS_MAX_DEVICES; i++) {
         s_Targets[i].Detached = TRUE;
+    }
+    for (d = 0; d < s_DiskCount; d++) {
+        PUSBMS_DISK_EXT disk = s_Disks[d];
+        if (disk == NULL) {
+            continue;
+        }
+        disk->MediaPresent = FALSE;
+        if (disk->DriveLetter != 0) {
+            UsbMsRemoveDriveLetter(&disk->DriveLetter);
+        }
+        for (p = 0; p < USBMS_MAX_PARTITIONS; p++) {
+            if (disk->Partitions[p] != NULL && disk->Partitions[p]->DriveLetter != 0) {
+                UsbMsRemoveDriveLetter(&disk->Partitions[p]->DriveLetter);
+            }
+        }
     }
     s_StopWorker = TRUE;
     KeSetEvent(&s_QueueEvent, IO_NO_INCREMENT, FALSE);
