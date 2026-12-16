@@ -24,6 +24,10 @@ SECTIONS = {
     "Display.Load": "offrmbuf = offrmbuf.sys",
     "Display": 'offrmbuf = "Open Firmware Frame Buffer",files.video',
     "files.video": "offrmbuf.sys,4\r\noffrmbuf.dll,2",
+    # arcunin leaves KeyboardPeripheral's identifier empty and has no
+    # PointerPeripheral (so Setup falls back to "NO MOUSE").
+    "Map.Keyboard": 'STANDARD = ""',
+    "Map.Mouse": 'none = "NO MOUSE"',
 }
 
 # Boot media ordinal, destination, upgrade policy, fresh-install policy.

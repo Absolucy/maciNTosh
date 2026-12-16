@@ -103,24 +103,53 @@ NTHALAPI VOID KeStallExecutionProcessor(IN ULONG MicroSeconds) {
 }
 
 NTHALAPI VOID HalSweepDcache(VOID) {
-    // Sweep 64 KB of valid KSEG0 memory to evict all 32 KB L1 D-cache lines on 750/7400.
-    ULONG addr = 0x80000000u;
-    ULONG i;
+    // Evict all 32 KB (128 sets x 8 ways) of L1 D-cache via 64 KB (16 lines/set)
+    // of KSEG0. dcbf first so every load is a miss, and keep the load loop
+    // register-only: a stack touch in the loop hits one set every iteration and
+    // pins 3 of its 8 PLRU ways forever.
+    ULONG base = 0x80000000u;
+    ULONG count = (64u * 1024u) / CACHE_LINE_SIZE;
+    ULONG ptr, tmp;
     ULONG oldEe = _disable();
 
-    __asm__ __volatile__("sync" ::: "memory");
-    for (i = 0; i < (64u * 1024u) / CACHE_LINE_SIZE; i++) {
-        volatile UCHAR dummy = *(volatile UCHAR *)(addr + i * CACHE_LINE_SIZE);
-        (void)dummy;
-    }
+    __asm__ __volatile__(
+        "sync\n\t"
+        "mtctr %[cnt]\n\t"
+        "mr %[p], %[base]\n"
+    "1:\n\t"
+        "dcbf 0, %[p]\n\t"
+        "addi %[p], %[p], 32\n\t"
+        "bdnz 1b\n\t"
+        "sync\n\t"
+        "mtctr %[cnt]\n\t"
+        "mr %[p], %[base]\n"
+    "2:\n\t"
+        "lbz %[t], 0(%[p])\n\t"
+        "addi %[p], %[p], 32\n\t"
+        "bdnz 2b\n\t"
+        "sync"
+        : [p] "=&b"(ptr), [t] "=&r"(tmp)
+        : [base] "r"(base), [cnt] "r"(count)
+        : "ctr", "memory"
+    );
+
     if (oldEe) {
         _enable();
     }
-    for (i = 0; i < (64u * 1024u) / CACHE_LINE_SIZE; i++) {
-        ULONG p = addr + i * CACHE_LINE_SIZE;
-        __asm__ __volatile__("dcbf 0, %0" : : "b"(p) : "memory");
-    }
-    __asm__ __volatile__("sync ; eieio" ::: "memory");
+
+    __asm__ __volatile__(
+        "mtctr %[cnt]\n\t"
+        "mr %[p], %[base]\n"
+    "1:\n\t"
+        "dcbf 0, %[p]\n\t"
+        "addi %[p], %[p], 32\n\t"
+        "bdnz 1b\n\t"
+        "sync\n\t"
+        "eieio"
+        : [p] "=&b"(ptr)
+        : [base] "r"(base), [cnt] "r"(count)
+        : "ctr", "memory"
+    );
 }
 
 NTHALAPI VOID HalSweepDcacheRange(IN PVOID BaseAddress, IN ULONG Length) {

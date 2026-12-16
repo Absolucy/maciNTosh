@@ -173,6 +173,9 @@ ULONG     HalpGetSystemInterruptVector(
     PKAFFINITY Affinity
     );
 
+// crash.c
+VOID      HalpRegisterCrashInfo(void);
+
 // pci.c
 VOID      HalpInitializePciBus(void);
 

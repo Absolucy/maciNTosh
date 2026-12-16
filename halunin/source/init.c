@@ -78,6 +78,8 @@ NTHALAPI BOOLEAN HalInitSystem(
         cfg->AtDiskPrimaryAddressClaimed = TRUE;
         cfg->AtDiskSecondaryAddressClaimed = TRUE;
 
+        HalpRegisterCrashInfo();
+
         // Re-assert IBAT3L bit 0 after MM/phase 1 init.
         HalpSetIbat3lBigEndianBus();
         return TRUE;
