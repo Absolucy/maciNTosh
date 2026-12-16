@@ -309,6 +309,13 @@ VOID R128FlushClipped(PR128_PDEV ppdev, CLIPOBJ *pco, const RECTL *prcl) {
     }
 }
 
+static VOID R128FlushPixelCache(PR128_PDEV ppdev) {
+    // Queue a FIFO-ordered pixel cache flush/invalidate so CRTC scanout sees
+    // 2D writes in VRAM instead of leaving them trapped in the 2D pixel cache.
+    R128WaitFifo(ppdev, 1u);
+    R128MmioWrite32(ppdev, R128_PC_GUI_CTLSTAT, R128_PC_FLUSH_ALL);
+}
+
 static VOID R128EmitRect(PR128_PDEV ppdev, const RECTL *rc) {
     ULONG w = (ULONG)(rc->right - rc->left);
     ULONG h = (ULONG)(rc->bottom - rc->top);
@@ -353,6 +360,7 @@ VOID R128HwSolidFillRopClipped(
         R128MmioWrite32(ppdev, R128_DST_HEIGHT_WIDTH,
             ((ULONG)(rc.bottom - rc.top) << 16) | ((ULONG)(rc.right - rc.left) & 0x3FFFu));
         ppdev->bHwBusy = TRUE;
+        R128FlushPixelCache(ppdev);
         return;
     }
     if (pco->iDComplexity == DC_RECT) {
@@ -366,6 +374,7 @@ VOID R128HwSolidFillRopClipped(
             R128MmioWrite32(ppdev, R128_DST_HEIGHT_WIDTH,
                 ((ULONG)(clipped.bottom - clipped.top) << 16) | ((ULONG)(clipped.right - clipped.left) & 0x3FFFu));
             ppdev->bHwBusy = TRUE;
+            R128FlushPixelCache(ppdev);
         }
         return;
     }
@@ -391,6 +400,9 @@ VOID R128HwSolidFillRopClipped(
                 }
             }
         } while (more);
+        if (setupDone) {
+            R128FlushPixelCache(ppdev);
+        }
     }
 }
 
@@ -455,6 +467,7 @@ VOID R128HwMonoPatternFillClipped(
         R128MmioWrite32(ppdev, R128_DST_HEIGHT_WIDTH,
             ((ULONG)(rc.bottom - rc.top) << 16) | ((ULONG)(rc.right - rc.left) & 0x3FFFu));
         ppdev->bHwBusy = TRUE;
+        R128FlushPixelCache(ppdev);
         return;
     }
     if (pco->iDComplexity == DC_RECT) {
@@ -472,6 +485,7 @@ VOID R128HwMonoPatternFillClipped(
             R128MmioWrite32(ppdev, R128_DST_HEIGHT_WIDTH,
                 ((ULONG)(clipped.bottom - clipped.top) << 16) | ((ULONG)(clipped.right - clipped.left) & 0x3FFFu));
             ppdev->bHwBusy = TRUE;
+            R128FlushPixelCache(ppdev);
         }
         return;
     }
@@ -501,6 +515,9 @@ VOID R128HwMonoPatternFillClipped(
                 }
             }
         } while (more);
+        if (setupDone) {
+            R128FlushPixelCache(ppdev);
+        }
     }
 }
 
@@ -607,6 +624,7 @@ VOID R128HwScreenBlitRopClipped(
         }
         R128SetupScreenBlit(ppdev, gmc, dpCntl, solidColor, useSolidBrush);
         R128EmitScreenBlitRect(ppdev, &rc, offX, offY, dpCntl);
+        R128FlushPixelCache(ppdev);
         return;
     }
     if (pco->iDComplexity == DC_RECT) {
@@ -622,6 +640,7 @@ VOID R128HwScreenBlitRopClipped(
             }
             R128SetupScreenBlit(ppdev, gmc, dpCntl, solidColor, useSolidBrush);
             R128EmitScreenBlitRect(ppdev, &clipped, offX, offY, dpCntl);
+            R128FlushPixelCache(ppdev);
         }
         return;
     }
@@ -655,6 +674,9 @@ VOID R128HwScreenBlitRopClipped(
                 }
             }
         } while (more);
+        if (ppdev->bHwBusy) {
+            R128FlushPixelCache(ppdev);
+        }
     }
 }
 
@@ -856,6 +878,7 @@ BOOL R128HwTextOut(
             R128WaitFifo(ppdev, 2u);
             R128MmioWrite32(ppdev, R128_SC_TOP_LEFT, 0x00000000u);
             R128MmioWrite32(ppdev, R128_SC_BOTTOM_RIGHT, 0x1FFF1FFFu);
+            R128FlushPixelCache(ppdev);
         }
     }
 

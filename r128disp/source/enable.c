@@ -548,7 +548,22 @@ HSURF APIENTRY DrvEnableSurface(DHPDEV dhpdev) {
         goto fail;
     }
 
-    ppdev->hsurfEng = EngCreateDeviceSurface((DHSURF)ppdev, sizl, ulFormat);
+    // Clang passes 4-byte-aligned 8-byte structs like SIZEL in r4:r5, whereas
+    // MSVC/WIN32K.SYS aligns SIZEL to the r5:r6 pair and reads iFormatCompat
+    // from r7. Pass an explicit r4 pad so the registers match WIN32K.SYS.
+    {
+        typedef HSURF (APIENTRY *PFN_ENG_CREATE_DEVICE_SURFACE_PPC)(
+            DHSURF dhsurf,
+            ULONG  ulPadR4,
+            LONG   cx,
+            LONG   cy,
+            ULONG  iFormatCompat
+            );
+        PFN_ENG_CREATE_DEVICE_SURFACE_PPC pfnCreateDeviceSurface =
+            (PFN_ENG_CREATE_DEVICE_SURFACE_PPC)(PVOID)EngCreateDeviceSurface;
+        ppdev->hsurfEng = pfnCreateDeviceSurface(
+            (DHSURF)ppdev, 0, sizl.cx, sizl.cy, ulFormat);
+    }
     if (ppdev->hsurfEng == NULL) {
         goto fail;
     }

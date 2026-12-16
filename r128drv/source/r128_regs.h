@@ -69,6 +69,7 @@
 #define R128_SC_TOP_LEFT                0x16ECu
 #define R128_SC_BOTTOM_RIGHT            0x16F0u
 #define R128_GUI_STAT                   0x1740u
+#define R128_PC_GUI_CTLSTAT             0x1748u
 #define R128_HOST_DATA0                 0x17C0u
 #define R128_HOST_DATA1                 0x17C4u
 #define R128_HOST_DATA2                 0x17C8u
