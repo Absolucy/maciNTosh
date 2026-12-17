@@ -33,6 +33,6 @@ and HAL build paths.
 
 ## Rust standard library
 
-[The NT4 PowerPC console probe](rust-std/README.md) builds a private copy
-of Rust's standard library for user-mode programs. Run
+[The NT4 PowerPC console probe](rust-std/README.md) builds Rust's standard
+library for user-mode programs from Lucy's Rust checkout. Run
 `make -C nt4/rust-std check` from the repository root.

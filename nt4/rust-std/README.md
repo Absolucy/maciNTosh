@@ -1,11 +1,11 @@
 # Rust console programs on NT4 PowerPC
 
-This is an experimental user-mode build of Rust's standard library. It
-leaves the installed `+nt-ppc` sysroot and the firmware and driver builds
-alone. The sample uses an ordinary Rust `fn main()`.
+This is an experimental user-mode build of Rust's standard library. The
+NT4 support lives in the `+nt-ppc` toolchain's own library sources, gated on
+`target_arch = "powerpc"`. The sample uses an ordinary Rust `fn main()`.
 
 From the repository root run `make -C nt4/rust-std check`. All four executables
-are in `nt4/rust-std/build/out/nt4/release/`. On NT4 run
+are in `nt4/rust-std/build/out/powerpcle-pc-windows-msvc/release/`. On NT4 run
 `probe.exe C:\hello.txt` with an existing file. With no filename it only
 prints the argument count and sorted vector.
 
@@ -36,7 +36,7 @@ prints the error and sets a nonzero exit code. No external host is needed.
 
 Applications use the usual `std::net` types. The build generates a PowerPC
 import library from `ws2_32.def` with `llvm-lib`. NT4 exports the socket
-APIs but lacks `getaddrinfo` and `freeaddrinfo`. The overlay requests
+APIs but lacks `getaddrinfo` and `freeaddrinfo`. The port requests
 Winsock 2.0 and uses `gethostbyname` to copy IPv4 addresses into an owned
 iterator. On `WSAHOST_NOT_FOUND` (11001), the resolver also looks for
 IPv4 entries and aliases in the default `System32\drivers\etc\hosts`
@@ -48,11 +48,11 @@ unsupported.
 
 - `make` uses the local `+nt-ppc` compiler with matching library sources,
   nightly Cargo, Python 3, the import libraries in `../lib` and
-  `LLVM_BIN` (default `/opt/llvm-ppc-nt/bin`). Tested with Lucy's Rust
-  checkout at `cd99cb06221b87782ffc3fbeefb4acaac9c52be7`.
-  The overlay depends on that source layout and Cargo's internal
-  `__CARGO_TESTS_ONLY_SRC_ROOT` override. After updating the toolchain
-  run `make -B` to refresh the copy.
+  `LLVM_BIN` (default `/opt/llvm-ppc-nt/bin`). The toolchain is a stage1
+  build of Lucy's Rust checkout (`~/Code/rust`, branch `ppc-nt-oh-god-why`)
+  linked as `+nt-ppc`. Its `rust-src` points at that checkout, so
+  `-Zbuild-std` compiles the NT4 library changes in place. Cargo does not
+  notice edits to those sources, so run `make -B` after changing them.
 - `make imports` checks the PE headers and resolves every named import
   against the PowerPC DLLs from the NT4 Workstation CD. It needs
   `pefile`, `7z` and the ISO (override `ISO` to change the path).
@@ -66,11 +66,12 @@ unsupported.
 
 ## Scope
 
-`prepare.py` derives a target with OS-managed TLS and SEH unwinding, copies
-Rust's library into the ignored build directory and adapts its Windows code.
-The linker uses a small CRT-free entry point, commits the full 2 MiB main
-stack, and imports `_CxxThrowException` and `__CxxFrameHandler` from
-`MSVCRT.dll` via `msvcrt.def`. The build uses ThinLTO and `panic_unwind`
+The builtin `powerpcle-pc-windows-msvc` target uses OS-managed TLS
+(`TlsAlloc`) and SEH unwinding. Rust's Windows library code picks
+NT4-compatible paths on that target. The linker uses a small CRT-free
+entry point, commits the full 2 MiB main stack, and imports
+`_CxxThrowException` and `__CxxFrameHandler` from `MSVCRT.dll` via
+`msvcrt.def`. The build uses ThinLTO and `panic_unwind`
 (without backtraces or XP/Vista stack-overflow handlers). Missing newer
 Windows APIs can still cause link failures as more code becomes reachable.
 

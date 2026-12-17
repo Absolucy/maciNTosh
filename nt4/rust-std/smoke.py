@@ -135,7 +135,7 @@ def program(work, pe):
 
 with tempfile.TemporaryDirectory() as tmp:
     work = Path(tmp)
-    names = program(work, pefile.PE("build/out/nt4/release/probe.exe"))
+    names = program(work, pefile.PE("build/out/powerpcle-pc-windows-msvc/release/probe.exe"))
     result = run_image(work, 512)
     flag, status, size = struct.unpack_from("<III", result)
     if flag > 1:
