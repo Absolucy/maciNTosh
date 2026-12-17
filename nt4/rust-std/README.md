@@ -4,7 +4,7 @@ This is an experimental user-mode build of Rust's standard library. It
 leaves the installed `+nt-ppc` sysroot and the firmware and driver builds
 alone. The sample uses an ordinary Rust `fn main()`.
 
-From the repository root run `make -C nt4/rust-std check`. All three executables
+From the repository root run `make -C nt4/rust-std check`. All four executables
 are in `nt4/rust-std/build/out/nt4/release/`. On NT4 run
 `probe.exe C:\hello.txt` with an existing file. With no filename it only
 prints the argument count and sorted vector.
@@ -66,12 +66,13 @@ unsupported.
 
 ## Scope
 
-`prepare.py` derives a target with OS-managed TLS, copies Rust's library
-into the ignored build directory and adapts its Windows code. The linker
-uses a small CRT-free entry point and commits the full 2 MiB main stack.
-The build uses ThinLTO and immediate abort. Panics have no unwinding or
-backtraces. Missing newer Windows APIs can still cause link failures as
-more code becomes reachable.
+`prepare.py` derives a target with OS-managed TLS and SEH unwinding, copies
+Rust's library into the ignored build directory and adapts its Windows code.
+The linker uses a small CRT-free entry point, commits the full 2 MiB main
+stack, and imports `_CxxThrowException` and `__CxxFrameHandler` from
+`MSVCRT.dll` via `msvcrt.def`. The build uses ThinLTO and `panic_unwind`
+(without backtraces or XP/Vista stack-overflow handlers). Missing newer
+Windows APIs can still cause link failures as more code becomes reachable.
 
 TLS cleanup is explicit for Rust-created worker threads. Foreign threads
 and the main thread have no automatic destructor callback. Process

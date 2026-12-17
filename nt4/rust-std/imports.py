@@ -33,6 +33,7 @@ def check(exe, iso):
             "PPC/ADVAPI32.DL_",
             "PPC/NTDLL.DLL",
             "PPC/WS2_32.DL_",
+            "PPC/MSVCRT.DL_",
         )
         for cab in Path(work).glob("*.DL_"):
             extract(cab)

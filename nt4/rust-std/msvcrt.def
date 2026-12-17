@@ -1,0 +1,4 @@
+LIBRARY MSVCRT.dll
+EXPORTS
+_CxxThrowException
+__CxxFrameHandler

@@ -8,4 +8,4 @@ for arg do
     esac
     args+=("$arg")
 done
-exec "$LLVM_BIN/lld-link" "${args[@]}" /nodefaultlib /entry:start /subsystem:console,4.0 /stack:2097152,2097152 /errorlimit:0 "$dir"/../lib/{KERNEL32,NTDLL,ADVAPI32}.LIB "$dir/build/runtime.obj" "$dir/build/ws2_32.lib"
+exec "$LLVM_BIN/lld-link" "${args[@]}" /nodefaultlib /entry:start /subsystem:console,4.0 /stack:2097152,2097152 /errorlimit:0 "$dir"/../lib/{KERNEL32,NTDLL,ADVAPI32}.LIB "$dir/build/runtime.obj" "$dir/build/ws2_32.lib" "$dir/build/msvcrt.lib"

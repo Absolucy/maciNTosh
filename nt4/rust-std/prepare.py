@@ -43,12 +43,7 @@ def span(path, start, end, new):
     path.write_text(source[:a] + new + source[b:])
 
 
-# Select existing abort-only and no-backtrace implementations.
-replace(
-    lib / "panic_unwind/src/lib.rs",
-    'not(target_arch = "arm")',
-    'not(any(target_arch = "arm", target_arch = "powerpc"))',
-)
+# Select existing no-backtrace implementation.
 for module in ("lib.rs", "backtrace/mod.rs", "symbolize/mod.rs"):
     replace(
         lib / "backtrace/src" / module,
@@ -89,6 +84,11 @@ span(
 )
 replace(
     sys / "time/windows.rs", "GetSystemTimePreciseAsFileTime", "GetSystemTimeAsFileTime"
+)
+
+# NT4 predates AddVectoredExceptionHandler (XP) and SetThreadStackGuarantee (Vista).
+(pal / "stack_overflow.rs").write_text(
+    "pub fn reserve_stack() {}\npub fn init() {}\n"
 )
 
 # NT4 predates FLS. Run destructors explicitly on Rust-created threads.
