@@ -1,151 +1,223 @@
+# Windows NT for Power Macintosh (maciNTosh)
 
-# Windows NT for Power Macintosh
+ARC firmware, stage 1 bootloaders, Windows NT 4.0 PowerPC HAL and device drivers, partitioning tools, and cross-build infrastructure for running Windows NT on PowerPC Macintosh hardware. This repository is a personal fork of [Wack0/maciNTosh](https://github.com/Wack0/maciNTosh) focused primarily on Mac99 (Uni-North / KeyLargo) systems and NT 4.0 PowerPC.
 
-This repository currently contains the source code for the ARC firmware and its loader, targeting Power Macintosh systems using the *Gossamer* architecture (that is, MPC106 "Grackle" memory controller and PCI host, and "Heathrow" or "Paddington" super-I/O chip on the PCI bus). That is, the following systems:
+## Table of Contents
 
-* Power Macintosh G3 (beige)
-* Macintosh PowerBook G3 Series *"Wallstreet"*, *"PDQ"*
-* iMac G3 (tray-loading)
-* Power Macintosh G3 (Blue & White) *"Yosemite"*
-* Macintosh PowerBook G3 Bronze Keyboard *"Lombard"* 
-* Power Macintosh G4 PCI *"Yikes!"*
+- [Supported hardware](#supported-hardware)
+  - [Mac99 (Uni-North)](#mac99-uni-north)
+  - [Gossamer (Grackle)](#gossamer-grackle)
+  - [OS compatibility](#os-compatibility)
+- [Repository layout](#repository-layout)
+- [Firmware and driver features](#firmware-and-driver-features)
+  - [ARC firmware](#arc-firmware)
+  - [Windows NT 4.0 drivers in this repository](#windows-nt-40-drivers-in-this-repository)
+- [Installing Windows NT](#installing-windows-nt)
+  - [Partitioning](#partitioning)
+  - [Installing on Mac99 (USB or CD)](#installing-on-mac99-usb-or-cd)
+  - [Manual and Gossamer CD installation](#manual-and-gossamer-cd-installation)
+  - [Dual-booting Mac OS 8/9 and Mac OS X](#dual-booting-mac-os-89-and-mac-os-x)
+- [Building](#building)
+  - [ARC firmware](#building-arc-firmware)
+  - [C drivers and HAL (NT 4.0)](#c-drivers-and-hal-nt-40)
+  - [Rust kernel drivers (NT 4.0)](#rust-kernel-drivers-nt-40)
+  - [Tools, utilities, and Rust std](#tools-utilities-and-rust-std)
+- [Known issues](#known-issues)
+- [License and acknowledgements](#license-and-acknowledgements)
 
-The repository additionally contains the source code for the ARC firmware and its loader, targeting PowerPC Macintosh systems using the *Mac99* architecture (the first iteration of which being the "Uni-North" memory controller and PCI host, and "KeyLargo" super-I/O chip on the PCI bus; later derivatives like "Intrepid" are also supported). That is, the following systems:
+## Supported hardware
 
-* PowerBook G3 Firewire *"Pismo"*
-* iBook G3
-* iBook G4
-** The mid-2005 iBook G4 (`PowerBook6,7`) uses a USB mouse internally and therefore mouse will not work yet.
-* PowerBook G4
-** The early 2005 and later PowerBook G4s (`PowerBook6,8` and `PowerBook5,6` and later) use a USB keyboard and mouse and are therefore currently not practically supported.
+### Mac99 (Uni-North)
 
-The following systems are theoretically supported, but currently not practically supported due to the lack of USB drivers:
+Systems using the Uni-North memory controller / PCI host and KeyLargo super-I/O chip, as well as later derivatives such as Pangea and Intrepid:
 
-* iMac G3 (slot-loading)
-* iMac G4
-* Power Macintosh G4 (AGP *"Sawtooth"* and later)
+- Power Macintosh G4 (AGP "Sawtooth" and later) - verified booting installed Windows NT 4.0 Workstation to the desktop on real Sawtooth hardware with the full driver stack (`halunin`, `atapimio`, `macusb`, `r128mp`/`r128disp`, `macsnd`, `gmacdrv`)
+- iMac G3 (slot-loading) and iMac G4
+- PowerBook G3 FireWire ("Pismo")
+- iBook G3 and iBook G4
+- PowerBook G4
 
-There may be issues on your hardware.
+Mac99 systems with USB-only input (desktops, iMacs, and 2005+ laptops) are supported through the OHCI USB driver (`macusb.sys`). Hardware outside the verified Sawtooth configuration (especially non-AWACS/Screamer audio codecs and non-Rage 128 GPUs) may have quirks or fall back to basic drivers.
 
-See [Macintosh Properties](macpanel/README.md) for the NT 4.0 PowerPC Control Panel applet, its companion driver and the Mac99 firmware and driver updates.
+### Gossamer (Grackle)
 
-## Drivers present in ARC firmware
+Systems using the MPC106 "Grackle" memory controller / PCI host and Heathrow or Paddington super-I/O chip:
 
-* Cuda and PMU
-	* ADB keyboard
-* Flat 32bpp video framebuffer, set up by the loader. Both ATI and nVidia hardware is supported, although some nVidia GPUs do not currently work.
-* Mac I/O internal IDE controllers, forked from OpenBIOS (**there are no drivers for PCI IDE controllers!**)
-	* Includes the ATA-6 controllers used on some later Mac99 systems (Intrepid, U2).
-	* ARC uses LBA48 for transfers past 128 GiB on capable IDE drives. The disk must fit in 4,294,967,295 sectors (just under 2 TiB at 512 bytes per sector). The NT boot partition still has its own 8030 MiB limit. Check that the installed OS and its disk driver support high sectors before using them.
-* On pre-Mac99 systems, MESH SCSI controller.
-* USB OHCI forked from OpenBIOS (**on pre-Mac99 systems, broken, nonworking, and initialisation code commented out**)
+- Power Macintosh G3 (beige)
+- PowerBook G3 Series ("Wallstreet", "PDQ")
+- iMac G3 (tray-loading)
+- Power Macintosh G3 (Blue & White "Yosemite")
+- PowerBook G3 Bronze Keyboard ("Lombard")
+- Power Macintosh G4 PCI ("Yikes!")
 
-## Drivers currently done for NT
+Gossamer firmware and loaders are retained from upstream. The newer Mac99 drivers and tools in this fork target Mac99 / NT 4.0.
 
-* HAL for *Gossamer* chipset, including: NT boot time framebuffer, super I/O interrupt controller, Grackle PCI bus support, Cuda and PMU (including low level ADB), serial port for kernel debugging only
-* HAL for *Mac99* chipset, including: NT boot time framebuffer, MPIC interrupt controller, support for all 3 PCI busses on Uni-North (of which one is AGP, but only the PCI subset is supported), PMU (including low level ADB), serial port for kernel debugging only
-* Mac I/O internal IDE controllers and ATA-6 controllers, forked from `atapi.sys` from NT4 DDK
-* General HID/storage driver, intended to also contain a USB stack in future but currently only implements ADB keyboard/mouse and ramdisk as floppy drive for installing drivers at text setup time
-* Flat 32bpp video framebuffer miniport driver
+### OS compatibility
 
-## Software compatibility
+- **Windows NT 4.0 PowerPC:** Primary target for all drivers, `macpanel`, `smb2`, and Rust toolchain work in this fork.
+- **Windows NT 3.51 PowerPC:** Supported by the ARC firmware for RTM and later builds. NT 3.51 betas (build 944 and below) need kernel patches for processor detection. The NT 4.0 drivers in this fork (`halunin`, `macusb`, `r128`, `macsnd`, `gmacdrv`, `atapimio`, `smb2fs`) target NT 4.0.
+- **Windows NT 3.5:** Unsupported (PowerPC 601 only).
 
-NT 3.51 RTM and higher. NT 3.51 betas (build 944 and below) will need kernel patches to run due to processor detection bugs. NT 3.5 will never be compatible, as it only supports PowerPC 601.
-(The additional suspend/hibernation features in NT 3.51 PMZ could be made compatible in theory but in practise would require all of the additional drivers for that to be reimplemented.)
+## Repository layout
 
-## Installing
+| Path | Description | Details |
+| :--- | :--- | :--- |
+| `arcloader_unin/`, `arcunin/` | Mac99 stage 1 Open Firmware loader and stage 2 ARC firmware | C, devkitPPC |
+| `arcloader_grackle/`, `arcgrackle/` | Gossamer/Grackle New World stage 1 loader and stage 2 ARC firmware | C, devkitPPC |
+| `arcloaderold_grackle/` | Gossamer/Grackle Old World stage 1 bootloader | Retro68; see [readme.md](arcloaderold_grackle/readme.md) |
+| `OldWorldIsoBuilder/` | Hybrid APM/ISO-9660 builder for Old World boot media | C; see [readme.md](OldWorldIsoBuilder/readme.md) |
+| `baselibc/` | Freestanding C library for big-endian stage 1 loaders (`arc*/baselibc/` holds little-endian builds) | C |
+| `arcpart/` | Keyboard-driven Rust (`no_std`) partition viewer, planner, and Mac-preserving layout tool for Mac99 ARC | Rust; see [arcpart/README.md](arcpart/README.md) |
+| `halunin/` | Mac99/Uni-North Windows NT 4.0 HAL (`halunin.dll`) | C, LLVM |
+| `crates/` | Rust NT 4.0 kernel driver workspace (`nt4-ddk-sys`, `nt4-drv`, `atapimio`, `smb2fs`, `hello-drv`) | Rust (`+nt-ppc`) |
+| `macusbdrv/` | Mac99 OHCI USB driver (`macusb.sys`): hubs, HID keyboard/mouse, hot-plug mass storage, setup ramdisk | C, LLVM |
+| `r128drv/`, `r128disp/` | ATI Rage 128 / Pro / Mobility NT 4.0 video miniport (`r128mp.sys`) and 2D GDI display driver (`r128disp.dll`) | C, LLVM |
+| `macsnddrv/` | Apple AWACS/Screamer DAVBus kernel audio driver (`macsnd.sys`) and WinMM wave/mixer DLL (`macsnd.dll`) | C, LLVM |
+| `gmacdrv/` | Apple GMAC (SunGEM) Ethernet NDIS 4 miniport (`gmacdrv.sys`) | C, LLVM |
+| `macpanel/` | Native NT 4.0 "Macintosh Properties" Control Panel applet (`macintosh.cpl`), `macinfo.sys`, and USB installer packager | Rust + C; see [macpanel/README.md](macpanel/README.md) |
+| `smb2/` | Native Rust SMB 2.0.2 - 3.1.1 user-mode client, GUI/tray manager, and CLI (`smb2mount.exe`) for `smb2fs.sys` | Rust (`+nt-ppc`); see [smb2/README.md](smb2/README.md) |
+| `nt4/` | NT 4.0 PowerPC SDK/DDK/HAL/CRT headers, import libraries, and experimental Rust `std` support | See [nt4/README.md](nt4/README.md) and [nt4/rust-std/README.md](nt4/rust-std/README.md) |
+| `boot_files/`, `boot_files_unin/` | HFS boot volume templates (`boot.img`, `System`) for Gossamer and Mac99 | Assets |
+| `inc/` | Shared C headers used across firmware and NT drivers | C |
 
-### Preliminary
+## Firmware and driver features
 
-* Grab binaries for your system from the releases page.
-* For Gossamer/Grackle systems, burn the image to optical media. Be sure to use the correct image for your system: use `nt_arcfw_grackle_ow.iso` for an Old World system (PowerMac G3 beige, PowerBook G3 Wallstreet/PDQ) and `nt_arcfw_grackle.iso` for a New World system (iMac G3 tray-loading, PowerMac G3 blue&white, PowerBook G3 Lombard, PowerMac G4 Yikes).
-	* For Mac99 systems, you can write the image to a USB drive.
+### ARC firmware
 
-### Partitioning Disk
+- **Cuda and PMU:** ADB keyboard input and system control.
+- **Video framebuffer:** Flat 32bpp framebuffer configured by the stage 1 loader on ATI and Nvidia hardware (some Nvidia GPUs do not work).
+- **Internal IDE:** Mac I/O IDE and ATA-6 (Intrepid, U2) controllers forked from OpenBIOS. Supports LBA48 past 128 GiB up to 4,294,967,295 sectors (just under 2 TiB at 512 bytes/sector). The NT boot partition still has an 8030 MiB CHS limit. PCI IDE controllers are not supported.
+- **SCSI (pre-Mac99):** MESH SCSI controller on Gossamer systems.
+- **USB OHCI (Mac99):** Keyboard and USB mass storage support in `arcunin` (broken and disabled on pre-Mac99 systems).
+- **Mac99 firmware additions:** Standard PE image loading (for `arcpart.exe`), off-target partition metadata backup and verification, and a `Start Windows NT Setup` menu entry that locates `\ppc\setupldr` on USB or optical media.
 
-* Boot your PowerMac from the burned optical media.
-	* For Mac99 laptops, you can boot to Open Firmware and use the command `probe-usb multi-boot` to show the boot menu with USB device present.
-* When you get to ARC firmware menu, go to `Run firmware setup`, then `Repartition disk for NT installation`.
-* The disk partitioner will first let you enter partition size of the NT partition (up to the 16383x16x63 CHS limit, minus 32 MB ARC system partition + 1 MB for partition tables / MBR backup / OS 9 drivers / ARC environment variable storage, giving a maximum possible size of 8030 MB), then will drop to a menu allowing the creation of additional Mac partitions.
-	* If you choose an NT partition size over 2GB, the partition will be formatted to NTFS.
-		* Please be aware that in releases before 2024-11-11, the NTFS version used for formatting is **incompatible with NT 3.51**, so if you want to install NT 3.51, use a partition size that is 2GB or lower.
-	* After adding a partition to the list, the only way to remove from the list is by cancelling the operation and starting the partitioner again.
-* After you have created all Mac partitions you want, choose `Finish partitioning and install`, and confirm the operation.
-* When finished, the partitioner will ask to `Press any key to restart`. Do so, and boot your PowerMac from the CD or USB drive again.
+### Windows NT 4.0 drivers in this repository
 
-### Installing NT
+- **`halunin.dll` (`halunin/`):** Mac99/Uni-North HAL with boot framebuffer, MPIC interrupt controller, all three Uni-North PCI buses (AGP in PCI mode), PMU/ADB, serial kernel debugging, disk-backed ARC environment variables, and bugcheck diagnostics.
+- **`atapimio.sys` (`crates/atapimio/`):** Open-source Rust Mac-IO IDE / ATA-6 SCSI miniport driver with DBDMA and LBA48 support.
+- **`macusb.sys` (`macusbdrv/`):** OHCI USB stack supporting multiple controllers, USB hubs, HID keyboards and mice, hot-plug and media-swap USB mass storage, USB topology reporting for `macpanel`, and the text-mode setup ramdisk.
+- **`r128mp.sys` and `r128disp.dll` (`r128drv/`, `r128disp/`):** ATI Rage 128, Rage 128 Pro, and Rage 128 Mobility M3/M4 miniport and display driver with 2D hardware acceleration, hardware cursor, mode switching, and DAC gamma ramp control.
+- **`macsnd.sys` and `macsnd.dll` (`macsnddrv/`):** Apple KeyLargo/Heathrow DAVBus audio driver for AWACS/Screamer codecs, exposing WinMM wave playback, master/wave mixer controls, and speaker/headphone jack routing.
+- **`gmacdrv.sys` (`gmacdrv/`):** Apple GMAC (SunGEM) Ethernet NDIS 4 miniport driver.
+- **`macinfo.sys` and `macintosh.cpl` (`macpanel/`):** Native NT 4.0 Control Panel applet and companion driver showing CPU/cache/thermal/fan readings, Rage 128 gamma, MacSnd volume/routing, ARC default boot selection, Open Firmware `/options` NVRAM values, live USB device tree, and hardware checks.
+- **`smb2fs.sys` and `smb2mount.exe` (`crates/smb2fs/`, `smb2/`):** Native Rust SMB 2.0.2 - 3.1.1 network drive client and kernel filesystem bridge supporting direct TCP/445, NTLMv2 and guest auth, and HMAC-SHA256 / AES-128-CMAC signing.
 
-* For Gossamer/Grackle systems, if ARC firmware does not show `drivers.img ramdisk loaded`, go to `Run firmware setup`, then `Load driver ramdisk` - make sure it succeeds before continuing.
-* **Mac99 USB installer (NT 4.0)**. If the stick includes the [NT installer partition](arcpart/README.md#build-the-boot-stick), choose `Start Windows NT Setup`. ARC runs the first `\ppc\setupldr` it finds, checking hard disk partitions before optical drives. To pick one yourself, choose `Run a program` and enter its path, such as `hd01p1:\ppc\setupldr` when ARC lists the USB stick as `hd01`. Leave the stick connected through Setup.
-* **CD installation**. Eject the firmware CD and insert the NT 4 or NT 3.51 CD. On Mac99 systems, use `Run firmware setup` to eject the CD.
-	* Choose `Run a program` and enter `cd:\ppc\setupldr`, or on Mac99 choose `Start Windows NT Setup`. With multiple optical drives, use the drive listed by ARC, such as `cd01:` or `cd02:`.
-	* If ARC reports `The file or device does not exist`, return to `Run a program` and try again.
-* NT setupldr will start.
-	* You will receive the message `Setup could not determine the type of computer you have`.
-	* Choose `Other` (default selected option), just press `Enter` when asked for hardware support disk.
-	* Pick your system from the list - all are equivalent and will load the correct HAL for your system, which is either the Gossamer chipset HAL `halgoss` or the Mac99 chipset HAL `halunin`.
-* Next you will receive the message `Setup could not determine the type of one or more mass storage drivers installed in your system`. Two drivers need to be loaded at this point:
-	* press `S` to pick a driver, choose `Other` from the list, press `Enter` when asked for hardware support disk
-	* Choose the first driver `Mac I/O IDE Controller`
-	* follow the previous steps again, but this time choose the second driver `PowerMac General HID & Storage`
-	* finally, press Enter to continue
-* You will receive the message `Setup could not determine the type of video adapter installed in the system`. Choose `Other` from the list, press `Enter` when asked for hardware support disk, and choose the correct option depending on the OS you are installing.
-	* There are two options in this list; `Open Firmware Frame Buffer` is for NT 4, `Open Firmware Frame Buffer (NT 3.x)` is for NT 3.51.
-* NT will boot and text setup will start. Go through the text setup.
-* Under `Setup has determined that your computer contains the following hardware and software components`, change `Keyboard` from `Unknown` to `XT, AT or Enhanced Keyboard (83-104 keys)` and `Pointing Device` from `Unknown` to `No Mouse or Other Pointing Device`.
-* Choose the `C:` drive from the partition list. If you chose to create an NT partition of size 2GB or less, it must be formatted.
-* If you chose to create an NT partition of over 2GB in size, errors will be found by the disk examination process which will require a reboot. You will need to boot back into the ARC firmware from the CD or USB drive and follow the "Installing NT" steps again to get back to this point.
-	* On the second attempt, disk examination will succeed, so just choose the `C:` partition again in the NT text setup partition selector.
-* Proceed through the rest of NT text and graphical setup as normal.
+> [!NOTE]
+> Gossamer HAL (`halgoss`), the Open Firmware flat framebuffer miniport (`offrmbuf`), and the legacy ADB HID/ramdisk driver are not rebuilt from this tree and continue to come from the release/ramdisk images when needed on Gossamer or as Setup fallbacks.
 
-## Known issues (Grackle/Gossamer)
+## Installing Windows NT
 
-* On a laptop system you may wish to remove the battery. At least on Lombard, the only way to power off the system when it bugchecks is via PMU reset or via total power removal.
-	* That said, PMU reset on Wallstreet/PDQ is easier, done via keyboard combination.
-* Currently the implemented drivers are the bare minimum to run and use NT.
-* I have observed PMU hard shutdowns on NT boot, fixed only by a PMU reset. No idea what caused this.
-* On Old World systems, if you have trouble booting to something that isn't the ARC firmware, holding `Esc` on boot will cause ARC firmware devices to be skipped.
+### Partitioning
 
-## Known issues (Mac99)
+- **Mac99 (recommended): `arcpart` Partition Editor.** Boot the Mac99 USB stick from Open Firmware (for example `probe-usb multi-boot` or booting `BootX` from the USB device) and open `Run firmware setup` -> `Partition editor`. `arcpart` can either keep existing `Apple_HFS`/`Apple_HFSX` volumes while allocating NT space ahead of them, or plan a full replacement with optional Mac OS 9, Mac OS X, Linux, and OpenBSD/macppc partitions. ARC writes an off-target metadata backup to the USB stick and verifies written sectors before reboot. See [arcpart/README.md](arcpart/README.md) for the full workflow and safety checks.
+- **Legacy firmware repartitioner (Gossamer and Mac99):** Under `Run firmware setup` -> `Repartition disk for NT installation`, choose an NT partition size up to 8030 MiB (16383x16x63 CHS minus 32 MiB ARC System and 1 MiB boot/metadata overhead) and optionally add Mac partitions, then choose `Finish partitioning and install` and reboot.
+  - NT partitions over 2 GiB are formatted as NTFS by ARC. In upstream releases prior to 2024-11-11, this NTFS version is incompatible with NT 3.51; keep the NT partition at 2 GiB or smaller for NT 3.51.
 
-* As USB drivers are not working yet, only laptop systems are supported.
-* Currently the implemented drivers are the bare minimum to run and use NT.
+### Installing on Mac99 (USB or CD)
 
-## Dualboot quirks
+1. **Automated Mac99 USB installer (NT 4.0):** You can package a Mac99 USB installer image with `macpanel/installer.py --mac99 framebuffer` or `--mac99 rage128` to pre-configure `halunin`, `macusb`, `atapimio`, `macsnd`, `gmacdrv`, `macpanel`, and the selected display stack so text-mode Setup does not require manual OEM disk prompts. See [macpanel/README.md](macpanel/README.md#fresh-installs-with-the-mac99-driver-set) for prerequisites and exact commands.
+2. **Starting Setup from USB:** With an installer partition on the USB stick, choose `Start Windows NT Setup` in the ARC menu (ARC launches the first `\ppc\setupldr` it finds on hard disk partitions, then optical drives), or pick a specific partition via `Run a program` (for example `hd01p1:\ppc\setupldr`). Keep the USB stick connected throughout Setup.
+3. **Starting Setup from CD:** Use `Run firmware setup` to eject the firmware disc, insert the NT 4.0 PowerPC CD, and choose `Start Windows NT Setup` or `Run a program` with `cd:\ppc\setupldr` (or `cd01:`, `cd02:` when multiple optical drives are present).
 
-If you create additional Mac partitions, please make note of the following:
-* The Mac partitions are listed in the partition table as HFS partitions but are not formatted. Use Disk Utility from OS X 10.1 or above to format the partitions. (Erase the **volumes**, not the **drive**!)
-	* For releases after 2024-11-11 you can now also boot into OS 9, which will show dialogs for formatting every unformatted partition on startup.
-* The OS X installer, and just booting OS 8/OS 9, will error if a valid MBR is present on the disk at all, which is required for NT. In ARC firmware, go to `Run firmware setup` then `Reboot to OSX install or OS8/OS9` if you wish to boot to those listed operating systems.
-	* For releases after 2024-11-11 ARC firmware now patches OS8/9 driver code when writing to disk such that booting to OS8/9 does not need this option, however if the on-disk driver partitions are updated by any means this will be required again.
-	* Booting back to the ARC firmware will fix the MBR, so be sure to always use this option when unsure.
-	* In particular, formatting the created HFS partitions in OS X 10.2 and 10.3 will not work when a valid MBR is present!
+### Manual and Gossamer CD installation
 
-## Building ARC firmware
+For Gossamer systems (burn `nt_arcfw_grackle_ow.iso` for Old World or `nt_arcfw_grackle.iso` for New World) or manual OEM-disk installs:
 
-You need devkitPPC. Additionally, a `libgcc.a` compiled for `powerpcle` must be present in `arcgrackle/gccle`. If you need to find one, it should be present on any Void Linux mirror, the current filename to search for as of 2024-07-12 is `cross-powerpcle-linux-gnu-0.34_1.x86_64.xbps` - decompress it by `zstdcat cross-powerpcle-linux-gnu-0.34_1.x86_64.xbps -o cross-powerpcle-linux-gnu-0.34_1.x86_64.tar`, then pull the file out of the tarball: `usr/lib/gcc/powerpcle-linux-gnu/10.2/libgcc.a`.
+1. On Gossamer, confirm ARC shows `drivers.img ramdisk loaded` (otherwise run `Run firmware setup` -> `Load driver ramdisk`).
+2. Swap to the NT CD and run `cd:\ppc\setupldr` from `Run a program`. If ARC reports `The file or device does not exist`, retry from `Run a program`.
+3. When prompted for computer type, choose `Other`, press `Enter` for the hardware support disk, and pick your system to load `halgoss` (Gossamer) or `halunin` (Mac99).
+4. When prompted for mass storage drivers, press `S`, select `Other`, and add `Mac I/O IDE Controller`. Repeat to add `PowerMac General HID & Storage` (or `MacUsb` on Mac99 USB ramdisks), then press `Enter` to continue.
+5. When prompted for the video adapter, choose `Other`, press `Enter`, and select `Open Firmware Frame Buffer` (NT 4.0) or `Open Firmware Frame Buffer (NT 3.x)` (NT 3.51). On Mac99 with a Rage 128, you can install `r128mp.sys` + `r128disp.dll` after Setup or use the `--mac99 rage128` installer profile.
+6. In text-mode Setup under detected hardware, set `Keyboard` to `XT, AT or Enhanced Keyboard (83-104 keys)` and `Pointing Device` to `No Mouse or Other Pointing Device` unless your driver image handles input detection automatically.
+7. Select `C:` from the partition list. Partitions of 2 GiB or smaller must be formatted in Setup. Partitions larger than 2 GiB (pre-formatted as NTFS by ARC) trigger a disk examination error and reboot on the first pass; boot back into ARC and re-run Setup to proceed past examination.
+8. Complete text-mode and graphical Setup as normal.
 
-* Ensure `DEVKITPPC` environment variable is set to your devkitPPC directory, usually `/opt/devkitpro/devkitPPC`
-* Build the big endian libc: `cd baselibc ; make ; cd ..`
-* Build the ARC firmware loader: `cd arcloader_grackle ; make ; cd ..`
-	* For Mac99, use the `arcloader_unin` folder instead.
-* Build the little endian libc: `cd arcgrackle/baselibc ; make ; cd ../..`
-	* For Mac99, use the `arcunin/baselibc` folder instead.
-* Build the ARC firmware itself: `cd arcgrackle ; make ; cd ..`
-	* For Mac99, use the `arcunin` folder instead.
+### Dual-booting Mac OS 8/9 and Mac OS X
 
-Replace `stage1.elf` and `stage2.elf` inside the release image. For recreating the image from a folder dump, use your preferred tool to create a hybrid HFS+ISO image, make sure `System` folder is blessed and `BootX` file is of type `tbxi`.
+- Additional Mac partitions created by ARC are unformatted HFS entries. Format the volumes (not the whole disk) in Mac OS X 10.1+ Disk Utility, or boot Mac OS 9 (releases after 2024-11-11) and let it offer to initialize each unformatted volume.
+- The Mac OS X installer and Mac OS 8/9 booters reject disks with a valid MBR. Use `Run firmware setup` -> `Reboot to OSX install or OS8/OS9` in ARC to hide the MBR before booting those environments. Booting back into ARC restores the MBR automatically.
+- Releases after 2024-11-11 patch the on-disk Mac OS 8/9 driver partitions so ordinary OS 8/9 boots do not require hiding the MBR, unless another tool overwrites those driver partitions. Formatting HFS partitions inside Mac OS X 10.2/10.3 still requires hiding the MBR first.
 
-Please note that `stage1.elf` must not be larger than 16KB and `stage2.elf` must not be larger than 224KB.
+## Building
 
-For building the Old World bootloader, see its readme, for creating an Old World ISO image, see OldWorldIsoBuilder.
+### Building ARC firmware
 
-## Acknowledgements
+Requires `devkitPPC` (set `DEVKITPPC`, typically `/opt/devkitpro/devkitPPC`) and a little-endian `powerpcle` `libgcc.a` placed in `arcgrackle/gccle/libgcc.a` (for Gossamer) and/or `arcunin/gccle/libgcc.a` (for Mac99). One source for `libgcc.a` is Void Linux's `cross-powerpcle-linux-gnu` package (`usr/lib/gcc/powerpcle-linux-gnu/<ver>/libgcc.a`).
 
-* libc used is [baselibc](https://github.com/PetteriAimonen/Baselibc)
-* ELF loader and makefiles adapted from [The Homebrew Channel](https://github.com/fail0verflow/hbc)
-* Some lowlevel powerpc stuff, and ARC firmware framebuffer console implementation and font, adapted from [libogc](https://github.com/devkitPro/libogc)
-* Some ARC firmware drivers (IDE, USB) adapted from [OpenBIOS](https://github.com/openbios/openbios)
-	* USB drivers in OpenBIOS were themselves adapted from [coreboot](https://github.com/coreboot/coreboot)
-* ISO9660 FS implementation inside ARC firmware is [lib9660](https://github.com/erincandescent/lib9660) with some modifications.
-* FAT FS implementation inside ARC firmware is [Petit FatFs](http://elm-chan.org/fsw/ff/00index_p.html) with some modifications.
+For Mac99:
+
+```sh
+make -C baselibc
+make -C arcloader_unin
+make -C arcunin/baselibc
+make -C arcunin
+```
+
+For Gossamer/Grackle, substitute `arcloader_grackle` and `arcgrackle`.
+
+Size limits for the 256 KB HFS `boot.img` volume: `stage1.elf` must not exceed 16 KB (enforced by `arcloader_unin/Makefile`) and `stage2.elf` must not exceed 224 KB. Replace `stage1.elf` and `stage2.elf` in the boot image (making sure the `System` folder is blessed and `BootX` has type `tbxi` when creating hybrid HFS+ISO media).
+
+For Old World Gossamer images, see [arcloaderold_grackle/readme.md](arcloaderold_grackle/readme.md) and [OldWorldIsoBuilder/readme.md](OldWorldIsoBuilder/readme.md).
+
+### C drivers and HAL (NT 4.0)
+
+All C drivers and `halunin` cross-compile on Linux using Clang, `llvm-rc`, and `lld-link` targeting `powerpcle-pc-windows-msvc` against the bundled headers and import libraries in [nt4/](nt4/README.md). Each Makefile defaults `LLVM_BIN` to `/opt/llvm-ppc-nt/bin`:
+
+```sh
+make -C halunin
+make -C macusbdrv
+make -C r128drv
+make -C r128disp
+make -C macsnddrv
+make -C gmacdrv
+```
+
+Override `LLVM_BIN=/path/to/llvm/bin` if your NT PowerPC LLVM toolchain lives elsewhere.
+
+### Rust kernel drivers (NT 4.0)
+
+Requires the custom `+nt-ppc` Rust toolchain targeting `powerpcle-pc-windows-msvc` and `lld-link` from `LLVM_BIN`:
+
+```sh
+cd crates
+cargo +nt-ppc build --release
+```
+
+This builds `atapimio.sys`, `smb2fs.sys`, and `hello-drv` under `crates/target/powerpcle-pc-windows-msvc/release/`. `crates/.cargo/config.toml` keeps the default 4096-byte PE section alignment required by NT 4.0's `MiCreateImageFileMap` (passing `/ALIGN:0x20` causes `StartService` to fail with `0xC000007B` on drivers with a BSS section).
+
+### Tools, utilities, and Rust std
+
+- **Arcpart (`arcpart/`):** `cargo nextest run` for Linux host/unit tests, `cargo +nt-ppc build -p arcpart --target powerpcle-pc-windows-msvc --release` for `arcpart.exe`, and `arcpart/tools/boot_usb.py` to build a Mac99 boot stick. See [arcpart/README.md](arcpart/README.md).
+- **Macintosh Properties (`macpanel/`):** `make -C macpanel` builds `macintosh.cpl` and `macinfo.sys`; `make -C macpanel kit` packages `macpanel/build/Macintosh-NT4-PPC.zip`. See [macpanel/README.md](macpanel/README.md).
+- **SMB 2/3 client (`smb2/`):** `make -C smb2/smb2mount dist` builds `smb2mount.exe` and `smb2fs.sys` into `smb2/dist/`. Run `cd smb2 && cargo nextest run` for unit and Samba integration tests on Linux. See [smb2/README.md](smb2/README.md).
+- **Experimental Rust `std` (`nt4/rust-std/`):** `make -C nt4/rust-std check` builds and checks the user-mode console, threading, IPv4 networking, and SEH unwind probes. See [nt4/rust-std/README.md](nt4/rust-std/README.md).
+
+## Known issues
+
+### Mac99
+
+- `macsnd` only supports AWACS/Screamer codecs; newer Mac99 audio codecs (DACA, Tumbler, Snapper) are not implemented.
+- Accelerated display support is limited to ATI Rage 128 / Rage 128 Pro / Mobility; other GPUs use the unaccelerated Open Firmware framebuffer driver.
+- AGP on Uni-North is used in PCI mode only.
+- `smb2mount` supports standard and signed SMB 2.0.2 - 3.1.1 shares (including TrueNAS default `smb encrypt = default`), but shares requiring mandatory SMB3 transport encryption are not yet supported.
+- Physical hardware verification has centered on the Power Macintosh G4 Sawtooth; other Mac99 models and physical `arcpart` write/recovery flows on spare drives may still uncover machine-specific issues.
+
+### Gossamer / Grackle
+
+- USB OHCI in ARC firmware is non-functional and disabled on pre-Mac99 systems.
+- The NT driver set for Gossamer remains minimal compared to the Mac99 stack in this fork.
+- On some laptops (such as Lombard), powering off after a bugcheck requires a PMU reset or removing the battery and AC power.
+- Occasional PMU hard shutdowns on NT boot have been observed upstream and require a PMU reset to recover.
+- On Old World systems, hold `Esc` at boot to skip ARC firmware devices if you need to boot another OS.
+
+## License and acknowledgements
+
+This project is licensed under the GNU General Public License v2.0 (see [COPYING](COPYING)). The Microsoft NT 4.0 DDK import libraries under `nt4/lib/` retain their original kit terms; see [nt4/README.md](nt4/README.md).
+
+- Upstream project: [Wack0/maciNTosh](https://github.com/Wack0/maciNTosh) and [Wack0/entii-for-workcubes](https://github.com/Wack0/entii-for-workcubes)
+- Freestanding libc: [baselibc](https://github.com/PetteriAimonen/Baselibc)
+- ELF loader and Makefiles adapted from [The Homebrew Channel](https://github.com/fail0verflow/hbc)
+- Low-level PowerPC routines, ARC framebuffer console, and font adapted from [libogc](https://github.com/devkitPro/libogc)
+- ARC IDE and USB OHCI drivers adapted from [OpenBIOS](https://github.com/openbios/openbios) (USB originally from [coreboot](https://github.com/coreboot/coreboot))
+- ARC ISO-9660 filesystem: [lib9660](https://github.com/erincandescent/lib9660) with modifications
+- ARC FAT filesystem: [Petit FatFs](http://elm-chan.org/fsw/ff/00index_p.html) with modifications
