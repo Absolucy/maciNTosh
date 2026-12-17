@@ -33,7 +33,8 @@ ARC firmware, stage 1 bootloaders, Windows NT 4.0 PowerPC HAL and device drivers
 
 ### Mac99 (Uni-North)
 
-**LUCY NOTE:** this is what the primary target of this fork/repo is, as it's what I have (iMac G3 and PowerMac G4 Sawtooth - I do not have any Grackle devices)
+> [!NOTE]
+> Mac99 is the primary target of this fork/repo, as it's what I have (iMac G3 and PowerMac G4 Sawtooth - I do not have any Grackle devices) ~Absolucy
 
 Systems using the Uni-North memory controller / PCI host and KeyLargo super-I/O chip, as well as later derivatives such as Pangea and Intrepid:
 
