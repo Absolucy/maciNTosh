@@ -26,3 +26,15 @@ version = "0.1.0"
 dependencies = [
  "nt4-ddk-sys",
 ]
+
+[[package]]
+name = "smb2-ipc"
+version = "0.1.0"
+
+[[package]]
+name = "smb2fs"
+version = "0.1.0"
+dependencies = [
+ "nt4-drv",
+ "smb2-ipc",
+]

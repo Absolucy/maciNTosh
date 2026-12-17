@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = [
+	"smb2-ipc",
+	"smb2-proto",
+]
+exclude = ["smb2mount"]
+
+[workspace.package]
+edition = "2024"
+license = "GPL-2.0-only"
+
+[workspace.lints.clippy]
+complexity = "warn"
+correctness = "warn"
+perf = "warn"
+style = "warn"
+suspicious = "warn"
+assigning_clones = "warn"
+create_dir = "warn"
+default_trait_access = "warn"
+inefficient_to_string = "warn"
+redundant_type_annotations = "warn"
+self_named_module_files = "warn"
+str_to_string = "warn"
+
+[profile.release]
+opt-level = 2
+debug = 1
+lto = "thin"
+codegen-units = 1
+overflow-checks = false

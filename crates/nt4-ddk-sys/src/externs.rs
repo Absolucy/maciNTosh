@@ -17,6 +17,8 @@ unsafe extern "C" {
 		tag: u32,
 	) -> *mut c_void;
 	pub fn ExFreePool(ptr: *mut c_void);
+	pub fn ExInitializeResourceLite(resource: *mut crate::types::ERESOURCE) -> NTSTATUS;
+	pub fn ExDeleteResourceLite(resource: *mut crate::types::ERESOURCE) -> NTSTATUS;
 
 	pub fn RtlInitUnicodeString(dest: *mut UNICODE_STRING, source: *const u16);
 
@@ -68,6 +70,10 @@ unsafe extern "C" {
 	pub fn MmAllocateNonCachedMemory(number_of_bytes: usize) -> *mut c_void;
 	pub fn MmFreeNonCachedMemory(base_address: *mut c_void, number_of_bytes: usize);
 	pub fn MmGetPhysicalAddress(base_address: *mut c_void) -> PHYSICAL_ADDRESS;
+	pub fn MmMapLockedPages(
+		memory_descriptor_list: *mut c_void,
+		access_mode: KPROCESSOR_MODE,
+	) -> *mut c_void;
 
 	pub fn HalDisplayString(string: *const u8);
 	pub fn HalGetBusDataByOffset(

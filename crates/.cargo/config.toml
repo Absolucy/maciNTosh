@@ -3,12 +3,16 @@ target = "powerpcle-pc-windows-msvc"
 rustc-wrapper = ""
 
 [target.powerpcle-pc-windows-msvc]
+# Do NOT pass /ALIGN:0x20 here. When SectionAlignment < PAGE_SIZE (4096), NT 4.0's
+# MiCreateImageFileMap (creasect.c) requires PointerToRawData == VirtualAddress and
+# VirtualSize <= SizeOfRawData for every section, rejecting any driver with a
+# zero-initialized .data (BSS) section with 0xC000007B (STATUS_INVALID_IMAGE_FORMAT)
+# on StartService / NtLoadDriver. Keep the default 4096/512 alignment.
 rustflags = [
 	"-C", "link-arg=/DRIVER",
 	"-C", "link-arg=/DLL",
 	"-C", "link-arg=/NOIMPLIB",
 	"-C", "link-arg=/NODEFAULTLIB",
-	"-C", "link-arg=/ALIGN:0x20",
 	"-C", "link-arg=/SUBSYSTEM:NATIVE",
 	"-C", "link-arg=/ENTRY:DriverEntry",
 	"-C", "link-arg=/BASE:0x10000",

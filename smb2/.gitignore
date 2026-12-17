@@ -1,0 +1,6 @@
+target/
+dist/
+smb2mount/target/
+smb2mount/build/
+smb2mount/smb2mount.exe
+smb2mount/smb2fs.sys

@@ -15,8 +15,19 @@ pub const IO_NO_INCREMENT: CCHAR = 0;
 
 pub const DO_BUFFERED_IO: u32 = 0x0000_0004;
 pub const DO_DIRECT_IO: u32 = 0x0000_0010;
+pub const DO_DEVICE_INITIALIZING: u32 = 0x0000_0080;
 
+pub const FILE_DEVICE_NETWORK_FILE_SYSTEM: DEVICE_TYPE = 0x0000_0014;
 pub const FILE_DEVICE_UNKNOWN: DEVICE_TYPE = 0x0000_0022;
+pub const FILE_REMOTE_DEVICE: u32 = 0x0000_0010;
+
+pub const IRP_NOCACHE: u32 = 0x0000_0001;
+pub const IRP_PAGING_IO: u32 = 0x0000_0002;
+pub const FO_SYNCHRONOUS_IO: u32 = 0x0000_0002;
+pub const FO_DELETE_ON_CLOSE: u32 = 0x0000_1000;
+
+pub const MDL_MAPPED_TO_SYSTEM_VA: u16 = 0x0001;
+pub const MDL_SOURCE_IS_NONPAGED_POOL: u16 = 0x0004;
 
 pub const METHOD_BUFFERED: u32 = 0;
 pub const METHOD_IN_DIRECT: u32 = 1;
@@ -31,28 +42,70 @@ pub const IRP_MJ_CREATE: usize = 0;
 pub const IRP_MJ_CLOSE: usize = 2;
 pub const IRP_MJ_READ: usize = 3;
 pub const IRP_MJ_WRITE: usize = 4;
+pub const IRP_MJ_QUERY_INFORMATION: usize = 5;
+pub const IRP_MJ_SET_INFORMATION: usize = 6;
+pub const IRP_MJ_FLUSH_BUFFERS: usize = 9;
+pub const IRP_MJ_QUERY_VOLUME_INFORMATION: usize = 10;
+pub const IRP_MJ_DIRECTORY_CONTROL: usize = 12;
+pub const IRP_MJ_FILE_SYSTEM_CONTROL: usize = 13;
 pub const IRP_MJ_DEVICE_CONTROL: usize = 14;
+pub const IRP_MJ_CLEANUP: usize = 18;
 pub const IRP_MJ_MAXIMUM_FUNCTION: usize = 27;
+
+pub const IRP_MN_QUERY_DIRECTORY: u8 = 1;
 
 // Field offsets verified against NT 4.0 PowerPC ntddk.h via clang
 // --target=powerpcle-pc-windows-msvc.
 pub const OFF_DRIVER_UNLOAD: usize = 52;
 pub const OFF_DRIVER_MAJOR_FUNCTION: usize = 56;
 pub const OFF_DEVICE_FLAGS: usize = 28;
+pub const OFF_DEVICE_CHARACTERISTICS: usize = 32;
 pub const OFF_DEVICE_EXTENSION: usize = 40;
+pub const OFF_DEVICE_STACK_SIZE: usize = 48;
+pub const OFF_DEVICE_SECTOR_SIZE: usize = 172;
 pub const OFF_IRP_MDL_ADDRESS: usize = 4;
+pub const OFF_IRP_FLAGS: usize = 8;
 pub const OFF_IRP_SYSTEM_BUFFER: usize = 12;
 pub const OFF_IRP_IO_STATUS: usize = 24;
+pub const OFF_IRP_USER_BUFFER: usize = 60;
 pub const OFF_IRP_CUR_STACK: usize = 96;
 pub const OFF_IOSTACK_MAJOR_FUNCTION: usize = 0;
 pub const OFF_IOSTACK_MINOR_FUNCTION: usize = 1;
+pub const OFF_IOSTACK_FLAGS: usize = 2;
+pub const OFF_IOSTACK_CREATE_SEC_CTX: usize = 4;
+pub const OFF_IOSTACK_CREATE_OPTIONS: usize = 8;
+pub const OFF_IOSTACK_CREATE_FILE_ATTRS: usize = 12;
+pub const OFF_IOSTACK_CREATE_SHARE_ACCESS: usize = 14;
 pub const OFF_IOSTACK_READ_LEN: usize = 4;
 pub const OFF_IOSTACK_READ_OFFSET: usize = 12;
 pub const OFF_IOSTACK_WRITE_LEN: usize = 4;
 pub const OFF_IOSTACK_WRITE_OFFSET: usize = 12;
+pub const OFF_IOSTACK_QFILE_LEN: usize = 4;
+pub const OFF_IOSTACK_QFILE_CLASS: usize = 8;
+pub const OFF_IOSTACK_SFILE_LEN: usize = 4;
+pub const OFF_IOSTACK_SFILE_CLASS: usize = 8;
+pub const OFF_IOSTACK_SFILE_REPLACE: usize = 16;
+pub const OFF_IOSTACK_QVOL_LEN: usize = 4;
+pub const OFF_IOSTACK_QVOL_CLASS: usize = 8;
+pub const OFF_IOSTACK_QDIR_LEN: usize = 4;
+pub const OFF_IOSTACK_QDIR_FILENAME: usize = 8;
+pub const OFF_IOSTACK_QDIR_CLASS: usize = 12;
+pub const OFF_IOSTACK_QDIR_INDEX: usize = 16;
 pub const OFF_IOSTACK_IOCTL_OUT_LEN: usize = 4;
 pub const OFF_IOSTACK_IOCTL_IN_LEN: usize = 8;
 pub const OFF_IOSTACK_IOCTL_CODE: usize = 12;
+pub const OFF_IOSTACK_FILE_OBJECT: usize = 24;
+pub const OFF_SECCTX_DESIRED_ACCESS: usize = 8;
+pub const OFF_FILEOBJ_FS_CONTEXT: usize = 12;
+pub const OFF_FILEOBJ_FS_CONTEXT2: usize = 16;
+pub const OFF_FILEOBJ_SECTION_PTR: usize = 20;
+pub const OFF_FILEOBJ_RELATED_FO: usize = 32;
+pub const OFF_FILEOBJ_FLAGS: usize = 44;
+pub const OFF_FILEOBJ_FILENAME: usize = 48;
+pub const OFF_FILEOBJ_CURRENT_OFFSET: usize = 56;
+pub const OFF_MDL_FLAGS: usize = 6;
+pub const OFF_MDL_MAPPED_SYSTEM_VA: usize = 12;
+pub const OFF_MDL_BYTE_COUNT: usize = 20;
 
 #[inline]
 #[must_use]
@@ -154,6 +207,35 @@ pub struct KEVENT {
 #[repr(C, align(4))]
 pub struct KMUTEX {
 	_storage: [u8; 32],
+}
+
+// Verified sizes in NT 4.0 PowerPC ntddk.h: sizeof(ERESOURCE) = 56,
+// sizeof(SECTION_OBJECT_POINTERS) = 12.
+#[repr(C, align(4))]
+pub struct ERESOURCE {
+	_storage: [u8; 56],
+}
+
+#[repr(C)]
+pub struct SECTION_OBJECT_POINTERS {
+	pub data_section_object: *mut c_void,
+	pub shared_cache_map: *mut c_void,
+	pub image_section_object: *mut c_void,
+}
+
+#[repr(C)]
+pub struct FSRTL_COMMON_FCB_HEADER {
+	pub node_type_code: i16,
+	pub node_byte_size: i16,
+	pub flags: u8,
+	pub is_fast_io_possible: u8,
+	pub flags2: u8,
+	pub reserved: u8,
+	pub resource: *mut ERESOURCE,
+	pub paging_io_resource: *mut ERESOURCE,
+	pub allocation_size: LARGE_INTEGER,
+	pub file_size: LARGE_INTEGER,
+	pub valid_data_length: LARGE_INTEGER,
 }
 
 #[repr(i32)]
