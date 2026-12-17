@@ -4,30 +4,36 @@ ARC firmware, stage 1 bootloaders, Windows NT 4.0 PowerPC HAL and device drivers
 
 ## Table of Contents
 
-- [Supported hardware](#supported-hardware)
-  - [Mac99 (Uni-North)](#mac99-uni-north)
-  - [Gossamer (Grackle)](#gossamer-grackle)
-  - [OS compatibility](#os-compatibility)
-- [Repository layout](#repository-layout)
-- [Firmware and driver features](#firmware-and-driver-features)
-  - [ARC firmware](#arc-firmware)
-  - [Windows NT 4.0 drivers in this repository](#windows-nt-40-drivers-in-this-repository)
-- [Installing Windows NT](#installing-windows-nt)
-  - [Partitioning](#partitioning)
-  - [Installing on Mac99 (USB or CD)](#installing-on-mac99-usb-or-cd)
-  - [Manual and Gossamer CD installation](#manual-and-gossamer-cd-installation)
-  - [Dual-booting Mac OS 8/9 and Mac OS X](#dual-booting-mac-os-89-and-mac-os-x)
-- [Building](#building)
-  - [ARC firmware](#building-arc-firmware)
-  - [C drivers and HAL (NT 4.0)](#c-drivers-and-hal-nt-40)
-  - [Rust kernel drivers (NT 4.0)](#rust-kernel-drivers-nt-40)
-  - [Tools, utilities, and Rust std](#tools-utilities-and-rust-std)
-- [Known issues](#known-issues)
-- [License and acknowledgements](#license-and-acknowledgements)
+- [Windows NT for Power Macintosh (maciNTosh)](#windows-nt-for-power-macintosh-macintosh)
+  - [Table of Contents](#table-of-contents)
+  - [Supported hardware](#supported-hardware)
+    - [Mac99 (Uni-North)](#mac99-uni-north)
+    - [Gossamer (Grackle)](#gossamer-grackle)
+    - [OS compatibility](#os-compatibility)
+  - [Repository layout](#repository-layout)
+  - [Firmware and driver features](#firmware-and-driver-features)
+    - [ARC firmware](#arc-firmware)
+    - [Windows NT 4.0 drivers in this repository](#windows-nt-40-drivers-in-this-repository)
+  - [Installing Windows NT](#installing-windows-nt)
+    - [Partitioning](#partitioning)
+    - [Installing on Mac99 (USB or CD)](#installing-on-mac99-usb-or-cd)
+    - [Manual and Gossamer CD installation](#manual-and-gossamer-cd-installation)
+    - [Dual-booting Mac OS 8/9 and Mac OS X](#dual-booting-mac-os-89-and-mac-os-x)
+  - [Building](#building)
+    - [Building ARC firmware](#building-arc-firmware)
+    - [C drivers and HAL (NT 4.0)](#c-drivers-and-hal-nt-40)
+    - [Rust kernel drivers (NT 4.0)](#rust-kernel-drivers-nt-40)
+    - [Tools, utilities, and Rust std](#tools-utilities-and-rust-std)
+  - [Known issues](#known-issues)
+    - [Mac99](#mac99)
+    - [Gossamer / Grackle](#gossamer--grackle)
+  - [License and acknowledgements](#license-and-acknowledgements)
 
 ## Supported hardware
 
 ### Mac99 (Uni-North)
+
+**LUCY NOTE:** this is what the primary target of this fork/repo is, as it's what I have (iMac G3 and PowerMac G4 Sawtooth - I do not have any Grackle devices)
 
 Systems using the Uni-North memory controller / PCI host and KeyLargo super-I/O chip, as well as later derivatives such as Pangea and Intrepid:
 
