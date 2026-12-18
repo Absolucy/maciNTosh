@@ -61,8 +61,8 @@ Gossamer firmware and loaders are retained from upstream. The newer Mac99 driver
 
 ### OS compatibility
 
-- **Windows NT 4.0 PowerPC:** Primary target for all drivers, `macpanel`, `smb2`, and Rust toolchain work in this fork.
-- **Windows NT 3.51 PowerPC:** Supported by the ARC firmware for RTM and later builds. NT 3.51 betas (build 944 and below) need kernel patches for processor detection. The NT 4.0 drivers in this fork (`halunin`, `macusb`, `r128`, `macsnd`, `gmacdrv`, `atapimio`, `smb2fs`) target NT 4.0.
+- **Windows NT 4.0 PowerPC:** Primary target for all drivers, `macpanel`, `smb2`, `wireguard`, and Rust toolchain work in this fork.
+- **Windows NT 3.51 PowerPC:** Supported by the ARC firmware for RTM and later builds. NT 3.51 betas (build 944 and below) need kernel patches for processor detection. The NT 4.0 drivers in this fork (`halunin`, `macusb`, `r128`, `macsnd`, `gmacdrv`, `atapimio`, `smb2fs`, `wgdrv`) target NT 4.0.
 - **Windows NT 3.5:** Unsupported (PowerPC 601 only).
 
 ## Repository layout
@@ -76,13 +76,14 @@ Gossamer firmware and loaders are retained from upstream. The newer Mac99 driver
 | `baselibc/` | Freestanding C library for big-endian stage 1 loaders (`arc*/baselibc/` holds little-endian builds) | C |
 | `arcpart/` | Keyboard-driven Rust (`no_std`) partition viewer, planner, and Mac-preserving layout tool for Mac99 ARC | Rust; see [arcpart/README.md](arcpart/README.md) |
 | `halunin/` | Mac99/Uni-North Windows NT 4.0 HAL (`halunin.dll`) | C, LLVM |
-| `crates/` | Rust NT 4.0 kernel driver workspace (`nt4-ddk-sys`, `nt4-drv`, `atapimio`, `smb2fs`, `hello-drv`) | Rust (`+nt-ppc`) |
+| `crates/` | Rust NT 4.0 kernel driver workspace (`nt4-ddk-sys`, `nt4-drv`, `atapimio`, `smb2fs`, `wgdrv`, `hello-drv`) | Rust (`+nt-ppc`) |
 | `macusbdrv/` | Mac99 OHCI USB driver (`macusb.sys`): hubs, HID keyboard/mouse, hot-plug mass storage, setup ramdisk | C, LLVM |
 | `r128drv/`, `r128disp/` | ATI Rage 128 / Pro / Mobility NT 4.0 video miniport (`r128mp.sys`) and 2D GDI display driver (`r128disp.dll`) | C, LLVM |
 | `macsnddrv/` | Apple AWACS/Screamer DAVBus kernel audio driver (`macsnd.sys`) and WinMM wave/mixer DLL (`macsnd.dll`) | C, LLVM |
 | `gmacdrv/` | Apple GMAC (SunGEM) Ethernet NDIS 4 miniport (`gmacdrv.sys`) | C, LLVM |
 | `macpanel/` | Native NT 4.0 "Macintosh Properties" Control Panel applet (`macintosh.cpl`), `macinfo.sys`, and USB installer packager | Rust + C; see [macpanel/README.md](macpanel/README.md) |
 | `smb2/` | Native Rust SMB 2.0.2 - 3.1.1 user-mode client, GUI/tray manager, and CLI (`smb2mount.exe`) for `smb2fs.sys` | Rust (`+nt-ppc`); see [smb2/README.md](smb2/README.md) |
+| `wireguard/` | Native Rust WireGuard user-mode helper (`wghelper.exe`) and protocol crate (`wg-proto`) wrapping `firezone/sanstun` for `wgdrv.sys` | Rust (`+nt-ppc`); see [wireguard/README.md](wireguard/README.md) |
 | `nt4/` | NT 4.0 PowerPC SDK/DDK/HAL/CRT headers, import libraries, and experimental Rust `std` support | See [nt4/README.md](nt4/README.md) and [nt4/rust-std/README.md](nt4/rust-std/README.md) |
 | `boot_files/`, `boot_files_unin/` | HFS boot volume templates (`boot.img`, `System`) for Gossamer and Mac99 | Assets |
 | `inc/` | Shared C headers used across firmware and NT drivers | C |
@@ -108,6 +109,7 @@ Gossamer firmware and loaders are retained from upstream. The newer Mac99 driver
 - **`gmacdrv.sys` (`gmacdrv/`):** Apple GMAC (SunGEM) Ethernet NDIS 4 miniport driver.
 - **`macinfo.sys` and `macintosh.cpl` (`macpanel/`):** Native NT 4.0 Control Panel applet and companion driver showing CPU/cache/thermal/fan readings, Rage 128 gamma, MacSnd volume/routing, ARC default boot selection, Open Firmware `/options` NVRAM values, live USB device tree, and hardware checks.
 - **`smb2fs.sys` and `smb2mount.exe` (`crates/smb2fs/`, `smb2/`):** Native Rust SMB 2.0.2 - 3.1.1 network drive client and kernel filesystem bridge supporting direct TCP/445, NTLMv2 and guest auth, and HMAC-SHA256 / AES-128-CMAC signing.
+- **`wgdrv.sys` and `wghelper.exe` (`crates/wgdrv/`, `wireguard/`):** Native Rust WireGuard NDIS 4.0 virtual Ethernet miniport and user-mode CLI helper using `firezone/sanstun` (`rust-crypto`).
 
 > [!NOTE]
 > Gossamer HAL (`halgoss`), the Open Firmware flat framebuffer miniport (`offrmbuf`), and the legacy ADB HID/ramdisk driver are not rebuilt from this tree and continue to come from the release/ramdisk images when needed on Gossamer or as Setup fallbacks.
@@ -197,6 +199,7 @@ This builds `atapimio.sys`, `smb2fs.sys`, and `hello-drv` under `crates/target/p
 - **Arcpart (`arcpart/`):** `cargo nextest run` for Linux host/unit tests, `cargo +nt-ppc build -p arcpart --target powerpcle-pc-windows-msvc --release` for `arcpart.exe`, and `arcpart/tools/boot_usb.py` to build a Mac99 boot stick. See [arcpart/README.md](arcpart/README.md).
 - **Macintosh Properties (`macpanel/`):** `make -C macpanel` builds `macintosh.cpl` and `macinfo.sys`; `make -C macpanel kit` packages `macpanel/build/Macintosh-NT4-PPC.zip`. See [macpanel/README.md](macpanel/README.md).
 - **SMB 2/3 client (`smb2/`):** `make -C smb2/smb2mount dist` builds `smb2mount.exe` and `smb2fs.sys` into `smb2/dist/`. Run `cd smb2 && cargo nextest run` for unit and Samba integration tests on Linux. See [smb2/README.md](smb2/README.md).
+- **WireGuard (`wireguard/`):** `make -C wireguard/wghelper dist` builds `wghelper.exe`, `wgdrv.sys`, and `OEMSETUP.INF` into `wireguard/dist/`. Run `cd wireguard && cargo nextest run` for unit and loopback UDP handshake tests on Linux. See [wireguard/README.md](wireguard/README.md).
 - **Experimental Rust `std` (`nt4/rust-std/`):** `make -C nt4/rust-std check` builds and checks the user-mode console, threading, IPv4 networking, and SEH unwind probes. See [nt4/rust-std/README.md](nt4/rust-std/README.md).
 
 ## Known issues

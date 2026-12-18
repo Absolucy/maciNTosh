@@ -1,0 +1,257 @@
+; OEMSETUP.INF for maciNTosh WireGuard Virtual Ethernet Adapter (NDIS 4.0)
+; Windows NT 4.0 PowerPC
+
+[Identification]
+    OptionType = NetAdapter
+
+[PlatformsSupported]
+    PPC
+
+[Options]
+    WGDRV
+
+[FileConstants]
+    UtilityInf      = "UTILITY.INF"
+    ParamInf        = "NCPARAM.INF"
+    subroutineinf   = "SUBROUTN.INF"
+    SoftwareType    = "driver"
+    Exit_Code       = 0
+    NetEventDLL     = "%SystemRoot%\System32\netevent.dll"
+    IoLogMsgDLL     = "%SystemRoot%\System32\IoLogMsg.dll"
+    Manufacturer    = "maciNTosh"
+    ProductMajorVersion     = "1"
+    ProductMinorVersion     = "0"
+    ProductVersion  = $(ProductMajorVersion)"."$(ProductMinorVersion)
+    ProductSoftwareName     = "WgDrv"
+    ProductSoftwareImagePath = "\SystemRoot\System32\drivers\wgdrv.sys"
+    NetRuleSoftwareType     = "wgdrvSys ndisDriver wgdrvDriver"
+    NetRuleSoftwareUse      = $(SoftwareType)
+    NetRuleSoftwareBindForm = """WgDrv"" yes no container"
+    NetRuleSoftwareClass    = {"wgdrvDriver basic"}
+    NetRuleSoftwareBindable = {"wgdrvDriver wgdrvAdapter non exclusive 100"}
+    ProductHardwareName     = "WgDrv"
+    NetRuleHardwareType     = "wgdrv wgdrvAdapter"
+    NetRuleHardwareBindForm = " yes yes container"
+    NetRuleHardwareClass    = {"wgdrvAdapter basic"}
+    ProductOpSupport        = 134
+    ProductKeyName          = $(!NTN_SoftwareBase)"\"$(Manufacturer)"\"$(ProductSoftwareName)"\CurrentVersion"
+    ParamKeyName            = $(!NTN_ServiceBase)"\"$(ProductHardwareName)"\Parameters"
+
+[GeneralConstants]
+    from      = ""
+    to        = ""
+    ExitCodeOk     = 0
+    ExitCodeCancel = 1
+    ExitCodeFatal  = 2
+    KeyNull         = ""
+    MAXIMUM_ALLOWED = 33554432
+    RegistryErrorIndex = NO_ERROR
+    KeyProduct      = ""
+    KeyParameters   = ""
+    TRUE            = 1
+    FALSE           = 0
+    NoTitle         = 0
+    ExitState       = "Active"
+    OldVersionExisted = $(FALSE)
+    DriverPath      = $(!STF_NTPATH)\drivers
+
+[OptionsTextENG]
+    WGDRV = "maciNTosh WireGuard Virtual Adapter"
+
+[ProductSoftwareDescription]
+    WGDRV = "maciNTosh WireGuard Virtual Adapter"
+
+[ProductHardwareDescription]
+    WGDRV = "maciNTosh WireGuard Virtual Adapter"
+
+[Identify]
+    read-syms Identification
+    set Status     = STATUS_SUCCESSFUL
+    set Identifier = $(OptionType)
+    set Media      = #("Source Media Descriptions", 1, 1)
+    Return $(Status) $(Identifier) $(Media)
+
+[ReturnOptions]
+    set Status        = STATUS_FAILED
+    set OptionList     = {}
+    set OptionTextList = {}
+    set LanguageList = ^(LanguagesSupported, 1)
+    Ifcontains(i) $($0) in $(LanguageList)
+        ifstr(i) $($1) == ""
+            goto returnoptions
+        endif
+        set PlatformList = ^(PlatformsSupported, 1)
+        Ifcontains(i) $($1) in $(PlatformList)
+            goto returnoptions
+        else
+            set Status = STATUS_NOTSUPPORTED
+            goto finish_ReturnOptions
+        endif
+    else
+        set Status = STATUS_NOLANGUAGE
+        goto finish_ReturnOptions
+    endif
+returnoptions = +
+    set OptionList     = ^(Options, 1)
+    set OptionTextList = ^(OptionsText$($0), 1)
+    set Status         = STATUS_SUCCESSFUL
+finish_ReturnOptions = +
+    Return $(Status) $(OptionList) $(OptionTextList)
+
+[InstallOption]
+    set Option   = $($1)
+    set SrcDir   = $($2)
+    set AddCopy  = $($3)
+    set DoCopy   = $($4)
+    set DoConfig = $($5)
+    set LanguageList = ^(LanguagesSupported, 1)
+    Ifcontains(i) $($0) NOT-IN $(LanguageList)
+        Return STATUS_NOLANGUAGE
+    endif
+    set-subst LF = "\n"
+    read-syms GeneralConstants
+    read-syms FileConstants
+    read-syms DialogConstants$(!STF_LANGUAGE)
+    detect date
+    set-title  $(FunctionTitle)
+    set to   = Begin
+    set from = Begin
+    set CommonStatus = STATUS_SUCCESSFUL
+    EndWait
+Begin = +
+    Ifstr(i) $(!NTN_InstallMode) == deinstall
+        set StartLabel = removeadapter
+    else-Ifstr(i) $(!NTN_InstallMode) == Update
+        set StartLabel = UpgradeSoftware
+    else-Ifstr(i) $(!NTN_InstallMode) == bind
+        set StartLabel = bindingadapter
+    else-Ifstr(i) $(!NTN_InstallMode) == configure
+        set StartLabel = configureadapter
+    else
+        set StartLabel = installadapter
+    endif
+    goto $(StartLabel)
+
+installadapter = +
+    OpenRegKey $(!REG_H_LOCAL) "" $(ProductKeyName) $(MAXIMUM_ALLOWED) KeyProduct
+    Ifstr $(KeyProduct) != $(KeyNull)
+        CloseRegKey $(KeyProduct)
+        set OldVersionExisted = $(TRUE)
+    endif
+    ifstr(i) $(!NTN_InstallMode) == "install"
+        ifstr(i) $(DoCopy) == "YES"
+            Shell $(UtilityInf), DoAskSource, $(!STF_CWDDIR), $(SrcDir) YES
+            Ifint $($ShellCode) != $(SHELL_CODE_OK)
+                goto ShellCodeError
+            Else-Ifstr(i) $($R0) == STATUS_FAILED
+                goto usercancel
+            Endif
+            Set SrcDir = $($R1)
+        Endif
+        install "Install-Option"
+    endif
+    Ifstr(i) $(OldVersionExisted) == $(FALSE)
+        Shell $(UtilityInf), AddSoftwareComponent, $(Manufacturer), +
+            $(ProductSoftwareName), $(ProductSoftwareName), +
+            $(ProductSoftwareDisplayName), $(STF_CONTEXTINFNAME), +
+            $(ProductSoftwareImagePath), "kernel", "NDIS", {}, "", +
+            $(NetEventDLL)
+        Set KeyProduct = $($R1)
+        Set SoftNetRulesKey = $($R3)
+        Set NewValueList = {{SoftwareType,$(NoTitle),$(!REG_VT_SZ),$(SoftwareType)},+
+            {MajorVersion,$(NoTitle),$(!REG_VT_DWORD),$(ProductMajorVersion)},+
+            {MinorVersion,$(NoTitle),$(!REG_VT_DWORD),$(ProductMinorVersion)},+
+            {Title,$(NoTitle),$(!REG_VT_SZ),$(ProductSoftwareTitle)},+
+            {Description,$(NoTitle),$(!REG_VT_SZ),$(ProductSoftwareDescription)},+
+            {ServiceName,$(NoTitle),$(!REG_VT_SZ),$(ProductSoftwareName)},+
+            {InstallDate,$(NoTitle),$(!REG_VT_DWORD),*($(Now),1)}}
+        Shell $(UtilityInf), AddValueList, $(KeyProduct), $(NewValueList)
+        CloseRegKey $(KeyProduct)
+        Set NewValueList = {{type,$(NoTitle),$(!REG_VT_SZ),$(NetRuleSoftwareType)},+
+            {use,$(NoTitle),$(!REG_VT_SZ),$(NetRuleSoftwareUse)},+
+            {bindform,$(NoTitle),$(!REG_VT_SZ),$(NetRuleSoftwareBindForm)},+
+            {class,$(NoTitle),$(!REG_VT_MULTI_SZ),$(NetRuleSoftwareClass)},+
+            {bindable,$(NoTitle),$(!REG_VT_MULTI_SZ),$(NetRuleSoftwareBindable)},+
+            {InfOption,$(NoTitle),$(!REG_VT_SZ),$(Option)}}
+        Shell $(UtilityInf), AddValueList, $(SoftNetRulesKey), $(NewValueList)
+        CloseRegKey $(SoftNetRulesKey)
+    endif
+    Shell $(UtilityInf), AddHardwareComponent, $(ProductHardwareName), +
+        $(STF_CONTEXTINFNAME), $(ProductKeyName)
+    Set KeyParameters = $($R4)
+    Set HardNetRulesKey = $($R3)
+    Set AdapterNumber = $($R5)
+    Set NewValueList = {{Manufacturer,$(NoTitle),$(!REG_VT_SZ),$(Manufacturer)},+
+        {Title,$(NoTitle),$(!REG_VT_SZ),"["$(AdapterNumber)"] "$(ProductHardwareTitle)},+
+        {Description,$(NoTitle),$(!REG_VT_SZ),$(ProductHardwareDescription)},+
+        {ProductName,$(NoTitle),$(!REG_VT_SZ),$(ProductHardwareName)},+
+        {ServiceName,$(NoTitle),$(!REG_VT_SZ),$(ProductSoftwareName)},+
+        {OperationsSupport,$(NoTitle),$(!REG_VT_DWORD),$(ProductOpSupport)},+
+        {InstallDate,$(NoTitle),$(!REG_VT_DWORD),*($(Now),1)}}
+    Shell $(UtilityInf), AddValueList, $($R1), $(NewValueList)
+    CloseRegKey $($R1)
+    Set NewValueList = {{type,$(NoTitle),$(!REG_VT_SZ),$(NetRuleHardwareType)},+
+        {bindform,$(NoTitle),$(!REG_VT_SZ),$(NetRuleHardwareBindForm)},+
+        {class,$(NoTitle),$(!REG_VT_MULTI_SZ),$(NetRuleHardwareClass)},+
+        {InfOption,$(NoTitle),$(!REG_VT_SZ),$(Option)}}
+    Shell $(UtilityInf), AddValueList, $(HardNetRulesKey), $(NewValueList)
+    CloseRegKey $(HardNetRulesKey)
+    Set NewValueList = {{BusType,$(NoTitle),$(!REG_VT_DWORD),0},+
+        {MediaType,$(NoTitle),$(!REG_VT_DWORD),1}}
+    Shell $(UtilityInf), AddValueList, $(KeyParameters), $(NewValueList)
+    CloseRegKey $(KeyParameters)
+    goto successful
+
+UpgradeSoftware = +
+    goto successful
+
+configureadapter = +
+    goto successful
+
+bindingadapter = +
+    goto successful
+
+removeadapter = +
+    Shell $(UtilityInf), RemoveHardwareComponent, $(Manufacturer), +
+        $(ProductSoftwareName), $(!NTN_RegBase)
+    Shell $(UtilityInf), RemoveSoftwareComponent, $(Manufacturer), +
+        $(ProductSoftwareName)
+    goto successful
+
+successful = +
+    goto end
+usercancel = +
+    set CommonStatus = STATUS_USERCANCEL
+    goto end
+ShellCodeError = +
+    set CommonStatus = STATUS_FAILED
+end = +
+    Return $(CommonStatus)
+
+[Install-Option]
+    set STF_VITAL = ""
+    ifstr(i) $(AddCopy) == "YES"
+        AddSectionFilesToCopyList Files-wgdrv $(SrcDir) $(!STF_DRIVERPATH)
+    endif
+    ifstr(i) $(DoCopy) == "YES"
+        set !STF_NCPA_FLUSH_COPYLIST = TRUE
+        CopyFilesInCopyList
+    endif
+    exit
+
+[Files-wgdrv]
+    1, wgdrv.sys, SIZE=999999
+
+[LanguagesSupported]
+    ENG
+
+[DialogConstantsENG]
+    FunctionTitle   = "maciNTosh WireGuard Virtual Adapter"
+    ProductSoftwareDisplayName = "maciNTosh WireGuard Virtual Adapter"
+    ProductSoftwareTitle = "maciNTosh WireGuard Virtual Adapter"
+    ProductSoftwareDescription = "maciNTosh WireGuard Virtual Adapter"
+    ProductHardwareTitle = "maciNTosh WireGuard Virtual Adapter"
+    ProductHardwareDescription = "maciNTosh WireGuard Virtual Adapter"
+
+[Source Media Descriptions]
+    1 = "maciNTosh WireGuard Installation Disk", TAGFILE = "OEMSETUP.INF"

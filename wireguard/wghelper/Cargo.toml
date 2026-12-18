@@ -1,0 +1,46 @@
+[workspace]
+
+[package]
+name = "wghelper"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+wg-ipc = { path = "../wg-ipc" }
+wg-proto = { path = "../wg-proto" }
+zeroize = { version = "1.5", default-features = false }
+windows-sys = { version = "0.59.0", default-features = false, features = [
+	"Win32_Foundation",
+	"Win32_Security",
+	"Win32_Storage_FileSystem",
+	"Win32_System_IO",
+	"Win32_System_SystemInformation",
+	"Win32_System_Threading",
+] }
+
+[profile.release]
+opt-level = "s"
+codegen-units = 1
+panic = "abort"
+lto = "thin"
+
+[profile.dev]
+panic = "abort"
+
+[lints.clippy]
+complexity = "warn"
+correctness = "warn"
+perf = "warn"
+style = "warn"
+suspicious = "warn"
+assigning_clones = "warn"
+create_dir = "warn"
+default_trait_access = "warn"
+inefficient_to_string = "warn"
+redundant_type_annotations = "warn"
+self_named_module_files = "warn"
+str_to_string = "warn"

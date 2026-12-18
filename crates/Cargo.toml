@@ -6,6 +6,7 @@ members = [
 	"hello-drv",
 	"atapimio",
 	"smb2fs",
+	"wgdrv",
 ]
 
 [workspace.package]

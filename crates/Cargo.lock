@@ -38,3 +38,16 @@ dependencies = [
  "nt4-drv",
  "smb2-ipc",
 ]
+
+[[package]]
+name = "wg-ipc"
+version = "0.1.0"
+
+[[package]]
+name = "wgdrv"
+version = "0.1.0"
+dependencies = [
+ "nt4-ddk-sys",
+ "nt4-drv",
+ "wg-ipc",
+]
