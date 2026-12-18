@@ -80,8 +80,31 @@ static NTSTATUS MacUsbDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
 NTSYSAPI VOID NTAPI HalDisplayString(PUCHAR String);
 #endif
 
+NTSYSAPI NTSTATUS NTAPI ZwOpenSymbolicLinkObject(
+    OUT PHANDLE LinkHandle,
+    IN ACCESS_MASK DesiredAccess,
+    IN POBJECT_ATTRIBUTES ObjectAttributes
+    );
+
+static BOOLEAN MacUsbDriveCExists(VOID) {
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE hLink = NULL;
+    NTSTATUS st;
+
+    RtlInitUnicodeString(&name, L"\\DosDevices\\C:");
+    InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    st = ZwOpenSymbolicLinkObject(&hLink, SYMBOLIC_LINK_QUERY, &oa);
+    if (NT_SUCCESS(st)) {
+        ZwClose(hLink);
+        return TRUE;
+    }
+    return FALSE;
+}
+
 static VOID MacUsbPollThread(PVOID Context) {
     ULONG tick = 0;
+    BOOLEAN flushedDeferredDisks = FALSE;
     (VOID)Context;
 
 #ifdef USB_DIAG
@@ -93,6 +116,11 @@ static VOID MacUsbPollThread(PVOID Context) {
         ULONG i;
         UCHAR pendingLeds = 0;
         BOOLEAN updateLeds = KbdConsumePendingLeds(&pendingLeds);
+
+        if (!flushedDeferredDisks && (MacUsbDriveCExists() || tick >= 200u)) {
+            flushedDeferredDisks = TRUE;
+            UsbMsFlushDeferredDisks();
+        }
 
         for (i = 0; i < g_ControllerCount; i++) {
             POHCI_CONTROLLER hc = &g_Controllers[i];

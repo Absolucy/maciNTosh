@@ -5,6 +5,7 @@
 
 NTSTATUS UsbMsInit(PDRIVER_OBJECT Driver);
 VOID UsbMsSetBootScanComplete(VOID);
+VOID UsbMsFlushDeferredDisks(VOID);
 VOID UsbMsShutdown(VOID);
 
 NTSTATUS UsbMsAttachDevice(

@@ -72,6 +72,7 @@ typedef struct _USBMS_TARGET {
     UCHAR ToggleIn;
     UCHAR ToggleOut;
     ULONG NextTag;
+    ULONG DeferredLunMask;
     KMUTEX TargetMutex;
 } USBMS_TARGET, *PUSBMS_TARGET;
 
@@ -1211,6 +1212,13 @@ static NTSTATUS UsbMsCreateLunDevice(PUSBMS_TARGET Target, UCHAR Lun) {
     }
 
     // 512-byte disk / USB flash drive: \Device\HarddiskN\Partition0..M.
+    if (!s_BootScanComplete) {
+        // Defer boot-time 512-byte USB disks until after IoAssignDriveLetters
+        // runs so the internal SSD always claims Harddisk0 / C:.
+        Target->DeferredLunMask |= (1u << Lun);
+        OhciBootLog("[macusb] USBMS deferring hd lun%u\r\n", Lun);
+        return STATUS_SUCCESS;
+    }
     {
         ULONG diskNum = cfgInfo->DiskCount;
         OBJECT_ATTRIBUTES oa;
@@ -1335,6 +1343,7 @@ NTSTATUS UsbMsAttachDevice(
     target->ToggleIn = 0;
     target->ToggleOut = 0;
     target->NextTag = 0;
+    target->DeferredLunMask = 0;
     KeReleaseMutex(&target->TargetMutex, FALSE);
 
     // Query GET_MAX_LUN (STALL is valid per BOT spec and means single LUN 0).
@@ -1363,6 +1372,24 @@ NTSTATUS UsbMsAttachDevice(
     return STATUS_SUCCESS;
 }
 
+VOID UsbMsFlushDeferredDisks(VOID) {
+    ULONG i, lun;
+    for (i = 0; i < USBMS_MAX_DEVICES; i++) {
+        PUSBMS_TARGET target = &s_Targets[i];
+        ULONG mask;
+        if (!target->InUse || target->Detached || target->DeferredLunMask == 0) {
+            continue;
+        }
+        mask = target->DeferredLunMask;
+        target->DeferredLunMask = 0;
+        for (lun = 0; lun < 32; lun++) {
+            if ((mask & (1u << lun)) != 0) {
+                UsbMsCreateLunDevice(target, (UCHAR)lun);
+            }
+        }
+    }
+}
+
 VOID UsbMsDetachDevice(PUSB_DEVICE Dev) {
     ULONG i, d, p;
     for (i = 0; i < USBMS_MAX_DEVICES; i++) {
@@ -1372,6 +1399,7 @@ VOID UsbMsDetachDevice(PUSB_DEVICE Dev) {
             KeWaitForSingleObject(&target->TargetMutex, Executive, KernelMode, FALSE, NULL);
             target->UsbDev = NULL;
             target->Generation++;
+            target->DeferredLunMask = 0;
 
             for (d = 0; d < s_DiskCount; d++) {
                 PUSBMS_DISK_EXT disk = s_Disks[d];
