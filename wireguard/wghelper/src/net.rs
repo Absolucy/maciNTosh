@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Non-blocking IPv4 UDP socket wrapper over Winsock 2.0 (`WS2_32.LIB`).
 
+use alloc::vec::Vec;
 use core::{
 	mem::size_of,
 	net::{Ipv4Addr, SocketAddr, SocketAddrV4},
@@ -22,9 +23,19 @@ struct SockAddrIn {
 	sin_zero: [u8; 8],
 }
 
+#[repr(C)]
+struct HostEnt {
+	h_name: *mut u8,
+	h_aliases: *mut *mut u8,
+	h_addrtype: i16,
+	h_length: i16,
+	h_addr_list: *mut *mut u8,
+}
+
 unsafe extern "system" {
 	fn WSAStartup(version_requested: u16, wsa_data: *mut u8) -> i32;
 	fn WSACleanup() -> i32;
+	fn gethostbyname(name: *const u8) -> *mut HostEnt;
 	fn socket(af: i32, sock_type: i32, protocol: i32) -> Socket;
 	fn bind(s: Socket, name: *const SockAddrIn, namelen: i32) -> i32;
 	fn ioctlsocket(s: Socket, cmd: i32, argp: *mut u32) -> i32;
@@ -55,6 +66,25 @@ pub fn init_winsock() -> bool {
 pub fn cleanup_winsock() {
 	unsafe {
 		WSACleanup();
+	}
+}
+
+/// Resolves an IPv4 hostname via Winsock 2.0 `gethostbyname`.
+pub fn resolve_ipv4(host: &str) -> Option<Ipv4Addr> {
+	let mut cname = Vec::with_capacity(host.len() + 1);
+	cname.extend_from_slice(host.as_bytes());
+	cname.push(0);
+	unsafe {
+		let he = gethostbyname(cname.as_ptr());
+		if he.is_null() || (*he).h_length != 4 || (*he).h_addr_list.is_null() {
+			return None;
+		}
+		let first = *(*he).h_addr_list;
+		if first.is_null() {
+			return None;
+		}
+		let b = core::slice::from_raw_parts(first, 4);
+		Some(Ipv4Addr::new(b[0], b[1], b[2], b[3]))
 	}
 }
 

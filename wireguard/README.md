@@ -29,11 +29,10 @@ Protocol and cryptography are handled by [`firezone/sanstun`](https://github.com
 
 ## Limitations
 
-- IPv4 only (`Address`, `Endpoint`, `AllowedIPs`, and `DNS` fields; NT 4.0 has no IPv6 stack).
-- Hostname endpoints are not resolved; use numeric IPv4 `Endpoint = x.x.x.x:51820`.
-- Routing for remote subnets outside the adapter's subnet must be configured with `route add` on NT 4.0.
-- `wghelper.exe` runs as a console process; a tray GUI and automatic route setup are not included yet.
-- Runtime verification on a real NT 4.0 PowerPC guest or PowerMac G4 Sawtooth has not been performed yet.
+- IPv4 only (`Address`, `Endpoint`, `AllowedIPs`, and `DNS` fields; NT 4.0 has no IPv6 stack). Domain names in `Endpoint` are resolved once at startup via Winsock `gethostbyname`.
+- `wghelper up` updates `WgDrv*\Parameters\Tcpip` from `[Interface] Address` automatically (NT 4.0 requires one reboot after changing the adapter's static IP) and adds/removes `[Peer] AllowedIPs` routes via `route.exe` (skipping `0.0.0.0/0`).
+- `wghelper.exe` runs as a console process; a tray GUI is not included yet.
+- Runtime verification of `wgdrv.sys` + `wghelper.exe` with a live peer is still in progress.
 
 ## Building
 

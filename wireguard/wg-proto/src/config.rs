@@ -69,6 +69,7 @@ pub struct PeerConfig {
 	pub preshared_key: Option<Zeroizing<[u8; 32]>>,
 	pub allowed_ips: Vec<Ipv4Cidr>,
 	pub endpoint: Option<SocketAddr>,
+	pub endpoint_host: Option<(String, u16)>,
 	pub persistent_keepalive: Option<Duration>,
 }
 
@@ -104,13 +105,19 @@ pub fn parse_ipv4(s: &str) -> Result<Ipv4Addr> {
 	Ok(Ipv4Addr::from(octets))
 }
 
-fn parse_endpoint(s: &str) -> Result<SocketAddr> {
+fn parse_endpoint(s: &str) -> Result<(Option<SocketAddr>, Option<(String, u16)>)> {
 	let (host, port_str) = s.trim().rsplit_once(':').ok_or(WgError::InvalidAddress)?;
-	let ip = parse_ipv4(host)?;
+	let host = host.trim();
+	if host.is_empty() {
+		return Err(WgError::InvalidAddress);
+	}
 	let port = port_str
 		.parse::<u16>()
 		.map_err(|_| WgError::InvalidAddress)?;
-	Ok(SocketAddr::V4(SocketAddrV4::new(ip, port)))
+	match parse_ipv4(host) {
+		Ok(ip) => Ok((Some(SocketAddr::V4(SocketAddrV4::new(ip, port))), None)),
+		Err(_) => Ok((None, Some((String::from(host), port)))),
+	}
 }
 
 enum Section {
@@ -125,6 +132,7 @@ struct PeerBuilder {
 	preshared_key: Option<Zeroizing<[u8; 32]>>,
 	allowed_ips: Vec<Ipv4Cidr>,
 	endpoint: Option<SocketAddr>,
+	endpoint_host: Option<(String, u16)>,
 	persistent_keepalive: Option<Duration>,
 }
 
@@ -135,6 +143,7 @@ impl PeerBuilder {
 			preshared_key: self.preshared_key,
 			allowed_ips: self.allowed_ips,
 			endpoint: self.endpoint,
+			endpoint_host: self.endpoint_host,
 			persistent_keepalive: self.persistent_keepalive,
 		})
 	}
@@ -217,7 +226,9 @@ pub fn parse_config(text: &str) -> Result<InterfaceConfig> {
 						}
 					}
 				} else if key.eq_ignore_ascii_case("Endpoint") {
-					peer.endpoint = Some(parse_endpoint(val)?);
+					let (ep, host) = parse_endpoint(val)?;
+					peer.endpoint = ep;
+					peer.endpoint_host = host;
 				} else if key.eq_ignore_ascii_case("PersistentKeepalive") {
 					let secs = val
 						.parse::<u64>()

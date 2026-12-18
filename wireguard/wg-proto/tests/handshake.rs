@@ -79,6 +79,19 @@ fn parse_standard_conf() {
 		Some("203.0.113.10:51820".parse::<SocketAddr>().unwrap())
 	);
 	assert_eq!(peer.persistent_keepalive, Some(Duration::from_secs(25)));
+	assert_eq!(peer.endpoint_host, None);
+
+	let domain_conf = format!(
+		"[Interface]\nPrivateKey = {}\n[Peer]\nPublicKey = {}\nEndpoint = wg.example.com:51820\n",
+		encode_key(&priv_key),
+		encode_key(&peer_pub),
+	);
+	let parsed_domain = parse_config(&domain_conf).expect("domain endpoint should parse");
+	assert_eq!(parsed_domain.peers[0].endpoint, None);
+	assert_eq!(
+		parsed_domain.peers[0].endpoint_host,
+		Some((String::from("wg.example.com"), 51820))
+	);
 }
 
 #[test]

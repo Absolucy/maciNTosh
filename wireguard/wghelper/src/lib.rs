@@ -12,6 +12,7 @@ extern crate alloc;
 mod alloc_win;
 mod console;
 mod net;
+mod netcfg;
 mod rng;
 
 use alloc::{format, vec, vec::Vec};
@@ -41,7 +42,8 @@ use zeroize::Zeroizing;
 use crate::{
 	alloc_win::WinHeapAllocator,
 	console::{println, read_text_file},
-	net::{UdpSocket, cleanup_winsock, init_winsock},
+	net::{UdpSocket, cleanup_winsock, init_winsock, resolve_ipv4},
+	netcfg::{add_allowed_routes, apply_interface_address, cidr_mask, remove_routes},
 	rng::fill_random,
 };
 
@@ -222,7 +224,7 @@ fn cmd_up(conf_path: &str) -> u32 {
 		println(&format!("wghelper: failed to read {conf_path}"));
 		return 1;
 	};
-	let config = match parse_config(&conf_text) {
+	let mut config = match parse_config(&conf_text) {
 		Ok(c) => c,
 		Err(e) => {
 			println(&format!("wghelper: {e}"));
@@ -230,11 +232,39 @@ fn cmd_up(conf_path: &str) -> u32 {
 		}
 	};
 	let listen_port = config.listen_port.unwrap_or(0);
+	let local_cidr = config.addresses.first().copied();
+	if let Some(cidr) = local_cidr {
+		match apply_interface_address(cidr) {
+			Some(true) => println(&format!(
+				"wghelper: set WgDrv IP to {} mask {} (reboot once if NT4 was not using it yet)",
+				cidr.addr,
+				cidr_mask(cidr.prefix_len)
+			)),
+			Some(false) => {}
+			None => println("wghelper: note - could not update WgDrv Tcpip registry key"),
+		}
+	}
 
 	if !init_winsock() {
 		println("wghelper: WSAStartup failed");
 		return 1;
 	}
+	for peer in &mut config.peers {
+		if let Some((host, port)) = &peer.endpoint_host {
+			match resolve_ipv4(host) {
+				Some(ip) => {
+					println(&format!("wghelper: resolved {host} -> {ip}:{port}"));
+					peer.endpoint = Some(core::net::SocketAddr::V4(core::net::SocketAddrV4::new(ip, *port)));
+				}
+				None => {
+					println(&format!("wghelper: failed to resolve endpoint {host}"));
+					cleanup_winsock();
+					return 1;
+				}
+			}
+		}
+	}
+	let peers_for_routes = config.peers.clone();
 	let Some(udp) = UdpSocket::bind_v4(listen_port) else {
 		println(&format!("wghelper: failed to bind UDP port {listen_port}"));
 		cleanup_winsock();
@@ -264,6 +294,10 @@ fn cmd_up(conf_path: &str) -> u32 {
 	};
 
 	unsafe { SetConsoleCtrlHandler(Some(ctrl_handler), 1) };
+	let added_routes = add_allowed_routes(local_cidr, &peers_for_routes);
+	if !added_routes.is_empty() {
+		println(&format!("wghelper: added {} route(s) from AllowedIPs", added_routes.len()));
+	}
 	println("wghelper: tunnel up, press Ctrl+C to stop");
 
 	engine.initiate_all(now);
@@ -327,6 +361,9 @@ fn cmd_up(conf_path: &str) -> u32 {
 	}
 
 	println("wghelper: shutting down");
+	if !added_routes.is_empty() {
+		remove_routes(&added_routes);
+	}
 	cleanup_winsock();
 	0
 }
