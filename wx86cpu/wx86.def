@@ -1,0 +1,8 @@
+LIBRARY wx86.dll
+EXPORTS
+	ExitError
+	GetDirectCallInfo
+	LogPrint
+	Wx86DispatchBop
+	Wx86RaiseInterrupt
+	Wx86RaiseStatus

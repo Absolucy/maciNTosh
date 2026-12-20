@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+use crate::{
+	cpu::{
+		BopHost, CpuState, Memory, REG_EAX, REG_EBP, REG_EBX, REG_ECX, REG_EDI, REG_EDX, REG_ESI,
+		REG_ESP,
+	},
+	nt4::{
+		BopInstr, ContextWx86, Wx86CpuHint, Wx86Tib,
+		imports::{
+			GetProcessHeap, HEAP_ZERO_MEMORY, HeapAlloc, HeapFree, SuspendThread, TerminateThread,
+			Wx86DispatchBop, Wx86RaiseInterrupt, wx86_current_tib,
+		},
+	},
+};
+use core::{
+	ffi::c_void,
+	ptr::{null_mut, read_unaligned, write_unaligned},
+	sync::atomic::{AtomicU32, Ordering},
+};
+
+struct NativeMemory;
+
+impl Memory for NativeMemory {
+	#[inline(always)]
+	fn read_u8(&self, addr: u32) -> u8 {
+		unsafe { *(addr as *const u8) }
+	}
+
+	#[inline(always)]
+	fn read_u16(&self, addr: u32) -> u16 {
+		// Unaligned access avoids slow NT4 PPC alignment traps in
+		// KiEmulateReference.
+		unsafe { read_unaligned(addr as *const u16) }
+	}
+
+	#[inline(always)]
+	fn read_u32(&self, addr: u32) -> u32 {
+		unsafe { read_unaligned(addr as *const u32) }
+	}
+
+	#[inline(always)]
+	fn write_u8(&mut self, addr: u32, val: u8) {
+		unsafe { *(addr as *mut u8) = val }
+	}
+
+	#[inline(always)]
+	fn write_u16(&mut self, addr: u32, val: u16) {
+		unsafe { write_unaligned(addr as *mut u16, val) }
+	}
+
+	#[inline(always)]
+	fn write_u32(&mut self, addr: u32, val: u32) {
+		unsafe { write_unaligned(addr as *mut u32, val) }
+	}
+
+	#[inline]
+	fn atomic_cmpxchg32(&mut self, addr: u32, expected: u32, new: u32) -> Result<u32, u32> {
+		if (addr & 3) == 0 {
+			let cell = unsafe { &*(addr as *const AtomicU32) };
+			cell.compare_exchange(expected, new, Ordering::SeqCst, Ordering::SeqCst)
+		} else {
+			let cur = self.read_u32(addr);
+			if cur == expected {
+				self.write_u32(addr, new);
+				Ok(cur)
+			} else {
+				Err(cur)
+			}
+		}
+	}
+
+	#[inline]
+	fn atomic_xadd32(&mut self, addr: u32, delta: u32) -> u32 {
+		if (addr & 3) == 0 {
+			let cell = unsafe { &*(addr as *const AtomicU32) };
+			cell.fetch_add(delta, Ordering::SeqCst)
+		} else {
+			let cur = self.read_u32(addr);
+			self.write_u32(addr, cur.wrapping_add(delta));
+			cur
+		}
+	}
+
+	#[inline]
+	fn atomic_xchg32(&mut self, addr: u32, val: u32) -> u32 {
+		if (addr & 3) == 0 {
+			let cell = unsafe { &*(addr as *const AtomicU32) };
+			cell.swap(val, Ordering::SeqCst)
+		} else {
+			let cur = self.read_u32(addr);
+			self.write_u32(addr, val);
+			cur
+		}
+	}
+}
+
+struct Wx86Host;
+
+impl BopHost for Wx86Host {
+	#[inline]
+	fn dispatch_bop(&mut self, _cpu: &mut CpuState, bop_addr: u32) {
+		unsafe {
+			Wx86DispatchBop(bop_addr as *const BopInstr);
+		}
+	}
+
+	#[inline]
+	fn raise_interrupt(&mut self, cpu: &mut CpuState, vector: u32, has_param: bool, param: u32) {
+		unsafe {
+			Wx86RaiseInterrupt(
+				vector,
+				cpu.eip,
+				cpu.regs[REG_ESP],
+				i32::from(has_param),
+				param,
+			);
+		}
+	}
+}
+
+#[inline]
+unsafe fn current_cpu() -> *mut CpuState {
+	unsafe {
+		let tib = wx86_current_tib();
+		if tib.is_null() {
+			return null_mut();
+		}
+		(*tib).cpu_context.cast::<CpuState>()
+	}
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CpuProcessInit() -> i32 {
+	1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn CpuThreadInit(wx86_tib: *mut Wx86Tib, teb: *mut c_void) -> i32 {
+	if wx86_tib.is_null() {
+		return 0;
+	}
+	unsafe {
+		if !(*wx86_tib).cpu_context.is_null() {
+			return 1;
+		}
+		let mem = HeapAlloc(
+			GetProcessHeap(),
+			HEAP_ZERO_MEMORY,
+			core::mem::size_of::<CpuState>(),
+		)
+		.cast::<CpuState>();
+		if mem.is_null() {
+			return 0;
+		}
+		mem.write(CpuState::new((*wx86_tib).initial_sp, teb as u32));
+		(*wx86_tib).cpu_context = mem.cast::<c_void>();
+		1
+	}
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn CpuThreadTerm() -> i32 {
+	unsafe {
+		let tib = wx86_current_tib();
+		if !tib.is_null() && !(*tib).cpu_context.is_null() {
+			let ptr = (*tib).cpu_context;
+			(*tib).cpu_context = null_mut();
+			HeapFree(GetProcessHeap(), 0, ptr);
+		}
+		1
+	}
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn CpuSimulate(_hint: *mut Wx86CpuHint) {
+	unsafe {
+		let cpu = current_cpu();
+		if cpu.is_null() {
+			return;
+		}
+		let mut mem = NativeMemory;
+		let mut host = Wx86Host;
+		(*cpu).run(&mut mem, &mut host);
+	}
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CpuFlushInstructionCache(_base_address: *mut c_void, _length: u32) {
+	// Pure interpreter has no translation cache to invalidate.
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CpuResetToConsistentState(_exception_pointers: *mut c_void) {
+	// Interpreter commits EIP only after operands succeed, so CpuState is
+	// already consistent.
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn CpuSuspendThread(thread: *mut c_void, _cpu_context: *mut c_void) -> u32 {
+	unsafe { SuspendThread(thread) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn CpuTerminateThread(
+	thread: *mut c_void,
+	_cpu_context: *mut c_void,
+	exit_code: u32,
+) -> u32 {
+	unsafe { TerminateThread(thread, exit_code) as u32 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn CpuGetContext(ctx: *mut ContextWx86, _acquire_lock: i32) -> i32 {
+	unsafe {
+		let cpu = current_cpu();
+		if cpu.is_null() || ctx.is_null() {
+			return 0;
+		}
+		(*cpu).save_context(&mut *ctx);
+		1
+	}
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn CpuSetContext(ctx: *const ContextWx86, _keep_lock: i32) -> i32 {
+	unsafe {
+		let cpu = current_cpu();
+		if cpu.is_null() || ctx.is_null() {
+			return 0;
+		}
+		(*cpu).load_context(&*ctx);
+		1
+	}
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn CpuGetThreadContext(
+	_thread: *mut c_void,
+	cpu_context: *mut c_void,
+	ctx: *mut ContextWx86,
+) -> i32 {
+	if cpu_context.is_null() || ctx.is_null() {
+		return 0;
+	}
+	unsafe {
+		(*cpu_context.cast::<CpuState>()).save_context(&mut *ctx);
+		1
+	}
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn CpuSetThreadContext(
+	_thread: *mut c_void,
+	cpu_context: *mut c_void,
+	ctx: *const ContextWx86,
+) -> i32 {
+	if cpu_context.is_null() || ctx.is_null() {
+		return 0;
+	}
+	unsafe {
+		(*cpu_context.cast::<CpuState>()).load_context(&*ctx);
+		1
+	}
+}
+
+macro_rules! reg32_accessors {
+	($get:ident, $set:ident, $idx:expr) => {
+		#[unsafe(no_mangle)]
+		pub unsafe extern "C" fn $get(cpu_context: *const c_void) -> u32 {
+			unsafe { (*cpu_context.cast::<CpuState>()).regs[$idx] }
+		}
+
+		#[unsafe(no_mangle)]
+		pub unsafe extern "C" fn $set(cpu_context: *mut c_void, val: u32) {
+			unsafe {
+				(*cpu_context.cast::<CpuState>()).regs[$idx] = val;
+			}
+		}
+	};
+}
+
+reg32_accessors!(GetEax, SetEax, REG_EAX);
+reg32_accessors!(GetEbx, SetEbx, REG_EBX);
+reg32_accessors!(GetEcx, SetEcx, REG_ECX);
+reg32_accessors!(GetEdx, SetEdx, REG_EDX);
+reg32_accessors!(GetEsi, SetEsi, REG_ESI);
+reg32_accessors!(GetEdi, SetEdi, REG_EDI);
+reg32_accessors!(GetEbp, SetEbp, REG_EBP);
+reg32_accessors!(GetEsp, SetEsp, REG_ESP);
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn GetEip(cpu_context: *const c_void) -> u32 {
+	unsafe { (*cpu_context.cast::<CpuState>()).eip }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn SetEip(cpu_context: *mut c_void, val: u32) {
+	unsafe {
+		(*cpu_context.cast::<CpuState>()).eip = val;
+	}
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn GetEfl(cpu_context: *const c_void) -> u32 {
+	unsafe { (*cpu_context.cast::<CpuState>()).get_eflags() }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn SetEfl(cpu_context: *mut c_void, val: u32) {
+	unsafe {
+		(*cpu_context.cast::<CpuState>()).set_eflags(val);
+	}
+}
+
+macro_rules! seg16_accessors {
+	($get:ident, $set:ident, $field:ident) => {
+		#[unsafe(no_mangle)]
+		pub unsafe extern "C" fn $get(cpu_context: *const c_void) -> u16 {
+			unsafe { (*cpu_context.cast::<CpuState>()).$field }
+		}
+
+		#[unsafe(no_mangle)]
+		pub unsafe extern "C" fn $set(cpu_context: *mut c_void, val: u16) {
+			unsafe {
+				(*cpu_context.cast::<CpuState>()).$field = val;
+			}
+		}
+	};
+}
+
+seg16_accessors!(GetCs, SetCs, cs);
+seg16_accessors!(GetDs, SetDs, ds);
+seg16_accessors!(GetEs, SetEs, es);
+seg16_accessors!(GetFs, SetFs, fs);
+seg16_accessors!(GetGs, SetGs, gs);
+seg16_accessors!(GetSs, SetSs, ss);

@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#![cfg_attr(all(target_arch = "powerpc", target_os = "windows"), no_std)]
+
+pub mod cpu;
+pub mod nt4;
+
+#[cfg(all(target_arch = "powerpc", target_os = "windows"))]
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
+	unsafe {
+		nt4::imports::ExitError(c"wx86cpu: rust panic\n".as_ptr().cast::<u8>());
+	}
+	loop {
+		core::hint::spin_loop();
+	}
+}

@@ -1,0 +1,39 @@
+[package]
+name = "wx86cpu"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+
+[lib]
+crate-type = ["lib"]
+
+[dependencies]
+iced-x86 = { version = "1.22", default-features = false, features = [
+	"no_std",
+	"decoder",
+	"no_vex",
+	"no_evex",
+	"no_xop",
+	"no_d3now",
+] }
+
+[profile.release]
+opt-level = 2
+panic = "abort"
+lto = "fat"
+debug = false
+overflow-checks = false
+
+[lints.clippy]
+complexity = "warn"
+correctness = "warn"
+perf = "warn"
+style = "warn"
+suspicious = "warn"
+assigning_clones = "warn"
+create_dir = "warn"
+default_trait_access = "warn"
+inefficient_to_string = "warn"
+redundant_type_annotations = "warn"
+self_named_module_files = "warn"
+str_to_string = "warn"
