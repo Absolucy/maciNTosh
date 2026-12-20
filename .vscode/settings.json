@@ -2,21 +2,23 @@
 	"rust-analyzer.server.extraEnv": {
 		"RUSTUP_TOOLCHAIN": "nt-ppc"
 	},
+	"rust-analyzer.cargo.extraEnv": {
+		"RUSTUP_TOOLCHAIN": "nt-ppc"
+	},
 	"rust-analyzer.linkedProjects": [
 		"crates/Cargo.toml",
 		"macpanel/Cargo.toml",
-		"arcpart/Cargo.toml",
+		"arcpart/arcpart/Cargo.toml",
 		"smb2/Cargo.toml",
 		"wireguard/Cargo.toml",
 		"wx86cpu/Cargo.toml",
 		"nt4/rust-std/Cargo.toml"
 	],
-	"rust-analyzer.check.command": "check",
 	"rust-analyzer.cargo.target": "powerpcle-pc-windows-msvc",
+	"rust-analyzer.cargo.allTargets": false,
+	"rust-analyzer.check.command": "check",
 	"rust-analyzer.check.allTargets": false,
-	"rust-analyzer.check.extraArgs": [
-		"-Zbuild-std=core,alloc"
-	],
+	"rust-analyzer.check.workspace": false,
 	"rust-analyzer.rustfmt.extraArgs": [
 		"+nightly"
 	]
