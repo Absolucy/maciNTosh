@@ -13,3 +13,7 @@ arcloaderold_grackle/stage1.*
 # OldWorldIsoBuilder binary
 OldWorldIsoBuilder/oldiso
 OldWorldIsoBuilder/oldiso.exe
+
+# NT4 kernel build outputs
+nt4/kernel/out/
+nt4/kernel/__pycache__/

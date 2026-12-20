@@ -31,8 +31,14 @@ and HAL build paths.
   hard-coded Windows paths. It is for comparison with
   `winnt4/public/oak/bin/makefile.def`.
 - `kernel/patches/` holds the unified patches applied to the NT4 source
-  tree by the Clang/LLVM kernel build harness (Clang/PASM compatibility
-  fixes and user-mode AltiVec support).
+  tree by `kernel/build.py` (Clang/PASM compatibility fixes and
+  user-mode AltiVec support).
+- `kernel/build.py` prepares the patched NT4 tree, generates
+  `build.ninja` and `compile_commands.json` (via `ninja_syntax`), and
+  runs `ninja` to compile and link `ntkrnlmp.exe` with
+  `/opt/llvm-ppc-nt/bin`. Scratch sources and build outputs stay outside
+  the repo (`NT4_KERNEL_OUT`, defaulting to
+  `~/Code/compiler-stuff/nt4-kernel-build/out`).
 
 ## Rust standard library
 
