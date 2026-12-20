@@ -1,0 +1,20 @@
+--- a/private/ntos/config/cmwrapr.c
++++ b/private/ntos/config/cmwrapr.c
+@@ -392,7 +392,7 @@
+         //
+         *FileOffset = Offset.LowPart + LengthToRead;
+         DataLength -= LengthToRead;
+-        (PUCHAR)DataBuffer += LengthToRead;
++        DataBuffer = (PUCHAR)DataBuffer + LengthToRead;
+ 
+         if (NT_SUCCESS(status)) {
+             ASSERT(IoStatus.Status == status);
+@@ -535,7 +535,7 @@
+         //
+         *FileOffset = Offset.LowPart + LengthToWrite;
+         DataLength -= LengthToWrite;
+-        (PUCHAR)DataBuffer += LengthToWrite;
++        DataBuffer = (PUCHAR)DataBuffer + LengthToWrite;
+ 
+         if (NT_SUCCESS(status)) {
+             ASSERT(IoStatus.Status == status);

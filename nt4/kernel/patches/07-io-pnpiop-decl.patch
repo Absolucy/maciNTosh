@@ -1,0 +1,11 @@
+--- a/private/ntos/io/pnpiop.h
++++ b/private/ntos/io/pnpiop.h
+@@ -293,7 +293,7 @@
+     IN ULONG InstanceOrdinal,
+     OUT PHAL_BUS_INFORMATION BusInfo,
+     OUT PULONG DeviceInstanceFlags,
+-    OUT PVOID Configuration,
++    OUT PCM_RESOURCE_LIST Configuration,
+     IN ULONG BufferSize,
+     OUT PULONG ActualBufferSize
+     );

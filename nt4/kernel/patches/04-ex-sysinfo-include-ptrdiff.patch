@@ -1,0 +1,29 @@
+--- a/private/ntos/ex/sysinfo.c
++++ b/private/ntos/ex/sysinfo.c
+@@ -31,7 +31,7 @@
+ #include <nturtl.h>
+ #include "pool.h"
+ #include "stktrace.h"
+-#include "..\..\..\inc\alpha.h"
++#include "alpha.h"
+ 
+ #define ExAllocatePool(a,b) ExAllocatePoolWithTag(a,b,'ofnI');
+ 
+@@ -3692,7 +3692,7 @@
+                     break;
+                     }
+                 }
+-            ModuleInfo->OffsetToFileName = (USHORT)(s - AnsiString.Buffer);
++            ModuleInfo->OffsetToFileName = (USHORT)((PCHAR)s - AnsiString.Buffer);
+ 
+             ModuleInfo++;
+             }
+@@ -3738,7 +3738,7 @@
+                         break;
+                         }
+                     }
+-                ModuleInfo->OffsetToFileName = (USHORT)(s - AnsiString.Buffer);
++                ModuleInfo->OffsetToFileName = (USHORT)((PCHAR)s - AnsiString.Buffer);
+ 
+                 ModuleInfo++;
+                 }

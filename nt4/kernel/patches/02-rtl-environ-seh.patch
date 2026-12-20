@@ -1,0 +1,29 @@
+--- a/private/ntos/rtl/environ.c
++++ b/private/ntos/rtl/environ.c
+@@ -491,6 +491,7 @@
+     pNew = NULL;
+ 
+     try {
++    try {
+         //
+         // The environment variable block consists of zero or more null
+         // terminated UNICODE strings.  Each string is of the form:
+@@ -821,14 +822,10 @@
+         if (!ARGUMENT_PRESENT( Environment )) {
+             RtlReleasePebLock();
+             }
+-
+-        //
+-        // If abnormally terminating, assume access violation.
+-        //
+-
+-        if (AbnormalTermination()) {
+-            return (STATUS_ACCESS_VIOLATION);
+-            }
++        }
++        }
++    except (EXCEPTION_EXECUTE_HANDLER) {
++        Status = STATUS_ACCESS_VIOLATION;
+         }
+ 
+     //

@@ -1,0 +1,11 @@
+--- a/private/ntos/ke/kiinit.c
++++ b/private/ntos/ke/kiinit.c
+@@ -64,7 +64,7 @@
+ 
+ {
+ 
+-    BOOLEAN Initialized;
++    BOOLEAN Initialized = TRUE;
+ 
+     //
+     // Initialize the executive objects.

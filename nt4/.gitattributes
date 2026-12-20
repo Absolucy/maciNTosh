@@ -6,3 +6,4 @@ sdk/* -text -whitespace
 lib/*.LIB binary
 kernel/include/ntdbg.h -text -whitespace
 kernel/reference/MAKEFILE.DEF -text -whitespace
+kernel/patches/*.patch -text -whitespace

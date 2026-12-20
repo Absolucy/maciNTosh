@@ -1,0 +1,29 @@
+--- a/public/sdk/inc/ntrtl.h
++++ b/public/sdk/inc/ntrtl.h
+@@ -254,7 +254,7 @@
+ //
+ 
+ #define RtlParent(Links) (           \
+-    (PRTL_SPLAY_LINKS)(Links)->Parent \
++    (Links)->Parent \
+     )
+ 
+ //
+@@ -269,7 +269,7 @@
+ //
+ 
+ #define RtlLeftChild(Links) (           \
+-    (PRTL_SPLAY_LINKS)(Links)->LeftChild \
++    (Links)->LeftChild \
+     )
+ 
+ //
+@@ -285,7 +285,7 @@
+ //
+ 
+ #define RtlRightChild(Links) (           \
+-    (PRTL_SPLAY_LINKS)(Links)->RightChild \
++    (Links)->RightChild \
+     )
+ 
+ //

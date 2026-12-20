@@ -1,0 +1,11 @@
+--- a/private/ntos/ex/ppc/fmutex.s
++++ b/private/ntos/ex/ppc/fmutex.s
+@@ -467,7 +467,7 @@
+ 	addi	r.3, r.3, FmEvent	// compute address of event
+ 	b 	..KeSetEventBoostPriority// set event and boost priority
+ 
+-        LEAF_EXIT(ExReleaseFastMutexUnsafe, FastMutexFrameLength, 0, 0)
++        LEAF_EXIT(ExReleaseFastMutexUnsafe)
+ 
+         SBTTL("Try To Acquire Fast Mutex Unsafe")
+ //++

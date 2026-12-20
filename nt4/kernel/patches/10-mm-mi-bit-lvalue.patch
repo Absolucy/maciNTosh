@@ -1,0 +1,20 @@
+--- a/private/ntos/mm/mi.h
++++ b/private/ntos/mm/mi.h
+@@ -944,7 +944,7 @@
+ //--
+ 
+ #define MI_SET_BIT(ARRAY,BIT)  \
+-        (ULONG)ARRAY[(BIT) / (sizeof(ULONG)*8)] |= (1 << ((BIT) & 0x1F))
++        (ARRAY)[(BIT) / (sizeof(ULONG)*8)] |= (1 << ((BIT) & 0x1F))
+ 
+ 
+ //++
+@@ -973,7 +973,7 @@
+ //--
+ 
+ #define MI_CLEAR_BIT(ARRAY,BIT)  \
+-        (ULONG)ARRAY[(BIT) / (sizeof(ULONG)*8)] &= ~(1 << ((BIT) & 0x1F))
++        (ARRAY)[(BIT) / (sizeof(ULONG)*8)] &= ~(1 << ((BIT) & 0x1F))
+ 
+ 
+ 

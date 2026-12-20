@@ -1,0 +1,11 @@
+--- a/private/ntos/rtl/regutil.c
++++ b/private/ntos/rtl/regutil.c
+@@ -449,7 +449,7 @@
+                                                       ValueLength,
+                                                       QueryTable->EntryContext
+                                                     );
+-                    (PUNICODE_STRING)(QueryTable->EntryContext) += 1;
++                    QueryTable->EntryContext = (PUNICODE_STRING)(QueryTable->EntryContext) + 1;
+                     }
+                 else {
+                     Status = (QueryTable->QueryRoutine)( ValueName,

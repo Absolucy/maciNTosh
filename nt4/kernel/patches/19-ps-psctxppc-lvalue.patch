@@ -1,0 +1,12 @@
+--- a/private/ntos/ps/ppc/psctxppc.c
++++ b/private/ntos/ps/ppc/psctxppc.c
+@@ -253,7 +253,8 @@
+                //
+                ProbeForRead(ContextRecord->Iar,
+                             (sizeof(ULONG) * 2), sizeof(ULONG));
+-               TrapFrame->Iar = *((PULONG)(ContextRecord->Iar))++;
++               TrapFrame->Iar = *(PULONG)(ContextRecord->Iar);
++               ContextRecord->Iar += sizeof(ULONG);
+                ContextRecord->Gpr2 = *(PULONG)(ContextRecord->Iar);
+ 
+            } except(EXCEPTION_EXECUTE_HANDLER) {

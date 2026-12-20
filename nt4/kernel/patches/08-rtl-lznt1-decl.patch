@@ -1,0 +1,28 @@
+--- a/private/ntos/rtl/lznt1.c
++++ b/private/ntos/rtl/lznt1.c
+@@ -89,7 +89,7 @@
+ ULONG
+ LZNT1FindMatchMaximum (
+     IN PUCHAR ZivString,
+-    IN PVOID WorkSpace
++    IN PLZNT1_MAXIMUM_WORKSPACE WorkSpace
+     );
+ 
+ 
+@@ -674,7 +674,7 @@
+     IN ULONG CompressedBufferSize,
+     IN ULONG FragmentOffset,
+     OUT PULONG FinalUncompressedSize,
+-    IN PLZNT1_FRAGMENT_WORKSPACE WorkSpace
++    IN PVOID WorkSpaceArg
+     )
+ 
+ /*++
+@@ -723,6 +723,7 @@
+ --*/
+ 
+ {
++    PLZNT1_FRAGMENT_WORKSPACE WorkSpace = (PLZNT1_FRAGMENT_WORKSPACE)WorkSpaceArg;
+     NTSTATUS Status;
+ 
+     PUCHAR CompressedChunk = CompressedBuffer;

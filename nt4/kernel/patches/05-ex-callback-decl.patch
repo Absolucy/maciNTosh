@@ -1,0 +1,19 @@
+--- a/private/ntos/ex/callback.c
++++ b/private/ntos/ex/callback.c
+@@ -583,7 +583,7 @@
+ 
+ VOID
+ ExNotifyCallback (
+-    IN PCALLBACK_OBJECT     CallbackObject,
++    IN PVOID                CallbackObjectArg,
+     IN PVOID                Argument1,
+     IN PVOID                Argument2
+     )
+@@ -610,6 +610,7 @@
+ --*/
+ 
+ {
++    PCALLBACK_OBJECT        CallbackObject = (PCALLBACK_OBJECT)CallbackObjectArg;
+     PLIST_ENTRY             Link;
+     PCALLBACK_REGISTRATION  CallbackRegistration;
+     KIRQL                   OldIrql;

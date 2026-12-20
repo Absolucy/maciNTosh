@@ -1,0 +1,11 @@
+--- a/private/ntos/mm/procsup.c
++++ b/private/ntos/mm/procsup.c
+@@ -1656,7 +1656,7 @@
+                            &FlushVa[0],
+                            TRUE,
+                            TRUE,
+-                           &((PHARDWARE_PTE)FlushPte[0]),
++                           (PHARDWARE_PTE *)&FlushPte[0],
+                            ZeroPte.u.Flush);
+     } else {
+         KeFlushEntireTb (TRUE, TRUE);

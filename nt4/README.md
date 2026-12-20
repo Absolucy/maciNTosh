@@ -30,6 +30,9 @@ and HAL build paths.
 - `kernel/reference/MAKEFILE.DEF` documents a modified DDK build with
   hard-coded Windows paths. It is for comparison with
   `winnt4/public/oak/bin/makefile.def`.
+- `kernel/patches/` holds the unified patches applied to the NT4 source
+  tree by the Clang/LLVM kernel build harness (Clang/PASM compatibility
+  fixes and user-mode AltiVec support).
 
 ## Rust standard library
 

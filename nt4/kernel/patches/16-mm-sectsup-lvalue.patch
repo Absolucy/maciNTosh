@@ -1,0 +1,52 @@
+--- a/private/ntos/mm/sectsup.c
++++ b/private/ntos/mm/sectsup.c
+@@ -1609,11 +1609,11 @@
+     if (ControlArea->u.Flags.FilePointerNull == 0) {
+         ControlArea->u.Flags.FilePointerNull = 1;
+         if (ControlArea->u.Flags.Image) {
+-            ((PCONTROL_AREA)(ControlArea->FilePointer->SectionObjectPointer->ImageSectionObject)) =
++            ControlArea->FilePointer->SectionObjectPointer->ImageSectionObject =
+                                                         NULL;
+         } else {
+             ASSERT (((PCONTROL_AREA)(ControlArea->FilePointer->SectionObjectPointer->DataSectionObject)) != NULL);
+-            ((PCONTROL_AREA)(ControlArea->FilePointer->SectionObjectPointer->DataSectionObject)) =
++            ControlArea->FilePointer->SectionObjectPointer->DataSectionObject =
+                                                         NULL;
+         }
+     }
+@@ -1789,11 +1789,11 @@
+                 ASSERT (ControlArea->u.Flags.FilePointerNull == 0);
+                 ControlArea->u.Flags.FilePointerNull = 1;
+                 if (ControlArea->u.Flags.Image) {
+-                    ((PCONTROL_AREA)(ControlArea->FilePointer->SectionObjectPointer->ImageSectionObject)) =
++                    ControlArea->FilePointer->SectionObjectPointer->ImageSectionObject =
+                                                                     NULL;
+                 } else {
+                     ASSERT (((PCONTROL_AREA)(ControlArea->FilePointer->SectionObjectPointer->DataSectionObject)) != NULL);
+-                    ((PCONTROL_AREA)(ControlArea->FilePointer->SectionObjectPointer->DataSectionObject)) =
++                    ControlArea->FilePointer->SectionObjectPointer->DataSectionObject =
+                                                                     NULL;
+                 }
+             } else {
+@@ -1842,7 +1842,7 @@
+                         ControlArea->u.Flags.BeingDeleted = 1;
+                         DereferenceSegment = TRUE;
+                         ControlArea->u.Flags.FilePointerNull = 1;
+-                        ((PCONTROL_AREA)(ControlArea->FilePointer->SectionObjectPointer->ImageSectionObject)) =
++                        ControlArea->FilePointer->SectionObjectPointer->ImageSectionObject =
+                                                                         NULL;
+                     } else {
+ 
+@@ -1989,10 +1989,10 @@
+         ControlArea->u.Flags.FilePointerNull = 1;
+ 
+         if (ControlArea->u.Flags.Image) {
+-            ((PCONTROL_AREA)(ControlArea->FilePointer->SectionObjectPointer->ImageSectionObject)) =
++            ControlArea->FilePointer->SectionObjectPointer->ImageSectionObject =
+                                                             NULL;
+         } else {
+-            ((PCONTROL_AREA)(ControlArea->FilePointer->SectionObjectPointer->DataSectionObject)) =
++            ControlArea->FilePointer->SectionObjectPointer->DataSectionObject =
+                                                             NULL;
+         }
+ 

@@ -1,0 +1,62 @@
+--- a/private/ntos/fsrtl/filelock.c
++++ b/private/ntos/fsrtl/filelock.c
+@@ -1199,9 +1199,9 @@
+     IrpSp = IoGetCurrentIrpStackLocation( Irp );
+ 
+     StartingByte  = IrpSp->Parameters.Read.ByteOffset;
+-    (ULONGLONG)Length.QuadPart = (ULONGLONG)IrpSp->Parameters.Read.Length;
++    Length.QuadPart = (LONGLONG)(ULONGLONG)IrpSp->Parameters.Read.Length;
+ 
+-    (ULONGLONG)BeyondLastByte.QuadPart = (ULONGLONG)StartingByte.QuadPart + Length.LowPart;
++    BeyondLastByte.QuadPart = (LONGLONG)((ULONGLONG)StartingByte.QuadPart + Length.LowPart);
+     if ( (ULONGLONG)BeyondLastByte.QuadPart <= (ULONGLONG)LockInfo->LowestLockOffset ) {
+         DebugTrace(-1, Dbg, "FsRtlCheckLockForReadAccess (Below lowest lock) -> TRUE\n", 0);
+         return TRUE;
+@@ -1300,9 +1300,9 @@
+     IrpSp = IoGetCurrentIrpStackLocation( Irp );
+ 
+     StartingByte  = IrpSp->Parameters.Write.ByteOffset;
+-    (ULONGLONG)Length.QuadPart = (ULONGLONG)IrpSp->Parameters.Write.Length;
++    Length.QuadPart = (LONGLONG)(ULONGLONG)IrpSp->Parameters.Write.Length;
+ 
+-    (ULONGLONG)BeyondLastByte.QuadPart = (ULONGLONG)StartingByte.QuadPart + Length.LowPart;
++    BeyondLastByte.QuadPart = (LONGLONG)((ULONGLONG)StartingByte.QuadPart + Length.LowPart);
+     if ( (ULONGLONG)BeyondLastByte.QuadPart <= (ULONGLONG)LockInfo->LowestLockOffset ) {
+         DebugTrace(-1, Dbg, "FsRtlCheckLockForWriteAccess (Below lowest lock) -> TRUE\n", 0);
+         return TRUE;
+@@ -2358,7 +2358,7 @@
+     //
+ 
+     Starting = *StartingByte;
+-    (ULONGLONG)Ending.QuadPart = (ULONGLONG)Starting.QuadPart + (ULONGLONG)Length->QuadPart - 1;
++    Ending.QuadPart = (LONGLONG)((ULONGLONG)Starting.QuadPart + (ULONGLONG)Length->QuadPart - 1);
+ 
+     //
+     // Now check lock queue
+@@ -2495,7 +2495,7 @@
+     //
+ 
+     Starting = *StartingByte;
+-    (ULONGLONG)Ending.QuadPart = (ULONGLONG)Starting.QuadPart + (ULONGLONG)Length->QuadPart - 1;
++    Ending.QuadPart = (LONGLONG)((ULONGLONG)Starting.QuadPart + (ULONGLONG)Length->QuadPart - 1);
+ 
+     //
+     //  Now check lock queue
+@@ -3579,7 +3579,7 @@
+ 
+     FileLockInfo.StartingByte = *FileOffset;
+     FileLockInfo.Length = *Length;
+-    (ULONGLONG)FileLockInfo.EndingByte.QuadPart =
++    FileLockInfo.EndingByte.QuadPart =
+             (ULONGLONG)FileLockInfo.StartingByte.QuadPart + (ULONGLONG)FileLockInfo.Length.QuadPart - 1;
+ 
+     FileLockInfo.Key = Key;
+@@ -4283,7 +4283,7 @@
+ 
+         FileLockInfo.StartingByte  = IrpSp->Parameters.LockControl.ByteOffset;
+         FileLockInfo.Length        = *IrpSp->Parameters.LockControl.Length;
+-        (ULONGLONG)FileLockInfo.EndingByte.QuadPart =
++        FileLockInfo.EndingByte.QuadPart =
+             (ULONGLONG)FileLockInfo.StartingByte.QuadPart + (ULONGLONG)FileLockInfo.Length.QuadPart - 1;
+ 
+         FileLockInfo.FileObject    = IrpSp->FileObject;

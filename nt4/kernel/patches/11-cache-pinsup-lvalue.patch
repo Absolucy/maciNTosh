@@ -1,0 +1,20 @@
+--- a/private/ntos/cache/pinsup.c
++++ b/private/ntos/cache/pinsup.c
+@@ -1022,7 +1022,7 @@
+         //  Remove the Read Only flag
+         //
+ 
+-        (PCHAR)Bcb -= 1;
++        Bcb = (PVOID)((PCHAR)Bcb - 1);
+ 
+         CcUnpinFileData( (PBCB)Bcb, TRUE, UNPIN );
+ 
+@@ -1167,7 +1167,7 @@
+         //  Remove the Read Only flag
+         //
+ 
+-        (PCHAR)Bcb -= 1;
++        Bcb = (PVOID)((PCHAR)Bcb - 1);
+ 
+         CcUnpinFileData( (PBCB)Bcb, TRUE, UNPIN );
+ 

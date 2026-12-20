@@ -1,0 +1,40 @@
+--- a/private/ntos/mm/creasect.c
++++ b/private/ntos/mm/creasect.c
+@@ -779,13 +779,13 @@
+             ControlArea->u.Flags.BeingCreated = 1;
+ 
+             if (AllocationAttributes & SEC_IMAGE) {
+-                ((PCONTROL_AREA)((File->SectionObjectPointer->ImageSectionObject))) =
++                File->SectionObjectPointer->ImageSectionObject =
+                                                                 ControlArea;
+             } else {
+ #if DBG
+                 PreviousSectionPointer = File->SectionObjectPointer;
+ #endif //DBG
+-                ((PCONTROL_AREA)((File->SectionObjectPointer->DataSectionObject))) =
++                File->SectionObjectPointer->DataSectionObject =
+                                                                 ControlArea;
+             }
+         }
+@@ -941,10 +941,10 @@
+                 ControlArea->u.Flags.FilePointerNull = 1;
+ 
+                 if (AllocationAttributes & SEC_IMAGE) {
+-                    (PCONTROL_AREA)((File->SectionObjectPointer->ImageSectionObject)) =
++                    File->SectionObjectPointer->ImageSectionObject =
+                                                                         NULL;
+                 } else {
+-                    (PCONTROL_AREA)((File->SectionObjectPointer->DataSectionObject)) =
++                    File->SectionObjectPointer->DataSectionObject =
+                                                                         NULL;
+                 }
+                 ControlArea->u.Flags.BeingCreated = 0;
+@@ -1051,7 +1051,7 @@
+             // Change the control area in the file object pointer.
+             //
+ 
+-            ((PCONTROL_AREA)(File->SectionObjectPointer->ImageSectionObject)) =
++            File->SectionObjectPointer->ImageSectionObject =
+                                                          SegmentControlArea;
+ 
+             ControlArea = SegmentControlArea;

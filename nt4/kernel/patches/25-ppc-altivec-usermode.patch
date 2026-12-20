@@ -1,0 +1,508 @@
+--- a/private/ntos/inc/ps.h
++++ b/private/ntos/inc/ps.h
+@@ -327,6 +327,9 @@
+     BOOLEAN LpcReceivedMsgIdValid;
+     BOOLEAN ActiveImpersonationInfo;
+     LONG PerformanceCountHigh;
++#if defined(_PPC_)
++    PVOID VmxSaveArea;
++#endif
+ } ETHREAD;
+ typedef ETHREAD *PETHREAD;
+ 
+--- a/private/ntos/inc/ppc.h
++++ b/private/ntos/inc/ppc.h
+@@ -1347,6 +1347,36 @@
+ #define KTRAP_FRAME_ROUND (KTRAP_FRAME_ALIGN - 1)
+ 
+ //
++// User-mode AltiVec (VMX) per-thread state saved on context switch.
++//
++
++#define MSR_VEC_MASK        0x02000000UL
++#define MSR_PR_MASK         0x00004000UL
++#define VMX_STATE_UNUSED    0
++#define VMX_STATE_USED      1
++
++typedef struct _KVMX_SAVE_AREA {
++    ULONG Vr[32][4];
++    ULONG Vscr[4];
++    ULONG Vrsave;
++    ULONG Reserved;
++    PVOID RawAllocation;
++    ULONG Pad;
++} KVMX_SAVE_AREA, *PKVMX_SAVE_AREA;
++
++extern BOOLEAN KiAltivecEnabled;
++
++VOID
++KiInitAltivecRegs (
++    VOID
++    );
++
++NTSTATUS
++KiAltivecUnavailable (
++    IN PKTRAP_FRAME TrapFrame
++    );
++
++//
+ // The frame saved by KiCallUserMode is defined here to allow
+ // the kernel debugger to trace the entire kernel stack
+ // when usermode callouts are pending.
+--- a/public/sdk/inc/ksppc.h
++++ b/public/sdk/inc/ksppc.h
+@@ -423,7 +423,8 @@
+ #define EtEventPair 0x224
+ #define EtPerformanceCountLow 0x204
+ #define EtPerformanceCountHigh 0x23c
+-#define EtEthreadLength 0x240
++#define EtVmxSaveArea 0x240
++#define EtEthreadLength 0x248
+ 
+ #define ThType 0x0
+ #define ThSize 0x2
+--- a/private/ntos/ke/ppc/initkr.c
++++ b/private/ntos/ke/ppc/initkr.c
+@@ -25,6 +25,31 @@
+ --*/
+ 
+ #include "ki.h"
++
++BOOLEAN KiAltivecEnabled = FALSE;
++
++static BOOLEAN
++KiCpuHasAltivec (
++    IN USHORT PvrVersion
++    )
++{
++    switch (PvrVersion) {
++    case 0x000C: // MPC7400
++    case 0x800C: // MPC7410
++    case 0x8000: // MPC7450 / MPC7440
++    case 0x8001: // MPC7455 / MPC7445
++    case 0x8002: // MPC7457 / MPC7447
++    case 0x8003: // MPC7447A
++    case 0x8004: // MPC7448
++    case 0x0039: // PPC970
++    case 0x003C: // PPC970FX
++    case 0x0044: // PPC970MP
++    case 0x0045: // PPC970GX
++        return TRUE;
++    default:
++        return FALSE;
++    }
++}
+ 
+ //
+ // Put all code for kernel initialization in the INIT section. It will be
+@@ -154,6 +179,12 @@
+     Pcr->ProcessorRevision = KeGetPvr() & 0xFFFF;
+     Pcr->ProcessorVersion = (KeGetPvr() >> 16);
+ 
++    if (Number == 0) {
++        KiAltivecEnabled = KiCpuHasAltivec((USHORT)Pcr->ProcessorVersion);
++    } else if (!KiCpuHasAltivec((USHORT)Pcr->ProcessorVersion)) {
++        KiAltivecEnabled = FALSE;
++    }
++
+     //
+     // Set global processor architecture, level and revision.  The
+     // latter two are the least common denominator on an MP system.
+--- a/private/ntos/ke/ppc/exceptn.c
++++ b/private/ntos/ke/ppc/exceptn.c
+@@ -959,3 +959,48 @@
+ 
+     return(ExceptionCode);
+ }
++
++typedef char _KiVmxCheckEthreadOffset[(FIELD_OFFSET(ETHREAD, VmxSaveArea) == 0x240) ? 1 : -1];
++typedef char _KiVmxCheckVscrOffset[(FIELD_OFFSET(KVMX_SAVE_AREA, Vscr) == 0x200) ? 1 : -1];
++typedef char _KiVmxCheckVrsaveOffset[(FIELD_OFFSET(KVMX_SAVE_AREA, Vrsave) == 0x210) ? 1 : -1];
++
++NTSTATUS
++KiAltivecUnavailable (
++    IN PKTRAP_FRAME TrapFrame
++    )
++{
++    PETHREAD Thread;
++    PVOID Raw;
++    PKVMX_SAVE_AREA SaveArea;
++    KIRQL OldIrql;
++
++    if (!KiAltivecEnabled || (TrapFrame->Msr & MSR_PR_MASK) == 0) {
++        return STATUS_ILLEGAL_INSTRUCTION;
++    }
++
++    Thread = (PETHREAD)KeGetCurrentThread();
++
++    if (Thread->Tcb.NpxState == VMX_STATE_USED) {
++        TrapFrame->Msr |= MSR_VEC_MASK;
++        return STATUS_SUCCESS;
++    }
++
++    Raw = ExAllocatePoolWithTag(NonPagedPool, sizeof(KVMX_SAVE_AREA) + 16, 'XMVK');
++    if (Raw == NULL) {
++        return STATUS_INSUFFICIENT_RESOURCES;
++    }
++
++    SaveArea = (PKVMX_SAVE_AREA)(((ULONG)Raw + 15UL) & ~15UL);
++    RtlZeroMemory(SaveArea, sizeof(KVMX_SAVE_AREA));
++    SaveArea->RawAllocation = Raw;
++
++    // block context switches until the save pointer, live regs, and flag all agree
++    KeRaiseIrql(DISPATCH_LEVEL, &OldIrql);
++    Thread->VmxSaveArea = SaveArea;
++    KiInitAltivecRegs();
++    Thread->Tcb.NpxState = VMX_STATE_USED;
++    TrapFrame->Msr |= MSR_VEC_MASK;
++    KeLowerIrql(OldIrql);
++
++    return STATUS_SUCCESS;
++}
+--- a/private/ntos/ke/ppc/real0.s
++++ b/private/ntos/ke/ppc/real0.s
+@@ -182,6 +182,7 @@
+         .extern ..KdSetOwedBreakpoints
+         .extern ..KeBugCheck
+         .extern ..KeBugCheckEx
++        .extern ..KiAltivecUnavailable
+         .extern ..KiDeliverApc
+         .extern ..KiDispatchException
+         .extern ..KiDispatchSoftwareIntDisabled
+@@ -368,6 +369,8 @@
+         .set    CODE_SYSTEM_MGMT,    56
+         .set    CODE_DATA_BREAKPOINT,60
+         .set    CODE_PMI,            64
++        .set    CODE_VMX_UNAVAIL,    68
++        .set    CODE_VMX_ASSIST,     72
+ 
+ 
+ //
+@@ -650,6 +653,16 @@
+         .org    0xF00
+ 
+         short_zlih(CODE_PMI)
++
++//--------------------------------------------------------------------------
++//
++//  AltiVec Unavailable Interrupt (G4 / 74xx)
++//
++//--------------------------------------------------------------------------
++
++        .org    0xF20
++
++        short_zlih(CODE_VMX_UNAVAIL)
+ 
+ //--------------------------------------------------------------------------
+ //
+@@ -763,6 +776,16 @@
+         .org    0x1400
+ 
+         zlih(CODE_SYSTEM_MGMT)
++
++//--------------------------------------------------------------------------
++//
++//  AltiVec Assist Interrupt (G4 / 74xx Java-mode denormals)
++//
++//--------------------------------------------------------------------------
++
++        .org    0x1600
++
++        short_zlih(CODE_VMX_ASSIST)
+ 
+ //--------------------------------------------------------------------------
+ //
+@@ -3396,6 +3419,9 @@
+         b       process_data_breakpoint         // 60
+ // 604 Performance Monitor Interupt
+         b       process_pmi                     // 64
++// G4 AltiVec Unavailable and Assist
++        b       process_vmx_unavail             // 68
++        b       process_vmx_assist              // 72
+ 
+         DUMMY_EXIT(KiCommonExceptionEntry)
+ 
+@@ -3913,6 +3939,51 @@
+         b       $
+ 
+         DUMMY_EXIT (KiFloatingPointUnavailableDispatch)
++
++//-----------------------------------------------------------------
++//
++// AltiVec Unavailable interrupt (0x0F20) --
++//
++        FN_TABLE(KiVmxUnavailDispatch,0,0)
++
++        DUMMY_ENTRY (KiVmxUnavailDispatch)
++
++        b       common_exception_entry  // use common prologue for unwind
++
++        PROLOGUE_END (KiVmxUnavailDispatch)
++
++process_vmx_unavail:
++        mfmsr   r.0
++        ori     r.0, r.0, INT_ENA
++        mtmsr   r.0                     // enable interrupts
++        cror    0, 0, 0                 // N.B. 603e/ev Errata 15
++        la      r.3, TF_BASE(r.sp)      // 1st arg: trap frame
++        bl      ..KiAltivecUnavailable
++        cmpwi   r.3, STATUS_SUCCESS
++        beq     KiAlternateExit         // handled, resume faulting instruction
++        li      r.4, 0                  // 0 exception parameters
++        b       seter                   // r.3 = NTSTATUS
++
++        DUMMY_EXIT (KiVmxUnavailDispatch)
++
++//-----------------------------------------------------------------
++//
++// AltiVec Assist interrupt (0x1600) --
++//
++        FN_TABLE(KiVmxAssistDispatch,0,0)
++
++        DUMMY_ENTRY (KiVmxAssistDispatch)
++
++        b       common_exception_entry  // use common prologue for unwind
++
++        PROLOGUE_END (KiVmxAssistDispatch)
++
++process_vmx_assist:
++        LWI    (r.3, STATUS_FLOAT_DENORMAL_OPERAND)
++        li      r.4, 0
++        b       seter
++
++        DUMMY_EXIT (KiVmxAssistDispatch)
+ 
+ //-----------------------------------------------------------------
+ //
+--- a/private/ntos/ke/ppc/ctxswap.s
++++ b/private/ntos/ke/ppc/ctxswap.s
+@@ -1498,6 +1498,13 @@
+ 
+         DISABLE_INTERRUPTS(r.15, r.6)
+ 
++        lbz     r.5, ThNpxState(OTH)            // outgoing thread uses AltiVec?
++        cmpwi   r.5, 0
++        beq+    ksc_no_save_vmx
++        lwz     r.5, EtVmxSaveArea(OTH)
++        bl      ..KiSaveAltivecRegs
++ksc_no_save_vmx:
++
+         lwz     r.13, ThTeb(NTH)                // get addr of user TEB
+         lwz     r.24, ThStackLimit(NTH)         // get stack limit
+         lwz     r.23, ThInitialStack(NTH)       // get initial kernel stk ptr
+@@ -1631,6 +1638,13 @@
+         addi    r.7, r.7, 1                     // bump context switch count
+         stw     r.7, ThContextSwitches(NTH)     // for this thread
+ 
++        lbz     r.5, ThNpxState(NTH)            // incoming thread uses AltiVec?
++        cmpwi   r.5, 0
++        beq+    ksc_no_restore_vmx
++        lwz     r.5, EtVmxSaveArea(NTH)
++        bl      ..KiRestoreAltivecRegs
++ksc_no_restore_vmx:
++
+         ENABLE_INTERRUPTS(r.15)
+ 
+         lwz     r.0, swFrame + SwSwapReturn(r.sp)       // get return address
+@@ -2940,3 +2954,183 @@
+                                                 //  that this is a jump, not a call)
+ 
+         LEAF_EXIT(KiRequestSoftwareInterrupt)
++
++//
++// AltiVec register save/restore/init helpers. Kept at the end of the file so
++// .machine altivec does not affect any 603/G3 code above.
++//
++        .machine altivec
++
++// r.5 = 16-byte-aligned PKVMX_SAVE_AREA; called with interrupts disabled.
++// Preserves r.3, r.4, r.15, r.27-r.31, and all CR fields.
++        LEAF_ENTRY(KiSaveAltivecRegs)
++
++        mfmsr   r.9
++        oris    r.10, r.9, 0x0200               // enable MSR[VEC]
++        mtmsr   r.10
++        isync
++        dssall                                  // stop active data stream prefetches
++        sync
++        li      r.6, 16
++        li      r.7, 32
++        li      r.8, 48
++        stvx    0, 0, r.5
++        stvx    1, r.6, r.5
++        stvx    2, r.7, r.5
++        stvx    3, r.8, r.5
++        addi    r.5, r.5, 64
++        stvx    4, 0, r.5
++        stvx    5, r.6, r.5
++        stvx    6, r.7, r.5
++        stvx    7, r.8, r.5
++        addi    r.5, r.5, 64
++        stvx    8, 0, r.5
++        stvx    9, r.6, r.5
++        stvx    10, r.7, r.5
++        stvx    11, r.8, r.5
++        addi    r.5, r.5, 64
++        stvx    12, 0, r.5
++        stvx    13, r.6, r.5
++        stvx    14, r.7, r.5
++        stvx    15, r.8, r.5
++        addi    r.5, r.5, 64
++        stvx    16, 0, r.5
++        stvx    17, r.6, r.5
++        stvx    18, r.7, r.5
++        stvx    19, r.8, r.5
++        addi    r.5, r.5, 64
++        stvx    20, 0, r.5
++        stvx    21, r.6, r.5
++        stvx    22, r.7, r.5
++        stvx    23, r.8, r.5
++        addi    r.5, r.5, 64
++        stvx    24, 0, r.5
++        stvx    25, r.6, r.5
++        stvx    26, r.7, r.5
++        stvx    27, r.8, r.5
++        addi    r.5, r.5, 64
++        stvx    28, 0, r.5
++        stvx    29, r.6, r.5
++        stvx    30, r.7, r.5
++        stvx    31, r.8, r.5
++        addi    r.5, r.5, 64                    // r.5 = &SaveArea->Vscr (+0x200)
++        mfvscr  0
++        stvx    0, 0, r.5
++        mfspr   r.6, 256                        // VRSAVE
++        stw     r.6, 16(r.5)                    // +0x210
++        mtmsr   r.9                             // disable MSR[VEC]
++        isync
++
++        LEAF_EXIT(KiSaveAltivecRegs)
++
++// r.5 = 16-byte-aligned PKVMX_SAVE_AREA; called with interrupts disabled.
++// Preserves r.3, r.4, r.15, r.27-r.31, and all CR fields.
++        LEAF_ENTRY(KiRestoreAltivecRegs)
++
++        mfmsr   r.9
++        oris    r.10, r.9, 0x0200               // enable MSR[VEC]
++        mtmsr   r.10
++        isync
++        lwz     r.6, 0x210(r.5)
++        mtspr   256, r.6                        // VRSAVE
++        li      r.6, 0x200
++        lvx     0, r.6, r.5                     // Vscr
++        mtvscr  0
++        li      r.6, 16
++        li      r.7, 32
++        li      r.8, 48
++        lvx     0, 0, r.5
++        lvx     1, r.6, r.5
++        lvx     2, r.7, r.5
++        lvx     3, r.8, r.5
++        addi    r.5, r.5, 64
++        lvx     4, 0, r.5
++        lvx     5, r.6, r.5
++        lvx     6, r.7, r.5
++        lvx     7, r.8, r.5
++        addi    r.5, r.5, 64
++        lvx     8, 0, r.5
++        lvx     9, r.6, r.5
++        lvx     10, r.7, r.5
++        lvx     11, r.8, r.5
++        addi    r.5, r.5, 64
++        lvx     12, 0, r.5
++        lvx     13, r.6, r.5
++        lvx     14, r.7, r.5
++        lvx     15, r.8, r.5
++        addi    r.5, r.5, 64
++        lvx     16, 0, r.5
++        lvx     17, r.6, r.5
++        lvx     18, r.7, r.5
++        lvx     19, r.8, r.5
++        addi    r.5, r.5, 64
++        lvx     20, 0, r.5
++        lvx     21, r.6, r.5
++        lvx     22, r.7, r.5
++        lvx     23, r.8, r.5
++        addi    r.5, r.5, 64
++        lvx     24, 0, r.5
++        lvx     25, r.6, r.5
++        lvx     26, r.7, r.5
++        lvx     27, r.8, r.5
++        addi    r.5, r.5, 64
++        lvx     28, 0, r.5
++        lvx     29, r.6, r.5
++        lvx     30, r.7, r.5
++        lvx     31, r.8, r.5
++        mtmsr   r.9                             // disable MSR[VEC]
++        isync
++
++        LEAF_EXIT(KiRestoreAltivecRegs)
++
++// C-callable: initializes VSCR (NJ=1 flush-to-zero), VRSAVE=0, and v0-v31=0.
++        LEAF_ENTRY(KiInitAltivecRegs)
++
++        mfmsr   r.9
++        rlwinm  r.10, r.9, 0, ~MASK_SPR(MSR_EE,1)
++        oris    r.10, r.10, 0x0200              // EE=0, VEC=1
++        mtmsr   r.10
++        isync
++        li      r.6, 0
++        mtspr   256, r.6                        // VRSAVE = 0
++        vspltisw 0, 1
++        vspltisw 1, 8
++        vadduwm 1, 1, 1                         // 16 in all 4 words
++        vslw    0, 0, 1                         // 0x00010000 (NJ=1) in all 4 words
++        mtvscr  0
++        vxor    0, 0, 0
++        vxor    1, 1, 1
++        vxor    2, 2, 2
++        vxor    3, 3, 3
++        vxor    4, 4, 4
++        vxor    5, 5, 5
++        vxor    6, 6, 6
++        vxor    7, 7, 7
++        vxor    8, 8, 8
++        vxor    9, 9, 9
++        vxor    10, 10, 10
++        vxor    11, 11, 11
++        vxor    12, 12, 12
++        vxor    13, 13, 13
++        vxor    14, 14, 14
++        vxor    15, 15, 15
++        vxor    16, 16, 16
++        vxor    17, 17, 17
++        vxor    18, 18, 18
++        vxor    19, 19, 19
++        vxor    20, 20, 20
++        vxor    21, 21, 21
++        vxor    22, 22, 22
++        vxor    23, 23, 23
++        vxor    24, 24, 24
++        vxor    25, 25, 25
++        vxor    26, 26, 26
++        vxor    27, 27, 27
++        vxor    28, 28, 28
++        vxor    29, 29, 29
++        vxor    30, 30, 30
++        vxor    31, 31, 31
++        mtmsr   r.9                             // restore MSR (VEC off)
++        isync
++
++        LEAF_EXIT(KiInitAltivecRegs)
+--- a/private/ntos/ps/psdelete.c
++++ b/private/ntos/ps/psdelete.c
+@@ -1184,6 +1184,15 @@
+         MmDeleteKernelStack(Thread->Tcb.InitialStack,(BOOLEAN)Thread->Tcb.LargeStack);
+         }
+ 
++#if defined(_PPC_)
++    if ( Thread->VmxSaveArea ) {
++        PKVMX_SAVE_AREA SaveArea = (PKVMX_SAVE_AREA)Thread->VmxSaveArea;
++        Thread->Tcb.NpxState = VMX_STATE_UNUSED;
++        Thread->VmxSaveArea = NULL;
++        ExFreePool(SaveArea->RawAllocation);
++        }
++#endif
++
+     if ( Thread->Cid.UniqueThread ) {
+         if (!(ExDestroyHandle(PspCidTable,Thread->Cid.UniqueThread,FALSE))) {
+             KeBugCheck(CID_HANDLE_DELETION);

@@ -1,0 +1,19 @@
+--- a/private/ntos/rtl/rtlexec.c
++++ b/private/ntos/rtl/rtlexec.c
+@@ -996,6 +996,8 @@
+             ZwClose( ProcessInformation->Process );
+             ZwClose( Section );
+         }
++    }
++
+     //
+     // Possibly reserve some address space in the new process
+     //
+@@ -1128,7 +1130,6 @@
+             ZwClose( Section );
+             return( Status );
+             }
+-        }
+ 
+     Status = ZwWriteVirtualMemory( ProcessInformation->Process,
+                                    &Peb->ProcessParameters,

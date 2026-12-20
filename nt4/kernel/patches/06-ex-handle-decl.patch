@@ -1,0 +1,11 @@
+--- a/private/ntos/ex/handle.c
++++ b/private/ntos/ex/handle.c
+@@ -50,7 +50,7 @@
+ PHANDLE_ENTRY
+ ExpAllocateHandleTableEntries(
+     IN PHANDLE_TABLE HandleTable,
+-    IN PVOID OldTableEntries,
++    IN PHANDLE_ENTRY OldTableEntries,
+     IN ULONG OldCountEntries,
+     IN ULONG NewCountEntries
+     );

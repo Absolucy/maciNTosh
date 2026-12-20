@@ -1,0 +1,11 @@
+--- a/private/ntos/io/iosubs.c
++++ b/private/ntos/io/iosubs.c
+@@ -8479,7 +8479,7 @@
+     // object.
+     //
+ 
+-    (PIRP) (PsGetCurrentThread())->TopLevelIrp = Irp;
++    (PsGetCurrentThread())->TopLevelIrp = (ULONG)Irp;
+     return;
+ }
+ 

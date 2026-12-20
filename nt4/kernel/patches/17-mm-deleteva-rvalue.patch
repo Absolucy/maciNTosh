@@ -1,0 +1,11 @@
+--- a/private/ntos/mm/deleteva.c
++++ b/private/ntos/mm/deleteva.c
+@@ -957,7 +957,7 @@
+                                    &PteFlushList->FlushVa[0],
+                                    TRUE,
+                                    (BOOLEAN)AllProcessors,
+-                                   &((PHARDWARE_PTE)PteFlushList->FlushPte[0]),
++                                   (PHARDWARE_PTE *)&PteFlushList->FlushPte[0],
+                                    FillPte.u.Flush);
+             } else {
+ 

@@ -1,0 +1,20 @@
+--- a/private/ntos/rtl/ppc/xcptmisc.s
++++ b/private/ntos/rtl/ppc/xcptmisc.s
+@@ -174,7 +174,7 @@
+ // canonical user-mode MSR value
+ //
+ 
+-        lis     r.0, UserMSR > 16
++        lis     r.0, UserMSR >> 16
+         ori     r.0, r.0, UserMSR & 0xFFFF
+         bnl     Cap1                            // branch around if user mode
+         mfmsr   r.0
+@@ -190,7 +190,7 @@
+ // Set context record flags, and exit
+ //
+ 
+-        lis     r.0, CONTEXT_FULL > 16
++        lis     r.0, CONTEXT_FULL >> 16
+         ori     r.0, r.0, CONTEXT_FULL & 0xFFFF
+         stw     r.0, CxContextFlags (r.3)
+ 

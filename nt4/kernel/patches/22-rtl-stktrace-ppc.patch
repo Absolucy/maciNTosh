@@ -1,0 +1,11 @@
+--- a/private/ntos/rtl/stktrace.c
++++ b/private/ntos/rtl/stktrace.c
+@@ -33,7 +33,7 @@
+     IN PVOID Lock
+     );
+ 
+-#ifndef RtlGetCallersAddress
++#if !defined(RtlGetCallersAddress) && !defined(_PPC_)
+ 
+ VOID
+ RtlGetCallersAddress(
