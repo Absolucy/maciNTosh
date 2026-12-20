@@ -1,0 +1,13 @@
+[[target]]
+kind = "nt-sys"
+name = "halunin"
+output = "halunin.dll"
+def = "source/hal.def"
+entry = "HalInitSystem"
+base = "0x80010000"
+ntdriver = false
+noimplib = false
+defines = ["_NTHALDLL_", "__FORCE_MSR_LE__", "__BIG_ENDIAN_SYSTEM__"]
+extra_includes = ["source"]
+extra_cflags = ["-Wno-unknown-attributes", "-Wno-microsoft-anon-tag", "-Wno-multichar"]
+libs = ["NTOSKRNL.LIB"]

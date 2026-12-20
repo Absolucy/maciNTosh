@@ -46,13 +46,7 @@ DEVKITPPC ?= /opt/devkitpro/devkitPPC
 export DEVKITPPC
 .PHONY: kit
 kit: all
-	$(MAKE) -C ../arcloader_unin
-	$(MAKE) -C ../arcunin
-	$(MAKE) -C ../macusbdrv
-	$(MAKE) -C ../macsnddrv macsnd.sys
-	$(MAKE) -C ../gmacdrv
-	$(MAKE) -C ../r128drv
-	$(MAKE) -C ../r128disp
+	python3 ../build.py arcloader_unin arcunin macusb macsnd gmacdrv r128mp r128disp
 	mkdir -p build/kit/firmware build/kit/drivers build/kit/SOUND build/kit/RAGE128 build/kit/GMAC
 	cp ../macsnddrv/OEMSETUP.INF ../macsnddrv/macsnd.dll ../macsnddrv/macsnd.sys build/kit/SOUND/
 	cp ../r128drv/r128mp.sys ../r128disp/r128disp.dll build/kit/RAGE128/

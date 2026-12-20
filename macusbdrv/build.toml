@@ -1,0 +1,4 @@
+[[target]]
+kind = "nt-sys"
+name = "macusb"
+output = "macusb.sys"

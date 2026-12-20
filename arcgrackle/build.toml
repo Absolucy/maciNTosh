@@ -1,0 +1,9 @@
+[[target]]
+kind = "arc-elf"
+name = "arcgrackle"
+output = "stage2.elf"
+endian = "little"
+opt = "-O2"
+debug = true
+lib_dirs = ["baselibc", "gccle", "../arcunin/gccle"]
+lib_deps = ["baselibc/libcbase.a"]

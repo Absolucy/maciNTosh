@@ -1,0 +1,4 @@
+[[target]]
+kind = "arc-lib"
+name = "arcgrackle_baselibc"
+endian = "little"

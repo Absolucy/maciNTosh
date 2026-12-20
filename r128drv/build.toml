@@ -1,0 +1,5 @@
+[[target]]
+kind = "nt-sys"
+name = "r128mp"
+output = "r128mp.sys"
+libs = ["VIDEOPRT.LIB", "NTOSKRNL.LIB", "HAL.LIB"]

@@ -1,0 +1,8 @@
+[[target]]
+kind = "arc-elf"
+name = "arcloader_grackle"
+output = "stage1.elf"
+endian = "big"
+opt = "-Os"
+lib_dirs = ["../baselibc"]
+lib_deps = ["../baselibc/libcbase.a"]

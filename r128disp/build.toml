@@ -1,0 +1,14 @@
+[[target]]
+kind = "nt-sys"
+name = "r128disp"
+output = "r128disp.dll"
+entry = "DrvEnableDriver"
+base = "0x62200000"
+subsystem = "NATIVE,3.50"
+extra_ldflags = ["-VERSION:3.50", "-OSVERSION:3.50"]
+libs = ["WIN32K.LIB"]
+
+[[target.gen]]
+script = "gamma.py"
+output = "build/gamma.h"
+for_obj = "enable"

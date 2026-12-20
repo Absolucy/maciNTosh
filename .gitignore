@@ -17,3 +17,9 @@ OldWorldIsoBuilder/oldiso.exe
 # NT4 kernel build outputs
 nt4/kernel/out/
 nt4/kernel/__pycache__/
+
+# Top-level Ninja build files
+build.ninja
+.ninja_log
+.ninja_deps
+compile_commands.json

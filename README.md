@@ -149,39 +149,38 @@ For Gossamer systems (burn `nt_arcfw_grackle_ow.iso` for Old World or `nt_arcfw_
 
 ## Building
 
-### Building ARC firmware
-
-Requires `devkitPPC` (set `DEVKITPPC`, typically `/opt/devkitpro/devkitPPC`) and a little-endian `powerpcle` `libgcc.a` placed in `arcgrackle/gccle/libgcc.a` (for Gossamer) and/or `arcunin/gccle/libgcc.a` (for Mac99). One source for `libgcc.a` is Void Linux's `cross-powerpcle-linux-gnu` package (`usr/lib/gcc/powerpcle-linux-gnu/<ver>/libgcc.a`).
-
-For Mac99:
+Each C component declares its targets in a local `build.toml` manifest (`nt-sys`, `nt-dll`, `arc-lib`, or `arc-elf`). The top-level [build.py](build.py) discovers all `*/build.toml` manifests (using Python's `tomllib` and `ninja_syntax`), generates `build.ninja` and `compile_commands.json` at the repo root, and runs `ninja` (which automatically regenerates `build.ninja` when any `build.toml` changes):
 
 ```sh
-make -C baselibc
-make -C arcloader_unin
-make -C arcunin/baselibc
-make -C arcunin
+python3 build.py          # configure build.ninja + build all C drivers, HAL, and ARC firmware
+ninja                     # fast incremental rebuild after edits
+python3 build.py --clean  # wipe outputs and rebuild from scratch
 ```
 
-For Gossamer/Grackle, substitute `arcloader_grackle` and `arcgrackle`.
+### Building ARC firmware
 
-Size limits for the 256 KB HFS `boot.img` volume: `stage1.elf` must not exceed 16 KB (enforced by `arcloader_unin/Makefile`) and `stage2.elf` must not exceed 224 KB. Replace `stage1.elf` and `stage2.elf` in the boot image (making sure the `System` folder is blessed and `BootX` has type `tbxi` when creating hybrid HFS+ISO media).
+Requires `devkitPPC` (set `DEVKITPPC`, defaulting to `/opt/devkitpro/devkitPPC`) and a little-endian `powerpcle` `libgcc.a` placed in `arcunin/gccle/libgcc.a` (for Mac99) and/or `arcgrackle/gccle/libgcc.a` (for Gossamer). One source for `libgcc.a` is Void Linux's `cross-powerpcle-linux-gnu` package (`usr/lib/gcc/powerpcle-linux-gnu/<ver>/libgcc.a`).
+
+```sh
+python3 build.py arcloader_unin arcunin   # Mac99
+python3 build.py arcloader_grackle arcgrackle   # Gossamer/Grackle
+python3 build.py arc                      # all ARC targets
+```
+
+Size limits for the 256 KB HFS `boot.img` volume: `stage1.elf` must not exceed 16 KB (enforced during the `arcloader_unin` link step) and `stage2.elf` must not exceed 224 KB. Replace `stage1.elf` and `stage2.elf` in the boot image (making sure the `System` folder is blessed and `BootX` has type `tbxi` when creating hybrid HFS+ISO media).
 
 For Old World Gossamer images, see [arcloaderold_grackle/readme.md](arcloaderold_grackle/readme.md) and [OldWorldIsoBuilder/readme.md](OldWorldIsoBuilder/readme.md).
 
 ### C drivers and HAL (NT 4.0)
 
-All C drivers and `halunin` cross-compile on Linux using Clang, `llvm-rc`, and `lld-link` targeting `powerpcle-pc-windows-msvc` against the bundled headers and import libraries in [nt4/](nt4/README.md). Each Makefile defaults `LLVM_BIN` to `/opt/llvm-ppc-nt/bin`:
+All C drivers and `halunin` cross-compile on Linux using Clang, `llvm-rc`, and `lld-link` targeting `powerpcle-pc-windows-msvc` against the bundled headers and import libraries in [nt4/](nt4/README.md). `build.py` defaults `LLVM_BIN` to `/opt/llvm-ppc-nt/bin`:
 
 ```sh
-make -C halunin
-make -C macusbdrv
-make -C r128drv
-make -C r128disp
-make -C macsnddrv
-make -C gmacdrv
+python3 build.py drivers                                    # all NT4 C drivers + HAL
+python3 build.py halunin macusb r128mp r128disp macsnd gmacdrv
 ```
 
-Override `LLVM_BIN=/path/to/llvm/bin` if your NT PowerPC LLVM toolchain lives elsewhere.
+Override `LLVM_BIN=/path/to/llvm/bin` if your NT PowerPC LLVM toolchain lives elsewhere. Pass `-D HAL_DIAG` or `-D USB_DIAG` to enable diagnostic builds.
 
 ### Rust kernel drivers (NT 4.0)
 

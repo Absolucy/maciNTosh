@@ -1,0 +1,4 @@
+[[target]]
+kind = "arc-lib"
+name = "baselibc"
+endian = "big"

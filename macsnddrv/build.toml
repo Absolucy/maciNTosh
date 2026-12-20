@@ -1,0 +1,24 @@
+group = "macsnd"
+
+[[target]]
+kind = "nt-sys"
+name = "macsnd_sys"
+output = "macsnd.sys"
+src = "sys"
+rc = ["sys/macsnd_sys.rc"]
+extra_includes = ["inc"]
+extra_cflags = ["-Wno-microsoft-anon-tag"]
+
+[[target]]
+kind = "nt-dll"
+name = "macsnd_dll"
+output = "macsnd.dll"
+src = "dll"
+rc = ["dll/macsnd_dll.rc"]
+def = "dll/macsnd.def"
+entry = "DllMain"
+base = "0x6BC00000"
+defines = ["WIN32", "UNICODE", "_UNICODE"]
+extra_includes = ["inc"]
+extra_cflags = ["-Wno-microsoft-anon-tag"]
+libs = ["KERNEL32.LIB", "USER32.LIB", "ADVAPI32.LIB", "WINMM.LIB", "NTDLL.LIB"]

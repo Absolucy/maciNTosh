@@ -11,22 +11,16 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 repo=$(cd "$here/.." && pwd)
 base_iso=$HOME/Documents/maciNTosh-releases/local/nt_arcfw_mac99_local.iso
 
-firmware=$repo/arcunin
-if [[ ${ARCPART_QEMU_TEST:-0} == 1 || ${ARCPART_RECOVERY_TEST:-0} == 1 ]]; then
-	flag=ARCPART_QEMU_TEST
-	if [[ ${ARCPART_RECOVERY_TEST:-0} == 1 ]]; then flag=ARCPART_RECOVERY_TEST; fi
-	# Never leave test objects in the normal firmware build.
-	tmp=$(mktemp -d)
-	trap 'rm -rf "$tmp"' EXIT
-	ln -s "$repo/baselibc" "$repo/inc" "$tmp/"
-	mkdir "$tmp/arcunin"
-	ln -s "$firmware"/{Makefile,of.ld,baselibc,gccle,source} "$tmp/arcunin/"
-	firmware=$tmp/arcunin
-	make -C "$firmware" -j4 -f Makefile -f - <<<"DEFINES += -D$flag" >/dev/null
+if [[ ${ARCPART_QEMU_TEST:-0} == 1 ]]; then
+	python3 "$repo/build.py" arcunin-qemu-test arcloader_unin >/dev/null
+	stage2=$repo/build/arcunin-qemu-test/stage2.elf
+elif [[ ${ARCPART_RECOVERY_TEST:-0} == 1 ]]; then
+	python3 "$repo/build.py" arcunin-recovery-test arcloader_unin >/dev/null
+	stage2=$repo/build/arcunin-recovery-test/stage2.elf
 else
-	make -C "$firmware" >/dev/null
+	python3 "$repo/build.py" arcunin arcloader_unin >/dev/null
+	stage2=$repo/arcunin/stage2.elf
 fi
-make -C "$repo/arcloader_unin" >/dev/null
 (cd "$here" && cargo +nt-ppc build -p arcpart --target powerpcle-pc-windows-msvc --release \
 	${ARCPART_FEATURES:+--features "$ARCPART_FEATURES"})
 exe=$here/target/powerpcle-pc-windows-msvc/release/arcpart.exe
@@ -35,7 +29,7 @@ rm -rf "$out/iso"
 mkdir -p "$out/iso"
 xorriso -osirrox on -indev "$base_iso" -extract / "$out/iso" 2>/dev/null
 chmod -R u+w "$out/iso"
-cp "$firmware/stage2.elf" "$out/iso/stage2.elf"
+cp "$stage2" "$out/iso/stage2.elf"
 cp "$repo/arcloader_unin/stage1.elf" "$out/iso/stage1.elf"
 mcopy -o -i "$out/iso/drivers.img" "$exe" ::/arcpart.exe
 echo "drivers.img:$(mdir -i "$out/iso/drivers.img" :: | grep 'bytes free')"

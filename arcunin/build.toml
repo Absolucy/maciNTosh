@@ -1,0 +1,14 @@
+[[target]]
+kind = "arc-elf"
+name = "arcunin"
+output = "stage2.elf"
+endian = "little"
+opt = "-O2"
+debug = true
+defines = ["__BIG_ENDIAN_SYSTEM__=1"]
+lib_dirs = ["baselibc", "gccle"]
+lib_deps = ["baselibc/libcbase.a"]
+
+[target.variants]
+arcunin-qemu-test = ["ARCPART_QEMU_TEST"]
+arcunin-recovery-test = ["ARCPART_RECOVERY_TEST"]
