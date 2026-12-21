@@ -9,11 +9,12 @@ Clean-room Rust `wx86cpu.dll` drop-in replacement for Windows NT 4.0 PowerPC Wx8
 - **Decoder:** [`iced-x86`](https://crates.io/crates/iced-x86) (`no_std`, `decoder` only, with `no_vex`/`no_evex`/`no_xop`/`no_d3now` enabled) plus pre-decode interception of Wx86 `0xC4 0xC4` BOP escapes.
 - **Integer ISA (Stage 1):** Full 32-bit x86 integer instruction set including Pentium/P6 instructions (`CMOVcc`, `CPUID`, `RDTSC`, `CMPXCHG`, `CMPXCHG8B`, `XADD`, `BSWAP`, `SHLD`/`SHRD`, `BT`/`BTS`/`BTR`/`BTC`, `BSF`/`BSR`), `FS:` TEB translation, `LOCK` 32-bit atomic RMW via PowerPC `lwarx`/`stwcx.`, and `REP`/`REPE`/`REPNE` string operations.
 - **80-bit x87, MMX, SSE, SSE2 (Stage 2):** Exact 80-bit extended-precision x87 FPU backed by pure-Rust [`rustc_apfloat`](https://crates.io/crates/rustc_apfloat) (`X87DoubleExtended`, exact 80-bit integer `FSQRT`, `FPREM`/`FPREM1`, `FSCALE`, `FXTRACT`, `FRNDINT`, `FCMOVcc`, `FCOMI*`, `FBLD`/`FBSTP`, `FSAVE`/`FRSTOR`/`FXSAVE`/`FXRSTOR`, `FloatingSaveArea` sync, plus [`libm`](https://crates.io/crates/libm) transcendentals) and full MMX (aliased onto x87 physical registers + `EMMS`), SSE, and SSE2 (`xmm0..xmm7`, `MXCSR` rounding control). `CPUID` leaf 1 advertises `FPU`, `TSC`, `CX8`, `CMOV`, `CLFSH`, `MMX`, `FXSR`, `SSE`, and `SSE2`.
-- **SEH & multithreading:** `EIP` is committed only after memory operands succeed so hardware Access Violations and software traps (`#DE`, `#BP`, `#UD`, `#OF`, `#BR`, `#DB`) unwind cleanly through `WX86.DLL` and `wintdll!KiUserExceptionDispatcher`. `CpuSuspendThread` and `CpuTerminateThread` coordinate cross-thread safe-points using Dekker-ordered atomics and lazily allocated Win32 events so `GetThreadContext`/`SetThreadContext` always observe a consistent instruction boundary.
+- **Little-endian PowerPC JIT (Stage 3a):** Runtime basic-block dynamic binary translator targeting base 32-bit PowerPC (`MPC604`/`G3`/`G4`, no 64-bit, `fsqrt`, `isel`, or `popcntb`) into a 4 MiB RWX code cache synchronized with a multi-reader single-writer spinlock (`MrswLock`) and explicit `dcbst`/`sync`/`icbi`/`sync`/`isync` cache maintenance. Pins x86 GPRs in `r14..r21`, `CpuState*` in `r22`, `EFLAGS` in `r23`, `FS:` base in `r24`, lazy flags in `r25..r28`, block budget in `r29`, an 8192-entry direct-mapped indirect dispatch table in `r30`, and the `.pdata`-unwound trampoline landing pad in `r31`/`LR`. Includes backward dead-flag liveness, `CMP`/`TEST`+`Jcc` fusion, patchable direct block chaining, aligned fast-path + byte-by-byte unaligned memory accesses (avoiding NT4 `KiEmulateReference` traps and QEMU LE-munge issues), `GetDirectCallInfo` BOP fast-path, and hardware PowerPC FPU acceleration for scalar SSE/SSE2 (`*ss`/`*sd`, bailing to Tier 0 when non-default `MXCSR` rounding/FTZ/DAZ bits are set). Unimplemented opcodes and exact 80-bit x87 fall back cleanly to the Stage 2 Tier 0 interpreter.
+- **SEH & multithreading:** Translated blocks record a sorted `(ppc_pc, x86_eip)` fault table and keep `LR` pointing into the `.pdata`-covered trampoline (`jit_enter_ppc_raw`) so hardware Access Violations unwind through NT4 PPC leaf-function SEH into `CpuResetToConsistentState`, which reconstructs exact x86 registers, lazy `EFLAGS`, and faulting `EIP` from `ExceptionPointers->ContextRecord` before releasing the JIT reader lock. Block budgets return periodically to poll `suspend_req`, so `CpuSuspendThread`/`CpuTerminateThread` and `GetThreadContext`/`SetThreadContext` always observe a consistent instruction boundary.
 
 ## Building and testing
 
-Run Linux host unit tests (fast `cargo nextest` suite):
+Run Linux host unit tests (fast `cargo nextest` suite, including a built-in PPC32 LE VM verifying translated JIT code lockstep against the Tier 0 interpreter and SEH fault rollback):
 
 ```sh
 cd wx86cpu
@@ -29,7 +30,8 @@ make -C wx86cpu
 
 This produces `wx86cpu/wx86cpu.dll` (`IMAGE_FILE_MACHINE_POWERPC`, 44 exports, importing only `KERNEL32.dll` and `wx86.dll`).
 
-## Current limits (Stage 2)
+## Current limits (Stage 3a)
 
-- Execution is a pure interpreter; dynamic binary translation to little-endian PowerPC (and optional G4 AltiVec acceleration) is planned for Stage 3.
-- x87 transcendentals (`FSIN`/`FCOS`/`FSINCOS`/`FPTAN`/`FPATAN`/`F2XM1`/`FYL2X`/`FYL2XP1`) evaluate via `libm` `f64` (53-bit precision) while all arithmetic, `FSQRT`, `FPREM`/`FPREM1`, `FSCALE`, `FXTRACT`, `FRNDINT`, and conversions run at full 80-bit `rustc_apfloat` precision.
+- Self-modifying code invalidation relies on `CpuFlushInstructionCache` (no page write-protection trapping for unannounced self-modifying writes yet).
+- Packed SIMD (`*ps`/`*pd`/integer vector ops) runs on the Tier 0 interpreter; G4 AltiVec (`VMX`) JIT acceleration and the Stage 3b hybrid AOT-JIT cache are deferred for later.
+- x87 transcendentals (`FSIN`/`FCOS`/`FSINCOS`/`FPTAN`/`FPATAN`/`F2XM1`/`FYL2X`/`FYL2XP1`) evaluate via `libm` `f64` (53-bit precision) while all arithmetic, `FSQRT`, `FPREM`/`FPREM1`, `FSCALE`, `FXTRACT`, `FRNDINT`, and conversions run at full 80-bit `rustc_apfloat` precision on Tier 0.

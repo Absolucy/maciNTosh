@@ -1,0 +1,1120 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+use crate::{
+	cpu::{BopHost, CpuState, Memory, REG_EAX, REG_ESP, StepOutcome, flags::TF},
+	jit::{
+		BLOCK_BUDGET, ContextPpc, DISPATCH_TABLE_LEN, DispatchEntry, EXIT_BOP, EXIT_CHAIN,
+		EXIT_INTERPRET, EXIT_UNSIMULATE, JitExit, JitHelpers, OFF_EFLAGS, OFF_FS_BASE, OFF_MXCSR,
+		OFF_REGS, OFF_SCRATCH_F64, OFF_XMM,
+		cache::JitCache,
+		compile::{CompileOutcome, compile_block},
+		materialize_flags,
+		ppc::{
+			R_BUDGET, R_CPU, R_DISPATCH, R_EFLAGS, R_EXIT, R_FSBASE, R_LAZY_LHS, R_LAZY_OP,
+			R_LAZY_RES, R_LAZY_RHS, x86_gpr,
+		},
+		rollback_from_ppc_context,
+	},
+};
+
+const CODE_BASE: u32 = 0x1000;
+const STACK_TOP: u32 = 0x4000;
+const TEB_ADDR: u32 = 0x5000;
+const MEM_SIZE: usize = 0x8000;
+
+const VM_CODE_VA: u32 = 0x7000_0000;
+const VM_CPU_VA: u32 = 0x7800_0000;
+const VM_DISPATCH_VA: u32 = 0x7900_0000;
+const VM_EXIT_VA: u32 = 0x7A00_0000;
+const VM_HELPER_MAT_FLAGS_VA: u32 = 0x7B00_0000;
+
+struct TestMem {
+	ram: Vec<u8>,
+}
+
+impl TestMem {
+	fn new() -> Self {
+		Self {
+			ram: vec![0u8; MEM_SIZE],
+		}
+	}
+
+	fn load(&mut self, addr: u32, bytes: &[u8]) {
+		let s = addr as usize;
+		self.ram[s..s + bytes.len()].copy_from_slice(bytes);
+	}
+}
+
+impl Memory for TestMem {
+	fn read_u8(&self, addr: u32) -> u8 {
+		self.ram[addr as usize]
+	}
+	fn read_u16(&self, addr: u32) -> u16 {
+		let a = addr as usize;
+		u16::from_le_bytes([self.ram[a], self.ram[a + 1]])
+	}
+	fn read_u32(&self, addr: u32) -> u32 {
+		let a = addr as usize;
+		u32::from_le_bytes([
+			self.ram[a],
+			self.ram[a + 1],
+			self.ram[a + 2],
+			self.ram[a + 3],
+		])
+	}
+	fn write_u8(&mut self, addr: u32, val: u8) {
+		self.ram[addr as usize] = val;
+	}
+	fn write_u16(&mut self, addr: u32, val: u16) {
+		let a = addr as usize;
+		self.ram[a..a + 2].copy_from_slice(&val.to_le_bytes());
+	}
+	fn write_u32(&mut self, addr: u32, val: u32) {
+		let a = addr as usize;
+		self.ram[a..a + 4].copy_from_slice(&val.to_le_bytes());
+	}
+}
+
+#[derive(Default, PartialEq, Eq, Debug)]
+struct MockHost {
+	bops: Vec<(u32, u32)>,
+	interrupts: Vec<(u32, u32)>,
+}
+
+impl BopHost for MockHost {
+	fn dispatch_bop(&mut self, cpu: &mut CpuState, bop_addr: u32) {
+		self.bops.push((bop_addr, cpu.eip));
+		cpu.regs[REG_EAX] = 0xCAFE_BABE;
+	}
+
+	fn raise_interrupt(&mut self, cpu: &mut CpuState, vector: u32, _has_param: bool, _param: u32) {
+		self.interrupts.push((vector, cpu.eip));
+	}
+}
+
+/// Minimal 32-bit little-endian PowerPC VM executing only the instructions our
+/// JIT emits, so Linux `cargo nextest` verifies real PPCLE machine code
+/// lockstep against the Tier 0 interpreter.
+struct PpcVm {
+	gpr: [u32; 32],
+	fpr: [f64; 32],
+	cr: u32,
+	lr: u32,
+	ctr: u32,
+	pc: u32,
+	insns_executed: u64,
+}
+
+enum VmStop {
+	Exit(JitExit),
+	Fault { iar: u32 },
+}
+
+impl PpcVm {
+	fn set_cr0_signed(&mut self, a: i32, b: i32) {
+		let bits = if a < b {
+			0b1000
+		} else if a > b {
+			0b0100
+		} else {
+			0b0010
+		};
+		self.cr = (self.cr & 0x0FFF_FFFF) | (bits << 28);
+	}
+
+	fn set_cr0_unsigned(&mut self, a: u32, b: u32) {
+		let bits = if a < b {
+			0b1000
+		} else if a > b {
+			0b0100
+		} else {
+			0b0010
+		};
+		self.cr = (self.cr & 0x0FFF_FFFF) | (bits << 28);
+	}
+
+	fn set_cr_fp(&mut self, bf: u8, a: f64, b: f64) {
+		let bits = if a.is_nan() || b.is_nan() {
+			0b0001
+		} else if a < b {
+			0b1000
+		} else if a > b {
+			0b0100
+		} else {
+			0b0010
+		};
+		let shift = (7 - u32::from(bf)) * 4;
+		self.cr = (self.cr & !(0xF << shift)) | (bits << shift);
+	}
+
+	fn read_mem_u8<M: Memory>(&self, mem: &M, cpu: &CpuState, dispatch: &[DispatchEntry], addr: u32) -> Option<u8> {
+		if addr >= VM_CPU_VA {
+			let word = self.read_mem_u32(mem, cpu, dispatch, addr & !3)?;
+			Some((word >> ((addr & 3) * 8)) as u8)
+		} else {
+			Some(mem.read_u8(addr))
+		}
+	}
+
+	fn read_mem_u16<M: Memory>(&self, mem: &M, _cpu: &CpuState, _dispatch: &[DispatchEntry], addr: u32) -> Option<u16> {
+		if (0x000F_0000..0x5000_0000).contains(&addr) {
+			None
+		} else {
+			Some(mem.read_u16(addr))
+		}
+	}
+
+	fn read_mem_u32<M: Memory>(
+		&self,
+		mem: &M,
+		cpu: &CpuState,
+		dispatch: &[DispatchEntry],
+		addr: u32,
+	) -> Option<u32> {
+		if (VM_CPU_VA..VM_CPU_VA + 0x1000).contains(&addr) {
+			let off = (addr - VM_CPU_VA) as i16;
+			return Some(read_cpu_u32(cpu, off));
+		}
+		if (VM_DISPATCH_VA..VM_DISPATCH_VA + (DISPATCH_TABLE_LEN as u32) * 8).contains(&addr) {
+			let rel = (addr - VM_DISPATCH_VA) as usize;
+			let entry = dispatch[rel / 8];
+			return Some(if (rel & 4) == 0 {
+				entry.x86_eip
+			} else {
+				entry.ppc_entry
+			});
+		}
+		if (0x000F_0000..0x5000_0000).contains(&addr) {
+			None
+		} else {
+			Some(mem.read_u32(addr))
+		}
+	}
+
+	fn write_mem_u8<M: Memory>(&self, mem: &mut M, addr: u32, val: u8) -> bool {
+		if (0x000F_0000..0x5000_0000).contains(&addr) {
+			false
+		} else {
+			mem.write_u8(addr, val);
+			true
+		}
+	}
+
+	fn write_mem_u16<M: Memory>(&self, mem: &mut M, addr: u32, val: u16) -> bool {
+		if (0x000F_0000..0x5000_0000).contains(&addr) {
+			false
+		} else {
+			mem.write_u16(addr, val);
+			true
+		}
+	}
+
+	fn write_mem_u32<M: Memory>(&self, mem: &mut M, cpu: &mut CpuState, addr: u32, val: u32) -> bool {
+		if (VM_CPU_VA..VM_CPU_VA + 0x1000).contains(&addr) {
+			let off = (addr - VM_CPU_VA) as i16;
+			write_cpu_u32(cpu, off, val);
+			return true;
+		}
+		if (0x000F_0000..0x5000_0000).contains(&addr) {
+			false
+		} else {
+			mem.write_u32(addr, val);
+			true
+		}
+	}
+
+	fn run<M: Memory>(
+		&mut self,
+		entry_pc: u32,
+		cpu: &mut CpuState,
+		mem: &mut M,
+		code: &[u32],
+		dispatch: &[DispatchEntry],
+	) -> VmStop {
+		for i in 0..8 {
+			self.gpr[x86_gpr(i) as usize] = cpu.regs[i];
+		}
+		self.gpr[R_CPU as usize] = VM_CPU_VA;
+		self.gpr[R_EFLAGS as usize] = cpu.eflags;
+		self.gpr[R_FSBASE as usize] = cpu.fs_base;
+		self.gpr[R_LAZY_OP as usize] = 0;
+		self.gpr[R_LAZY_LHS as usize] = 0;
+		self.gpr[R_LAZY_RHS as usize] = 0;
+		self.gpr[R_LAZY_RES as usize] = 0;
+		self.gpr[R_BUDGET as usize] = BLOCK_BUDGET;
+		self.gpr[R_DISPATCH as usize] = VM_DISPATCH_VA;
+		self.gpr[R_EXIT as usize] = VM_EXIT_VA;
+		self.lr = VM_EXIT_VA;
+		self.pc = entry_pc;
+
+		loop {
+			if self.pc == VM_EXIT_VA {
+				for i in 0..8 {
+					cpu.regs[i] = self.gpr[x86_gpr(i) as usize];
+				}
+				cpu.eflags = materialize_flags(
+					self.gpr[R_EFLAGS as usize],
+					self.gpr[R_LAZY_OP as usize],
+					self.gpr[R_LAZY_LHS as usize],
+					self.gpr[R_LAZY_RHS as usize],
+					self.gpr[R_LAZY_RES as usize],
+				);
+				cpu.eip = self.gpr[3];
+				return VmStop::Exit(JitExit {
+					next_eip: self.gpr[3],
+					reason: self.gpr[4],
+					payload: self.gpr[5],
+				});
+			}
+			if self.pc == VM_HELPER_MAT_FLAGS_VA {
+				self.gpr[3] = materialize_flags(
+					self.gpr[3],
+					self.gpr[4],
+					self.gpr[5],
+					self.gpr[6],
+					self.gpr[7],
+				);
+				// Clobber volatile NT4 PPC ABI registers so tests catch any
+				// live scratch register accidentally held across a helper call.
+				self.gpr[0] = 0xDEAD_0000;
+				for (r, slot) in self.gpr.iter_mut().enumerate().take(13).skip(4) {
+					*slot = 0xDEAD_0000 | (r as u32);
+				}
+				self.cr = 0xA5A5_A5A5;
+				self.ctr = 0xDEAD_C700;
+				self.pc = self.lr;
+				continue;
+			}
+
+			let word_idx = ((self.pc - VM_CODE_VA) / 4) as usize;
+			let insn = code[word_idx];
+			let cur_pc = self.pc;
+			self.pc = self.pc.wrapping_add(4);
+			self.insns_executed += 1;
+			assert!(self.insns_executed < 5_000_000, "PPC VM runaway loop");
+
+			let op = insn >> 26;
+			let rt = ((insn >> 21) & 31) as usize;
+			let ra = ((insn >> 16) & 31) as usize;
+			let rb = ((insn >> 11) & 31) as usize;
+			let simm = (insn as u16) as i16 as i32;
+			let uimm = insn & 0xFFFF;
+			let ra0 = if ra == 0 { 0 } else { self.gpr[ra] };
+
+			match op {
+				8 => {
+					// subfic
+					self.gpr[rt] = (simm as u32).wrapping_sub(self.gpr[ra]);
+				}
+				10 => {
+					// cmplwi
+					self.set_cr0_unsigned(self.gpr[ra], uimm);
+				}
+				11 => {
+					// cmpwi
+					self.set_cr0_signed(self.gpr[ra] as i32, simm);
+				}
+				13 => {
+					// addic.
+					let v = self.gpr[ra].wrapping_add(simm as u32);
+					self.gpr[rt] = v;
+					self.set_cr0_signed(v as i32, 0);
+				}
+				14 => {
+					// addi / li
+					self.gpr[rt] = ra0.wrapping_add(simm as u32);
+				}
+				15 => {
+					// addis / lis
+					self.gpr[rt] = ra0.wrapping_add((uimm) << 16);
+				}
+				16 => {
+					// bc
+					let bo = (insn >> 21) & 31;
+					let bi = (insn >> 16) & 31;
+					let bd = ((insn & 0xFFFC) as u16) as i16 as i32;
+					let cr_bit = (self.cr >> (31 - bi)) & 1;
+					let cond_ok = ((bo >> 4) & 1) != 0 || cr_bit == ((bo >> 3) & 1);
+					if cond_ok {
+						self.pc = cur_pc.wrapping_add(bd as u32);
+					}
+				}
+				18 => {
+					// b / bl
+					let mut li = (insn & 0x03FF_FFFC) as i32;
+					if (li & 0x0200_0000) != 0 {
+						li |= !0x03FF_FFFFu32 as i32;
+					}
+					if (insn & 1) != 0 {
+						self.lr = cur_pc.wrapping_add(4);
+					}
+					self.pc = cur_pc.wrapping_add(li as u32);
+				}
+				19 => {
+					let xo = (insn >> 1) & 0x3FF;
+					let lk = (insn & 1) != 0;
+					match xo {
+						16 => {
+							// blr
+							let target = self.lr;
+							if lk {
+								self.lr = cur_pc.wrapping_add(4);
+							}
+							self.pc = target;
+						}
+						528 => {
+							// bctr / bctrl
+							let target = self.ctr;
+							if lk {
+								self.lr = cur_pc.wrapping_add(4);
+							}
+							self.pc = target;
+						}
+						_ => panic!("unhandled op19 xo={xo}"),
+					}
+				}
+				20 => {
+					// rlwimi
+					let sh = (insn >> 11) & 31;
+					let mb = (insn >> 6) & 31;
+					let me = (insn >> 1) & 31;
+					let rot = self.gpr[rt].rotate_left(sh);
+					let mask = ppc_mask(mb, me);
+					self.gpr[ra] = (rot & mask) | (self.gpr[ra] & !mask);
+					if (insn & 1) != 0 {
+						self.set_cr0_signed(self.gpr[ra] as i32, 0);
+					}
+				}
+				21 => {
+					// rlwinm
+					let sh = (insn >> 11) & 31;
+					let mb = (insn >> 6) & 31;
+					let me = (insn >> 1) & 31;
+					let rot = self.gpr[rt].rotate_left(sh);
+					let mask = ppc_mask(mb, me);
+					self.gpr[ra] = rot & mask;
+					if (insn & 1) != 0 {
+						self.set_cr0_signed(self.gpr[ra] as i32, 0);
+					}
+				}
+				23 => {
+					// rlwnm
+					let sh = self.gpr[rb] & 31;
+					let mb = (insn >> 6) & 31;
+					let me = (insn >> 1) & 31;
+					let rot = self.gpr[rt].rotate_left(sh);
+					let mask = ppc_mask(mb, me);
+					self.gpr[ra] = rot & mask;
+					if (insn & 1) != 0 {
+						self.set_cr0_signed(self.gpr[ra] as i32, 0);
+					}
+				}
+				24 => self.gpr[ra] = self.gpr[rt] | uimm,
+				25 => self.gpr[ra] = self.gpr[rt] | (uimm << 16),
+				26 => self.gpr[ra] = self.gpr[rt] ^ uimm,
+				27 => self.gpr[ra] = self.gpr[rt] ^ (uimm << 16),
+				28 => {
+					self.gpr[ra] = self.gpr[rt] & uimm;
+					self.set_cr0_signed(self.gpr[ra] as i32, 0);
+				}
+				29 => {
+					self.gpr[ra] = self.gpr[rt] & (uimm << 16);
+					self.set_cr0_signed(self.gpr[ra] as i32, 0);
+				}
+				31 => {
+					let xo = (insn >> 1) & 0x3FF;
+					let rc = (insn & 1) != 0;
+					match xo {
+						0 => self.set_cr0_signed(self.gpr[ra] as i32, self.gpr[rb] as i32),
+						11 => {
+							let p = u64::from(self.gpr[ra]) * u64::from(self.gpr[rb]);
+							self.gpr[rt] = (p >> 32) as u32;
+						}
+						19 => self.gpr[rt] = self.cr,
+						24 => {
+							let sh = self.gpr[rb] & 63;
+							self.gpr[ra] = if sh < 32 { self.gpr[rt] << sh } else { 0 };
+						}
+						26 => self.gpr[ra] = self.gpr[rt].leading_zeros(),
+						28 => {
+							self.gpr[ra] = self.gpr[rt] & self.gpr[rb];
+							if rc {
+								self.set_cr0_signed(self.gpr[ra] as i32, 0);
+							}
+						}
+						32 => self.set_cr0_unsigned(self.gpr[ra], self.gpr[rb]),
+						40 => self.gpr[rt] = self.gpr[rb].wrapping_sub(self.gpr[ra]),
+						60 => self.gpr[ra] = self.gpr[rt] & !self.gpr[rb],
+						75 => {
+							let p = i64::from(self.gpr[ra] as i32) * i64::from(self.gpr[rb] as i32);
+							self.gpr[rt] = (p >> 32) as u32;
+						}
+						104 => self.gpr[rt] = self.gpr[ra].wrapping_neg(),
+						124 => self.gpr[ra] = !(self.gpr[rt] | self.gpr[rb]),
+						235 => self.gpr[rt] = self.gpr[ra].wrapping_mul(self.gpr[rb]),
+						266 => {
+							self.gpr[rt] = self.gpr[ra].wrapping_add(self.gpr[rb]);
+							if rc {
+								self.set_cr0_signed(self.gpr[rt] as i32, 0);
+							}
+						}
+						316 => {
+							self.gpr[ra] = self.gpr[rt] ^ self.gpr[rb];
+							if rc {
+								self.set_cr0_signed(self.gpr[ra] as i32, 0);
+							}
+						}
+						444 => {
+							self.gpr[ra] = self.gpr[rt] | self.gpr[rb];
+							if rc {
+								self.set_cr0_signed(self.gpr[ra] as i32, 0);
+							}
+						}
+						467 => {
+							// mtspr
+							let spr = ((insn >> 16) & 31) | (((insn >> 11) & 31) << 5);
+							match spr {
+								8 => self.lr = self.gpr[rt],
+								9 => self.ctr = self.gpr[rt],
+								_ => panic!("unhandled mtspr {spr}"),
+							}
+						}
+						536 => {
+							let sh = self.gpr[rb] & 63;
+							self.gpr[ra] = if sh < 32 { self.gpr[rt] >> sh } else { 0 };
+						}
+						792 => {
+							let sh = self.gpr[rb] & 63;
+							let sv = self.gpr[rt] as i32;
+							self.gpr[ra] = if sh < 32 {
+								(sv >> sh) as u32
+							} else if sv < 0 {
+								u32::MAX
+							} else {
+								0
+							};
+						}
+						824 => {
+							let sh = rb as u32;
+							self.gpr[ra] = ((self.gpr[rt] as i32) >> sh) as u32;
+						}
+						922 => self.gpr[ra] = (self.gpr[rt] as u16) as i16 as i32 as u32,
+						954 => self.gpr[ra] = (self.gpr[rt] as u8) as i8 as i32 as u32,
+						_ => panic!("unhandled op31 xo={xo} insn={insn:#010x}"),
+					}
+				}
+				32 => {
+					// lwz (enforce PPC32 LE natural 4-byte alignment)
+					let addr = ra0.wrapping_add(simm as u32);
+					assert_eq!(addr & 3, 0, "unaligned lwz at {addr:#x}");
+					let Some(v) = self.read_mem_u32(mem, cpu, dispatch, addr) else {
+						return VmStop::Fault { iar: cur_pc };
+					};
+					self.gpr[rt] = v;
+				}
+				34 => {
+					// lbz
+					let addr = ra0.wrapping_add(simm as u32);
+					let Some(v) = self.read_mem_u8(mem, cpu, dispatch, addr) else {
+						return VmStop::Fault { iar: cur_pc };
+					};
+					self.gpr[rt] = u32::from(v);
+				}
+				36 => {
+					// stw (enforce PPC32 LE natural 4-byte alignment)
+					let addr = ra0.wrapping_add(simm as u32);
+					assert_eq!(addr & 3, 0, "unaligned stw at {addr:#x}");
+					if !self.write_mem_u32(mem, cpu, addr, self.gpr[rt]) {
+						return VmStop::Fault { iar: cur_pc };
+					}
+				}
+				38 => {
+					// stb
+					let addr = ra0.wrapping_add(simm as u32);
+					if !self.write_mem_u8(mem, addr, self.gpr[rt] as u8) {
+						return VmStop::Fault { iar: cur_pc };
+					}
+				}
+				40 => {
+					// lhz (enforce PPC32 LE natural 2-byte alignment)
+					let addr = ra0.wrapping_add(simm as u32);
+					assert_eq!(addr & 1, 0, "unaligned lhz at {addr:#x}");
+					let Some(v) = self.read_mem_u16(mem, cpu, dispatch, addr) else {
+						return VmStop::Fault { iar: cur_pc };
+					};
+					self.gpr[rt] = u32::from(v);
+				}
+				44 => {
+					// sth (enforce PPC32 LE natural 2-byte alignment)
+					let addr = ra0.wrapping_add(simm as u32);
+					assert_eq!(addr & 1, 0, "unaligned sth at {addr:#x}");
+					if !self.write_mem_u16(mem, addr, self.gpr[rt] as u16) {
+						return VmStop::Fault { iar: cur_pc };
+					}
+				}
+				48 => {
+					// lfs
+					let addr = ra0.wrapping_add(simm as u32);
+					assert_eq!(addr & 3, 0, "unaligned lfs at {addr:#x}");
+					let Some(bits) = self.read_mem_u32(mem, cpu, dispatch, addr) else {
+						return VmStop::Fault { iar: cur_pc };
+					};
+					self.fpr[rt] = f64::from(f32::from_bits(bits));
+				}
+				50 => {
+					// lfd
+					let addr = ra0.wrapping_add(simm as u32);
+					assert_eq!(addr & 7, 0, "unaligned lfd at {addr:#x}");
+					let Some(lo) = self.read_mem_u32(mem, cpu, dispatch, addr) else {
+						return VmStop::Fault { iar: cur_pc };
+					};
+					let Some(hi) = self.read_mem_u32(mem, cpu, dispatch, addr.wrapping_add(4)) else {
+						return VmStop::Fault { iar: cur_pc };
+					};
+					self.fpr[rt] = f64::from_bits(u64::from(lo) | (u64::from(hi) << 32));
+				}
+				52 => {
+					// stfs
+					let addr = ra0.wrapping_add(simm as u32);
+					assert_eq!(addr & 3, 0, "unaligned stfs at {addr:#x}");
+					let bits = (self.fpr[rt] as f32).to_bits();
+					if !self.write_mem_u32(mem, cpu, addr, bits) {
+						return VmStop::Fault { iar: cur_pc };
+					}
+				}
+				54 => {
+					// stfd
+					let addr = ra0.wrapping_add(simm as u32);
+					assert_eq!(addr & 7, 0, "unaligned stfd at {addr:#x}");
+					let bits = self.fpr[rt].to_bits();
+					if !self.write_mem_u32(mem, cpu, addr, bits as u32)
+						|| !self.write_mem_u32(mem, cpu, addr.wrapping_add(4), (bits >> 32) as u32)
+					{
+						return VmStop::Fault { iar: cur_pc };
+					}
+				}
+				59 => {
+					let xo = (insn >> 1) & 31;
+					let rc = ((insn >> 6) & 31) as usize;
+					match xo {
+						18 => self.fpr[rt] = f64::from((self.fpr[ra] as f32) / (self.fpr[rb] as f32)),
+						20 => self.fpr[rt] = f64::from((self.fpr[ra] as f32) - (self.fpr[rb] as f32)),
+						21 => self.fpr[rt] = f64::from((self.fpr[ra] as f32) + (self.fpr[rb] as f32)),
+						25 => self.fpr[rt] = f64::from((self.fpr[ra] as f32) * (self.fpr[rc] as f32)),
+						_ => panic!("unhandled op59 xo={xo}"),
+					}
+				}
+				63 => {
+					let xo_full = (insn >> 1) & 0x3FF;
+					let xo_a = (insn >> 1) & 31;
+					let rc = ((insn >> 6) & 31) as usize;
+					match xo_full {
+						0 => self.set_cr_fp((rt >> 2) as u8, self.fpr[ra], self.fpr[rb]),
+						12 => self.fpr[rt] = f64::from(self.fpr[rb] as f32),
+						15 => {
+							// fctiwz: truncate toward zero, clamp to i32, place in low 32 bits
+							let v = self.fpr[rb];
+							let i = if v.is_nan() || v <= -2_147_483_648.0 {
+								i32::MIN
+							} else if v >= 2_147_483_647.0 {
+								i32::MAX
+							} else {
+								v as i32
+							};
+							self.fpr[rt] = f64::from_bits(u64::from(i as u32));
+						}
+						40 => self.fpr[rt] = -self.fpr[rb],
+						72 => self.fpr[rt] = self.fpr[rb],
+						264 => self.fpr[rt] = self.fpr[rb].abs(),
+						_ => match xo_a {
+							18 => self.fpr[rt] = self.fpr[ra] / self.fpr[rb],
+							20 => self.fpr[rt] = self.fpr[ra] - self.fpr[rb],
+							21 => self.fpr[rt] = self.fpr[ra] + self.fpr[rb],
+							25 => self.fpr[rt] = self.fpr[ra] * self.fpr[rc],
+							_ => panic!("unhandled op63 xo={xo_full}"),
+						},
+					}
+				}
+				_ => panic!("unhandled PPC opcode {op} insn={insn:#010x}"),
+			}
+		}
+	}
+}
+
+fn ppc_mask(mb: u32, me: u32) -> u32 {
+	let m_start = u32::MAX >> mb;
+	let m_end = u32::MAX << (31 - me);
+	if mb <= me {
+		m_start & m_end
+	} else {
+		m_start | m_end
+	}
+}
+
+fn read_cpu_u32(cpu: &CpuState, off: i16) -> u32 {
+	if (OFF_REGS..OFF_REGS + 32).contains(&off) {
+		return cpu.regs[((off - OFF_REGS) / 4) as usize];
+	}
+	if off == OFF_EFLAGS {
+		return cpu.eflags;
+	}
+	if off == OFF_FS_BASE {
+		return cpu.fs_base;
+	}
+	if off == OFF_MXCSR {
+		return cpu.mxcsr;
+	}
+	if off == OFF_SCRATCH_F64 {
+		return cpu.jit_scratch_f64 as u32;
+	}
+	if off == OFF_SCRATCH_F64 + 4 {
+		return (cpu.jit_scratch_f64 >> 32) as u32;
+	}
+	if (OFF_XMM..OFF_XMM + 128).contains(&off) {
+		let rel = (off - OFF_XMM) as usize;
+		let reg = rel / 16;
+		let lane = (rel % 16) / 4;
+		return (cpu.xmm[reg] >> (lane * 32)) as u32;
+	}
+	panic!("unexpected CpuState read offset {off}");
+}
+
+fn write_cpu_u32(cpu: &mut CpuState, off: i16, val: u32) {
+	if (OFF_REGS..OFF_REGS + 32).contains(&off) {
+		cpu.regs[((off - OFF_REGS) / 4) as usize] = val;
+		return;
+	}
+	if off == OFF_EFLAGS {
+		cpu.eflags = val;
+		return;
+	}
+	if off == OFF_MXCSR {
+		cpu.mxcsr = val;
+		return;
+	}
+	if off == OFF_SCRATCH_F64 {
+		cpu.jit_scratch_f64 = (cpu.jit_scratch_f64 & 0xFFFF_FFFF_0000_0000) | u64::from(val);
+		return;
+	}
+	if off == OFF_SCRATCH_F64 + 4 {
+		cpu.jit_scratch_f64 =
+			(cpu.jit_scratch_f64 & 0x0000_0000_FFFF_FFFF) | (u64::from(val) << 32);
+		return;
+	}
+	if (OFF_XMM..OFF_XMM + 128).contains(&off) {
+		let rel = (off - OFF_XMM) as usize;
+		let reg = rel / 16;
+		let lane = (rel % 16) / 4;
+		let shift = lane * 32;
+		cpu.xmm[reg] = (cpu.xmm[reg] & !(0xFFFF_FFFFu128 << shift)) | (u128::from(val) << shift);
+		return;
+	}
+	panic!("unexpected CpuState write offset {off}");
+}
+
+fn run_jit_vm(
+	code_bytes: &[u8],
+	setup: impl Fn(&mut CpuState, &mut TestMem),
+) -> (CpuState, TestMem, MockHost, u64) {
+	let mut mem = TestMem::new();
+	mem.load(CODE_BASE, code_bytes);
+	mem.load(CODE_BASE + code_bytes.len() as u32, &[
+		0xC4, 0xC4, 0xFE, 0, 0, 0, 0, 0,
+	]);
+	let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+	cpu.eip = CODE_BASE;
+	setup(&mut cpu, &mut mem);
+	let mut host = MockHost::default();
+
+	let mut code_buf = vec![0u32; 65536];
+	let mut cache = JitCache::new(code_buf.as_mut_ptr(), VM_CODE_VA, code_buf.len());
+	let helpers = JitHelpers {
+		materialize_flags_code: VM_HELPER_MAT_FLAGS_VA,
+	};
+	let mut vm = PpcVm {
+		gpr: [0; 32],
+		fpr: [0.0; 32],
+		cr: 0,
+		lr: 0,
+		ctr: 0,
+		pc: 0,
+		insns_executed: 0,
+	};
+
+	loop {
+		if (cpu.eflags & TF) != 0 {
+			if cpu.step(&mut mem, &mut host) == StepOutcome::Unsimulate {
+				break;
+			}
+			continue;
+		}
+		let cur_gen = cache.generation();
+		let ppc_entry = match cache.lookup(cpu.eip) {
+			Some(p) => p,
+			None => match compile_block(&mem, cpu.eip, helpers) {
+				CompileOutcome::Block(buf) => cache.install_block(buf, |_, _| {}).unwrap(),
+				CompileOutcome::InterpretOne => {
+					if cpu.step(&mut mem, &mut host) == StepOutcome::Unsimulate {
+						break;
+					}
+					continue;
+				}
+			},
+		};
+
+		let dispatch_slice = unsafe {
+			core::slice::from_raw_parts(cache.dispatch_table_ptr(), DISPATCH_TABLE_LEN)
+		};
+		let stop = vm.run(ppc_entry, &mut cpu, &mut mem, cache.code_slice(), dispatch_slice);
+		let VmStop::Exit(exit) = stop else {
+			panic!("unexpected fault in differential test");
+		};
+		match exit.reason {
+			EXIT_UNSIMULATE => break,
+			EXIT_BOP => host.dispatch_bop(&mut cpu, exit.payload),
+			EXIT_INTERPRET => {
+				if cpu.step(&mut mem, &mut host) == StepOutcome::Unsimulate {
+					break;
+				}
+			}
+			EXIT_CHAIN => {
+				let slot_idx = exit.payload as usize;
+				let target_eip = exit.next_eip;
+				let target_ppc = match cache.lookup(target_eip) {
+					Some(p) => Some(p),
+					None => match compile_block(&mem, target_eip, helpers) {
+						CompileOutcome::Block(buf) => cache.install_block(buf, |_, _| {}),
+						CompileOutcome::InterpretOne => None,
+					},
+				};
+				if let Some(ppc) = target_ppc {
+					cache.patch_chain_slot(cur_gen, slot_idx, target_eip, ppc, |_, _| {});
+				} else if cpu.step(&mut mem, &mut host) == StepOutcome::Unsimulate {
+					break;
+				}
+			}
+			_ => {}
+		}
+	}
+
+	(cpu, mem, host, vm.insns_executed)
+}
+
+fn assert_matches_interp(code_bytes: &[u8], setup: impl Fn(&mut CpuState, &mut TestMem)) {
+	let mut interp_mem = TestMem::new();
+	interp_mem.load(CODE_BASE, code_bytes);
+	interp_mem.load(CODE_BASE + code_bytes.len() as u32, &[
+		0xC4, 0xC4, 0xFE, 0, 0, 0, 0, 0,
+	]);
+	let mut interp_cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+	interp_cpu.eip = CODE_BASE;
+	setup(&mut interp_cpu, &mut interp_mem);
+	let mut interp_host = MockHost::default();
+	interp_cpu.run(&mut interp_mem, &mut interp_host);
+
+	let (jit_cpu, jit_mem, jit_host, ppc_insns) = run_jit_vm(code_bytes, setup);
+	assert!(ppc_insns > 0, "expected JIT to execute native PPC instructions");
+	assert_eq!(jit_cpu.regs, interp_cpu.regs, "GPR mismatch");
+	assert_eq!(jit_cpu.eip, interp_cpu.eip, "EIP mismatch");
+	assert_eq!(
+		jit_cpu.get_eflags(),
+		interp_cpu.get_eflags(),
+		"EFLAGS mismatch: jit={:#x} interp={:#x}",
+		jit_cpu.get_eflags(),
+		interp_cpu.get_eflags()
+	);
+	assert_eq!(jit_cpu.xmm, interp_cpu.xmm, "XMM mismatch");
+	assert_eq!(jit_mem.ram, interp_mem.ram, "RAM mismatch");
+	assert_eq!(jit_host, interp_host, "BopHost mismatch");
+}
+
+#[test]
+fn jit_alu_flags_shifts_and_partial_regs() {
+	// Exercises 8/16/32-bit ADD/ADC/SUB/SBB/INC/DEC/NEG/AND/OR/XOR/SHL/SHR/SAR/ROL/ROR/BSWAP/IMUL/MUL/BT/BSF/BSR/CMOV/SETcc
+	let code: &[u8] = &[
+		0xB8, 0x78, 0x56, 0x34, 0x12, // mov eax, 0x12345678
+		0x0F, 0xC8, // bswap eax -> 0x78563412
+		0x88, 0xE3, // mov bl, ah -> bl = 0x34
+		0x80, 0xC4, 0xCC, // add ah, 0xCC -> 0x34 + 0xCC = 0x00, CF=1, ZF=1, PF=1, AF=1
+		0x14, 0x05, // adc al, 5 -> 0x12 + 5 + 1 = 0x18
+		0x43, // inc ebx (must preserve CF=0 from adc)
+		0x66, 0xBA, 0xFF, 0x7F, // mov dx, 0x7FFF
+		0x66, 0x42, // inc dx -> 0x8000 (OF=1, SF=1)
+		0x0F, 0x90, 0xC1, // seto cl -> cl = 1
+		0xB9, 0x03, 0x00, 0x00, 0x00, // mov ecx, 3
+		0xD3, 0xE0, // shl eax, cl
+		0xC1, 0xF8, 0x04, // sar eax, 4
+		0xC1, 0xC0, 0x07, // rol eax, 7
+		0xC1, 0xC8, 0x03, // ror eax, 3
+		0x69, 0xF0, 0x37, 0x13, 0x00, 0x00, // imul esi, eax, 0x1337
+		0x0F, 0xBC, 0xFE, // bsf edi, esi
+		0x0F, 0xBD, 0xD6, // bsr edx, esi
+		0x0F, 0xBA, 0xF2, 0x05, // btr edx, 5
+		0x39, 0xF7, // cmp edi, esi
+		0x0F, 0x47, 0xDA, // cmova ebx, edx
+		0xF7, 0xD8, // neg eax
+	];
+	assert_matches_interp(code, |_, _| {});
+}
+
+#[test]
+fn jit_loop_chaining_calls_and_indirect_ret() {
+	// Computes sum(1..=300) using a function called in a loop (exceeds BLOCK_BUDGET=256
+	// to verify budget expiry + branch chaining + CALL/RET indirect dispatch table).
+	//
+	// 0x1000: xor eax, eax          ; 31 C0
+	// 0x1002: mov ecx, 300          ; B9 2C 01 00 00
+	// 0x1007: call +9 (0x1015)      ; E8 09 00 00 00
+	// 0x100C: dec ecx               ; 49
+	// 0x100D: cmp ecx, 0            ; 83 F9 00
+	// 0x1010: jg -11 (0x1007)       ; 7F F5
+	// 0x1012: jmp +7 (0x101B)       ; EB 07
+	// 0x1014: nop                   ; 90
+	// 0x1015: add eax, ecx          ; 01 C8
+	// 0x1017: ret                   ; C3
+	// 0x1018: nop; nop; nop         ; 90 90 90
+	// 0x101B: (BOP 0xFE appended)
+	let code: &[u8] = &[
+		0x31, 0xC0,
+		0xB9, 0x2C, 0x01, 0x00, 0x00,
+		0xE8, 0x09, 0x00, 0x00, 0x00,
+		0x49,
+		0x83, 0xF9, 0x00,
+		0x7F, 0xF5,
+		0xEB, 0x07,
+		0x90,
+		0x01, 0xC8,
+		0xC3,
+		0x90, 0x90, 0x90,
+	];
+	assert_matches_interp(code, |_, _| {});
+}
+
+#[test]
+fn jit_sse_sse2_scalar_fp_and_mxcsr_fallback() {
+	// Tests cvtsi2sd, addsd, mulsd, divsd, cvtsd2ss, addss, ucomisd (ordered + NaN),
+	// cvttsd2si (normal + positive overflow -> 0x80000000), and FS: memory load.
+	let code: &[u8] = &[
+		0xB8, 0x2A, 0x00, 0x00, 0x00, // mov eax, 42
+		0xF2, 0x0F, 0x2A, 0xC0, // cvtsi2sd xmm0, eax -> 42.0
+		0x64, 0x8B, 0x1D, 0x18, 0x00, 0x00, 0x00, // mov ebx, fs:[0x18]
+		0xF2, 0x0F, 0x10, 0x0D, 0x00, 0x20, 0x00, 0x00, // movsd xmm1, [0x2000] (3.5)
+		0xF2, 0x0F, 0x59, 0xC1, // mulsd xmm0, xmm1 -> 147.0
+		0xF2, 0x0F, 0x58, 0xC1, // addsd xmm0, xmm1 -> 150.5
+		0xF2, 0x0F, 0x5E, 0xC1, // divsd xmm0, xmm1 -> 43.0
+		0xF2, 0x0F, 0x2C, 0xC8, // cvttsd2si ecx, xmm0 -> 43
+		0xF2, 0x0F, 0x5A, 0xD0, // cvtsd2ss xmm2, xmm0 -> 43.0f
+		0xF3, 0x0F, 0x58, 0xD2, // addss xmm2, xmm2 -> 86.0f
+		0xF3, 0x0F, 0x2C, 0xD2, // cvttss2si edx, xmm2 -> 86
+		// Positive overflow into cvttsd2si must yield 0x8000_0000, not 0x7FFF_FFFF
+		0xF2, 0x0F, 0x10, 0x1D, 0x08, 0x20, 0x00, 0x00, // movsd xmm3, [0x2008] (1e15)
+		0xF2, 0x0F, 0x2C, 0xF3, // cvttsd2si esi, xmm3 -> 0x80000000
+		// Unordered NaN compare sets ZF=1, PF=1, CF=1
+		0xF2, 0x0F, 0x10, 0x25, 0x10, 0x20, 0x00, 0x00, // movsd xmm4, [0x2010] (NaN)
+		0x66, 0x0F, 0x2E, 0xC4, // ucomisd xmm0, xmm4
+		0x9C, // pushfd
+		0x5F, // pop edi
+	];
+	assert_matches_interp(code, |_, mem| {
+		mem.write_u32(TEB_ADDR + 0x18, 0x7FFD_E000);
+		mem.write_u64(0x2000, 3.5f64.to_bits());
+		mem.write_u64(0x2008, 1.0e15f64.to_bits());
+		mem.write_u64(0x2010, f64::NAN.to_bits());
+	});
+}
+
+#[test]
+fn jit_mixed_x87_bop_and_interpreter_fallback() {
+	// Interleaves JIT integer code, exact 80-bit x87 fallback (fld1, faddp, fistp),
+	// and a Wx86 BOP dispatch.
+	let code: &[u8] = &[
+		0xB8, 0x07, 0x00, 0x00, 0x00, // mov eax, 7
+		0xD9, 0xE8, // fld1 (Tier 0 x87)
+		0xD9, 0xE8, // fld1
+		0xDE, 0xC1, // faddp st(1), st(0) -> 2.0
+		0xDB, 0x1D, 0x00, 0x20, 0x00, 0x00, // fistp dword ptr [0x2000] -> 2
+		0x03, 0x05, 0x00, 0x20, 0x00, 0x00, // add eax, [0x2000] -> 9 (back in JIT)
+		0x89, 0xC3, // mov ebx, eax
+		0xC4, 0xC4, 0x00, 0x00, 0x01, 0x00, 0x04, 0x00, // BOP 0 (MockHost sets EAX=0xCAFEBABE)
+		0x01, 0xD8, // add eax, ebx
+	];
+	assert_matches_interp(code, |_, _| {});
+}
+
+#[test]
+fn jit_seh_fault_rollback_reconstructs_exact_eip_gprs_and_eflags() {
+	// 0x1000: mov eax, 0x12345678  (5 bytes)
+	// 0x1005: add eax, 0x10        (3 bytes -> lazy flags dirty!)
+	// 0x1008: mov ebx, [0x000F0000] (6 bytes -> unmapped RAM, faults!)
+	// 0x100E: mov eax, 0x99999999  (must NOT execute)
+	let code: &[u8] = &[
+		0xB8, 0x78, 0x56, 0x34, 0x12,
+		0x83, 0xC0, 0x10,
+		0x8B, 0x1D, 0x00, 0x00, 0x0F, 0x00,
+		0xB8, 0x99, 0x99, 0x99, 0x99,
+	];
+	let mut mem = TestMem::new();
+	mem.load(CODE_BASE, code);
+	let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+	cpu.eip = CODE_BASE;
+
+	let mut code_buf = vec![0u32; 4096];
+	let mut cache = JitCache::new(code_buf.as_mut_ptr(), VM_CODE_VA, code_buf.len());
+	let helpers = JitHelpers {
+		materialize_flags_code: VM_HELPER_MAT_FLAGS_VA,
+	};
+	let CompileOutcome::Block(buf) = compile_block(&mem, CODE_BASE, helpers) else {
+		panic!("expected JIT block");
+	};
+	let entry = cache.install_block(buf, |_, _| {}).unwrap();
+	let dispatch_slice =
+		unsafe { core::slice::from_raw_parts(cache.dispatch_table_ptr(), DISPATCH_TABLE_LEN) };
+
+	let mut vm = PpcVm {
+		gpr: [0; 32],
+		fpr: [0.0; 32],
+		cr: 0,
+		lr: 0,
+		ctr: 0,
+		pc: 0,
+		insns_executed: 0,
+	};
+	let VmStop::Fault { iar } = vm.run(entry, &mut cpu, &mut mem, cache.code_slice(), dispatch_slice)
+	else {
+		panic!("expected unmapped load to fault");
+	};
+
+	// Build an NT4 PPC CONTEXT from the faulting PPC VM state and invoke the
+	// exact rollback path used by CpuResetToConsistentState.
+	let mut ppc_ctx = ContextPpc {
+		fpr: vm.fpr,
+		fpscr: 0.0,
+		gpr: vm.gpr,
+		cr: vm.cr,
+		xer: 0,
+		msr: 0,
+		iar,
+		lr: vm.lr,
+		ctr: vm.ctr,
+		context_flags: 0,
+		fill: [0; 3],
+		dr: [0; 8],
+	};
+	assert!(
+		rollback_from_ppc_context(&mut cpu, &ppc_ctx, cache.faults()),
+		"faulting PPC PC {iar:#x} not found in fault table"
+	);
+	assert_eq!(cpu.eip, CODE_BASE + 8, "faulting EIP must be exact");
+	assert_eq!(cpu.regs[REG_EAX], 0x1234_5688, "pre-fault EAX must be preserved");
+	assert_eq!(cpu.regs[REG_ESP], STACK_TOP);
+	// Verify lazy flags from `add eax, 0x10` (0x12345678 + 0x10 = 0x12345688: PF=1) materialized!
+	assert_ne!(cpu.get_eflags() & crate::cpu::flags::PF, 0);
+	assert_eq!(cpu.get_eflags() & crate::cpu::flags::ZF, 0);
+	// LR must still point back to the trampoline so NT4 SEH leaf unwind reaches CpuSimulationExFilter.
+	ppc_ctx.lr = vm.lr;
+	assert_eq!(ppc_ctx.lr, VM_EXIT_VA);
+}
+
+#[test]
+fn jit_flush_range_only_invalidates_overlapping_blocks() {
+	let mut mem = TestMem::new();
+	mem.load(CODE_BASE, &[0x90, 0xC4, 0xC4, 0xFE, 0, 0, 0, 0, 0]);
+	let mut code_buf = vec![0u32; 4096];
+	let mut cache = JitCache::new(code_buf.as_mut_ptr(), VM_CODE_VA, code_buf.len());
+	let helpers = JitHelpers {
+		materialize_flags_code: VM_HELPER_MAT_FLAGS_VA,
+	};
+	let CompileOutcome::Block(buf) = compile_block(&mem, CODE_BASE, helpers) else {
+		panic!("expected JIT block");
+	};
+	let gen0 = cache.generation();
+	cache.install_block(buf, |_, _| {}).unwrap();
+	assert!(cache.lookup(CODE_BASE).is_some());
+
+	// Non-overlapping DLL map must keep existing blocks warm.
+	cache.flush_range(0x2000_0000, 0x10000);
+	assert_eq!(cache.generation(), gen0);
+	assert!(cache.lookup(CODE_BASE).is_some());
+
+	// Overlapping range invalidates cache and bumps generation.
+	cache.flush_range(CODE_BASE, 0x100);
+	assert_ne!(cache.generation(), gen0);
+	assert!(cache.lookup(CODE_BASE).is_none());
+}
+
+#[test]
+fn jit_shift_zero_count_pushad_popad_leave_and_flags() {
+	// Tests CL=0 shift flag preservation, 8-bit SAR, PUSHAD/POPAD, LEAVE,
+	// LAHF/SAHF, CLC/STC/CMC/STD/CLD, SBB borrow propagation, and MUL/IMUL.
+	let code: &[u8] = &[
+		0xF9, // stc (CF=1)
+		0x31, 0xC9, // xor ecx, ecx (CL=0, CF=0)
+		0xF9, // stc (CF=1)
+		0xB8, 0x80, 0x00, 0x00, 0x00, // mov eax, 0x80
+		0xD2, 0xE0, // shl al, cl (CL=0 -> MUST preserve CF=1!)
+		0x9F, // lahf (captures CF=1 in AH)
+		0xC0, 0xF8, 0x02, // sar al, 2 (0x80 -> 0xE0 signed!)
+		0x19, 0xC0, // sbb eax, eax
+		0xB8, 0x01, 0x00, 0x00, 0x80, // mov eax, 0x80000001
+		0xBA, 0x03, 0x00, 0x00, 0x00, // mov edx, 3
+		0xF7, 0xE2, // mul edx (EDX:EAX = 0x1_8000_0003, CF=1, OF=1)
+		0x60, // pushad
+		0x31, 0xC0, // xor eax, eax
+		0x31, 0xDB, // xor ebx, ebx
+		0x61, // popad (restores all regs)
+		0x55, // push ebp
+		0x89, 0xE5, // mov ebp, esp
+		0x83, 0xEC, 0x10, // sub esp, 16
+		0xC9, // leave
+		0xFD, // std
+		0xF5, // cmc
+		0xFC, // cld
+	];
+	assert_matches_interp(code, |_, _| {});
+}
+
+#[test]
+fn jit_mxcsr_floor_rounding_falls_back_cleanly() {
+	// Sets MXCSR floor rounding (0x3F80), executes addsd/cvtsd2si/cvttsd2si,
+	// verifying the JIT bails to Tier 0 for non-default MXCSR rounding.
+	let code: &[u8] = &[
+		0x0F, 0xAE, 0x15, 0x00, 0x20, 0x00, 0x00, // ldmxcsr [0x2000] (floor: 0x3F80)
+		0xF2, 0x0F, 0x10, 0x05, 0x08, 0x20, 0x00, 0x00, // movsd xmm0, [0x2008] (-2.25)
+		0xF2, 0x0F, 0x58, 0x05, 0x10, 0x20, 0x00, 0x00, // addsd xmm0, [0x2010] (-0.1)
+		0xF2, 0x0F, 0x2D, 0xC0, // cvtsd2si eax, xmm0 -> floor(-2.35) = -3
+		0xF2, 0x0F, 0x2C, 0xD8, // cvttsd2si ebx, xmm0 -> trunc(-2.35) = -2
+	];
+	assert_matches_interp(code, |_, mem| {
+		mem.write_u32(0x2000, 0x3F80);
+		mem.write_u64(0x2008, (-2.25f64).to_bits());
+		mem.write_u64(0x2010, (-0.1f64).to_bits());
+	});
+}
+
+#[test]
+fn jit_unaligned_memory_matches_interpreter() {
+	// Exercises 16-bit and 32-bit loads, stores, and read-modify-write across
+	// every alignment offset including 8-byte boundary straddles (+6, +7).
+	let code: &[u8] = &[
+		0xBE, 0x00, 0x20, 0x00, 0x00, // mov esi, 0x2000
+		0x8B, 0x46, 0x01, // mov eax, [esi+1]
+		0x8B, 0x5E, 0x02, // mov ebx, [esi+2]
+		0x8B, 0x4E, 0x06, // mov ecx, [esi+6] (straddles 8-byte boundary)
+		0x8B, 0x56, 0x07, // mov edx, [esi+7]
+		0x89, 0x4E, 0x16, // mov [esi+0x16], ecx (straddles 8-byte boundary)
+		0x89, 0x56, 0x11, // mov [esi+0x11], edx
+		0xFF, 0x46, 0x16, // inc dword ptr [esi+0x16]
+		0x66, 0x8B, 0x7E, 0x03, // mov di, [esi+3]
+		0x66, 0x89, 0x7E, 0x1D, // mov [esi+0x1D], di
+		0x83, 0xEC, 0x02, // sub esp, 2 (2-byte-aligned stack)
+		0x51, // push ecx
+		0x58, // pop eax
+		0x83, 0xC4, 0x02, // add esp, 2
+		0x03, 0x46, 0x16, // add eax, [esi+0x16]
+	];
+	assert_matches_interp(code, |_, mem| {
+		for i in 0..16u32 {
+			mem.write_u8(0x2000 + i, 0x11u8.wrapping_mul((i + 1) as u8));
+		}
+	});
+}

@@ -10,9 +10,13 @@ use core::{
 
 pub const HEAP_ZERO_MEMORY: u32 = 0x0000_0008;
 pub const WAIT_OBJECT_0: u32 = 0x0000_0000;
+pub const MEM_COMMIT: u32 = 0x0000_1000;
+pub const MEM_RESERVE: u32 = 0x0000_2000;
+pub const PAGE_EXECUTE_READWRITE: u32 = 0x0000_0040;
 
 unsafe extern "C" {
 	pub fn Wx86DispatchBop(bop: *const BopInstr);
+	pub fn GetDirectCallInfo(bop: *const BopInstr) -> *const c_void;
 	pub fn Wx86RaiseInterrupt(int_num: u32, eip: u32, esp: u32, has_param: i32, param: u32);
 	pub fn Wx86RaiseStatus(status: u32);
 	pub fn ExitError(fmt: *const u8, ...);
@@ -20,6 +24,12 @@ unsafe extern "C" {
 	pub fn GetProcessHeap() -> *mut c_void;
 	pub fn HeapAlloc(heap: *mut c_void, flags: u32, bytes: usize) -> *mut c_void;
 	pub fn HeapFree(heap: *mut c_void, flags: u32, ptr: *mut c_void) -> i32;
+	pub fn VirtualAlloc(
+		address: *mut c_void,
+		size: usize,
+		alloc_type: u32,
+		protect: u32,
+	) -> *mut c_void;
 	pub fn CreateEventA(
 		sec_attr: *mut c_void,
 		manual_reset: i32,

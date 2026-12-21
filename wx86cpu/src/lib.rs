@@ -2,6 +2,7 @@
 #![cfg_attr(all(target_arch = "powerpc", target_os = "windows"), no_std)]
 
 pub mod cpu;
+pub mod jit;
 pub mod nt4;
 
 #[cfg(all(target_arch = "powerpc", target_os = "windows"))]

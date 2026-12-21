@@ -3,13 +3,22 @@
 use crate::{
 	cpu::{
 		BopHost, CpuState, Memory, REG_EAX, REG_EBP, REG_EBX, REG_ECX, REG_EDI, REG_EDX, REG_ESI,
-		REG_ESP, SIM_RUNNING,
+		REG_ESP, SIM_RUNNING, StepOutcome, flags::TF,
+	},
+	jit::{
+		BLOCK_BUDGET, CODE_CACHE_BYTES, EXIT_BOP, EXIT_CHAIN, EXIT_INTERPRET, EXIT_UNSIMULATE,
+		ExceptionPointers, JitHelpers,
+		cache::{JitCache, MrswLock},
+		compile::{CompileOutcome, compile_block},
+		rollback_from_ppc_context,
+		trampoline::{flush_icache_range, jit_enter_ppc, materialize_flags_code_addr},
 	},
 	nt4::{
-		BopInstr, ContextWx86, Wx86CpuHint, Wx86Tib,
+		BOPFL_DIRECTCALL, BopInstr, ContextWx86, Wx86CpuHint, Wx86Tib,
 		imports::{
-			CloseHandle, CreateEventA, GetProcessHeap, HEAP_ZERO_MEMORY, HeapAlloc, HeapFree,
-			ResetEvent, SetEvent, Sleep, SuspendThread, TerminateThread, WAIT_OBJECT_0,
+			CloseHandle, CreateEventA, GetDirectCallInfo, GetProcessHeap, HEAP_ZERO_MEMORY,
+			HeapAlloc, HeapFree, MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, ResetEvent,
+			SetEvent, Sleep, SuspendThread, TerminateThread, VirtualAlloc, WAIT_OBJECT_0,
 			WaitForSingleObject, Wx86DispatchBop, Wx86RaiseInterrupt, wx86_current_tib,
 		},
 	},
@@ -19,6 +28,9 @@ use core::{
 	ptr::{null, null_mut, read_unaligned, write_unaligned},
 	sync::atomic::{AtomicU32, Ordering},
 };
+
+static JIT_LOCK: MrswLock = MrswLock::new();
+static mut JIT_CACHE: Option<JitCache> = None;
 
 struct NativeMemory;
 
@@ -211,6 +223,24 @@ unsafe fn current_cpu() -> *mut CpuState {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn CpuProcessInit() -> i32 {
+	unsafe {
+		if (*core::ptr::addr_of!(JIT_CACHE)).is_none() {
+			let buf = VirtualAlloc(
+				null_mut(),
+				CODE_CACHE_BYTES,
+				MEM_COMMIT | MEM_RESERVE,
+				PAGE_EXECUTE_READWRITE,
+			);
+			if !buf.is_null() {
+				let cache = JitCache::new(
+					buf.cast::<u32>(),
+					buf as u32,
+					CODE_CACHE_BYTES / core::mem::size_of::<u32>(),
+				);
+				*core::ptr::addr_of_mut!(JIT_CACHE) = Some(cache);
+			}
+		}
+	}
 	1
 }
 
@@ -252,6 +282,173 @@ pub unsafe extern "C" fn CpuThreadTerm() -> i32 {
 	}
 }
 
+#[inline]
+unsafe fn dispatch_bop_fast(cpu: &mut CpuState, bop_addr: u32) {
+	unsafe {
+		let bop_ptr = bop_addr as *const BopInstr;
+		let bop = read_unaligned(bop_ptr);
+		if (bop.flags & BOPFL_DIRECTCALL) != 0
+			&& bop.ret_size <= 4
+			&& matches!(bop.arg_size, 0 | 4 | 8 | 12)
+		{
+			let func = GetDirectCallInfo(bop_ptr);
+			if !func.is_null() {
+				let esp = cpu.regs[REG_ESP];
+				let tib = wx86_current_tib();
+				if !tib.is_null() {
+					(*tib).in_cpu_simulation = 0;
+				}
+				let ret: u32 = match bop.arg_size {
+					0 => {
+						let f: extern "C" fn() -> u32 = core::mem::transmute(func);
+						f()
+					}
+					4 => {
+						let a0 = read_unaligned(esp.wrapping_add(4) as *const u32);
+						let f: extern "C" fn(u32) -> u32 = core::mem::transmute(func);
+						f(a0)
+					}
+					8 => {
+						let a0 = read_unaligned(esp.wrapping_add(4) as *const u32);
+						let a1 = read_unaligned(esp.wrapping_add(8) as *const u32);
+						let f: extern "C" fn(u32, u32) -> u32 = core::mem::transmute(func);
+						f(a0, a1)
+					}
+					12 => {
+						let a0 = read_unaligned(esp.wrapping_add(4) as *const u32);
+						let a1 = read_unaligned(esp.wrapping_add(8) as *const u32);
+						let a2 = read_unaligned(esp.wrapping_add(12) as *const u32);
+						let f: extern "C" fn(u32, u32, u32) -> u32 = core::mem::transmute(func);
+						f(a0, a1, a2)
+					}
+					_ => 0,
+				};
+				if !tib.is_null() {
+					(*tib).in_cpu_simulation = 1;
+				}
+				match bop.ret_size {
+					1 => cpu.regs[REG_EAX] = (cpu.regs[REG_EAX] & !0xFF) | (ret & 0xFF),
+					2 => cpu.regs[REG_EAX] = (cpu.regs[REG_EAX] & !0xFFFF) | (ret & 0xFFFF),
+					4 => cpu.regs[REG_EAX] = ret,
+					_ => {}
+				}
+				return;
+			}
+		}
+		Wx86DispatchBop(bop_ptr);
+	}
+}
+
+unsafe fn run_jit(cpu: &mut CpuState, cache: &mut JitCache) {
+	let mut mem = NativeMemory;
+	let mut host = Wx86Host;
+	let helpers = JitHelpers {
+		materialize_flags_code: materialize_flags_code_addr(),
+	};
+
+	cpu.enter_running(&mut host);
+	loop {
+		if cpu.suspend_req.load(Ordering::Relaxed) != 0 {
+			cpu.park_at_safepoint(&mut host);
+			cpu.enter_running(&mut host);
+		}
+		if (cpu.eflags & TF) != 0 {
+			if cpu.step(&mut mem, &mut host) == StepOutcome::Unsimulate {
+				cpu.leave_running(&mut host);
+				return;
+			}
+			continue;
+		}
+
+		JIT_LOCK.lock_read(|| unsafe { Sleep(0) });
+		let cur_gen = cache.generation();
+		let ppc_entry = cache.lookup(cpu.eip);
+		if let Some(entry) = ppc_entry {
+			cpu.jit_in_code.store(1, Ordering::Release);
+			let exit = unsafe {
+				jit_enter_ppc(entry, cpu, cache.dispatch_table_ptr(), BLOCK_BUDGET)
+			};
+			cpu.jit_in_code.store(0, Ordering::Release);
+			JIT_LOCK.unlock_read();
+
+			match exit.reason {
+				EXIT_UNSIMULATE => {
+					cpu.leave_running(&mut host);
+					return;
+				}
+				EXIT_BOP => {
+					cpu.leave_running(&mut host);
+					unsafe { dispatch_bop_fast(cpu, exit.payload) };
+					cpu.enter_running(&mut host);
+				}
+				EXIT_INTERPRET => {
+					if cpu.step(&mut mem, &mut host) == StepOutcome::Unsimulate {
+						cpu.leave_running(&mut host);
+						return;
+					}
+				}
+				EXIT_CHAIN => {
+					let slot_idx = exit.payload as usize;
+					let target_eip = exit.next_eip;
+					// Compile outside the lock so an invalid target EIP AV
+					// cannot leak the writer lock.
+					let existing = {
+						JIT_LOCK.lock_read(|| unsafe { Sleep(0) });
+						let hit = cache.lookup(target_eip);
+						JIT_LOCK.unlock_read();
+						hit
+					};
+					let target_ppc = match existing {
+						Some(ppc) => Some(ppc),
+						None => match compile_block(&mem, target_eip, helpers) {
+							CompileOutcome::Block(buf) => {
+								JIT_LOCK.lock_write(|| unsafe { Sleep(0) });
+								let installed = cache.install_block(buf, flush_icache_range);
+								JIT_LOCK.unlock_write();
+								installed
+							}
+							CompileOutcome::InterpretOne => None,
+						},
+					};
+					if let Some(ppc) = target_ppc {
+						JIT_LOCK.lock_write(|| unsafe { Sleep(0) });
+						cache.patch_chain_slot(
+							cur_gen,
+							slot_idx,
+							target_eip,
+							ppc,
+							flush_icache_range,
+						);
+						JIT_LOCK.unlock_write();
+					} else if cpu.step(&mut mem, &mut host) == StepOutcome::Unsimulate {
+						cpu.leave_running(&mut host);
+						return;
+					}
+				}
+				_ => {}
+			}
+			continue;
+		}
+		JIT_LOCK.unlock_read();
+
+		// Cache miss: compile outside the writer lock so fetching from an
+		// unmapped EIP unwinds cleanly through SEH without leaking locks.
+		match compile_block(&mem, cpu.eip, helpers) {
+			CompileOutcome::Block(buf) => {
+				JIT_LOCK.lock_write(|| unsafe { Sleep(0) });
+				let _ = cache.install_block(buf, flush_icache_range);
+				JIT_LOCK.unlock_write();
+			}
+			CompileOutcome::InterpretOne => {
+				if cpu.step(&mut mem, &mut host) == StepOutcome::Unsimulate {
+					cpu.leave_running(&mut host);
+					return;
+				}
+			}
+		}
+	}
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn CpuSimulate(_hint: *mut Wx86CpuHint) {
 	unsafe {
@@ -259,25 +456,43 @@ pub unsafe extern "C" fn CpuSimulate(_hint: *mut Wx86CpuHint) {
 		if cpu.is_null() {
 			return;
 		}
-		let mut mem = NativeMemory;
-		let mut host = Wx86Host;
-		(*cpu).run(&mut mem, &mut host);
+		if let Some(cache) = (*core::ptr::addr_of_mut!(JIT_CACHE)).as_mut() {
+			run_jit(&mut *cpu, cache);
+		} else {
+			let mut mem = NativeMemory;
+			let mut host = Wx86Host;
+			(*cpu).run(&mut mem, &mut host);
+		}
 	}
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn CpuFlushInstructionCache(_base_address: *mut c_void, _length: u32) {
-	// Pure interpreter has no translation cache to invalidate.
+pub extern "C" fn CpuFlushInstructionCache(base_address: *mut c_void, length: u32) {
+	unsafe {
+		if let Some(cache) = (*core::ptr::addr_of_mut!(JIT_CACHE)).as_mut() {
+			JIT_LOCK.lock_write(|| Sleep(0));
+			cache.flush_range(base_address as u32, length);
+			JIT_LOCK.unlock_write();
+		}
+	}
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn CpuResetToConsistentState(_exception_pointers: *mut c_void) {
-	// Interpreter commits EIP only after operands succeed, so CpuState is
-	// already consistent; mark the thread outside simulation in case a
-	// cross-thread suspender is waiting on it.
+pub unsafe extern "C" fn CpuResetToConsistentState(exception_pointers: *mut c_void) {
 	unsafe {
 		let cpu = current_cpu();
 		if !cpu.is_null() {
+			if (*cpu).jit_in_code.swap(0, Ordering::AcqRel) != 0 {
+				if !exception_pointers.is_null()
+					&& let Some(cache) = (*core::ptr::addr_of!(JIT_CACHE)).as_ref()
+				{
+					let ep = &*(exception_pointers as *const ExceptionPointers);
+					if !ep.context_record.is_null() {
+						rollback_from_ppc_context(&mut *cpu, &*ep.context_record, cache.faults());
+					}
+				}
+				JIT_LOCK.unlock_read();
+			}
 			let mut host = Wx86Host;
 			(*cpu).leave_running(&mut host);
 		}

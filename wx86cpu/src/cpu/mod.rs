@@ -149,6 +149,8 @@ pub struct CpuState {
 	pub xmm: [u128; 8],
 	pub mxcsr: u32,
 	pub tsc: u64,
+	pub jit_scratch_f64: u64,
+	pub jit_in_code: AtomicU32,
 	pub sim_state: AtomicU32,
 	pub suspend_req: AtomicU32,
 	pub sync_lock: AtomicU32,
@@ -175,6 +177,8 @@ impl CpuState {
 			xmm: [0; 8],
 			mxcsr: MXCSR_DEFAULT,
 			tsc: 0,
+			jit_scratch_f64: 0,
+			jit_in_code: AtomicU32::new(0),
 			sim_state: AtomicU32::new(SIM_OUTSIDE),
 			suspend_req: AtomicU32::new(0),
 			sync_lock: AtomicU32::new(0),
@@ -292,7 +296,7 @@ impl CpuState {
 	}
 
 	#[cold]
-	fn park_at_safepoint<H: BopHost>(&self, host: &mut H) {
+	pub(crate) fn park_at_safepoint<H: BopHost>(&self, host: &mut H) {
 		self.sim_state.store(SIM_PARKED, Ordering::SeqCst);
 		host.notify_safepoint(self);
 		while self.suspend_req.load(Ordering::SeqCst) != 0 {
