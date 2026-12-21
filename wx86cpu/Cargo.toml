@@ -16,6 +16,8 @@ iced-x86 = { version = "1.22", default-features = false, features = [
 	"no_xop",
 	"no_d3now",
 ] }
+libm = { version = "0.2", default-features = false }
+rustc_apfloat = "0.2"
 
 [profile.release]
 opt-level = 2

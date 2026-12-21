@@ -3,19 +3,20 @@
 use crate::{
 	cpu::{
 		BopHost, CpuState, Memory, REG_EAX, REG_EBP, REG_EBX, REG_ECX, REG_EDI, REG_EDX, REG_ESI,
-		REG_ESP,
+		REG_ESP, SIM_RUNNING,
 	},
 	nt4::{
 		BopInstr, ContextWx86, Wx86CpuHint, Wx86Tib,
 		imports::{
-			GetProcessHeap, HEAP_ZERO_MEMORY, HeapAlloc, HeapFree, SuspendThread, TerminateThread,
-			Wx86DispatchBop, Wx86RaiseInterrupt, wx86_current_tib,
+			CloseHandle, CreateEventA, GetProcessHeap, HEAP_ZERO_MEMORY, HeapAlloc, HeapFree,
+			ResetEvent, SetEvent, Sleep, SuspendThread, TerminateThread, WAIT_OBJECT_0,
+			WaitForSingleObject, Wx86DispatchBop, Wx86RaiseInterrupt, wx86_current_tib,
 		},
 	},
 };
 use core::{
 	ffi::c_void,
-	ptr::{null_mut, read_unaligned, write_unaligned},
+	ptr::{null, null_mut, read_unaligned, write_unaligned},
 	sync::atomic::{AtomicU32, Ordering},
 };
 
@@ -52,6 +53,26 @@ impl Memory for NativeMemory {
 	#[inline(always)]
 	fn write_u32(&mut self, addr: u32, val: u32) {
 		unsafe { write_unaligned(addr as *mut u32, val) }
+	}
+
+	#[inline(always)]
+	fn read_u64(&self, addr: u32) -> u64 {
+		unsafe { read_unaligned(addr as *const u64) }
+	}
+
+	#[inline(always)]
+	fn write_u64(&mut self, addr: u32, val: u64) {
+		unsafe { write_unaligned(addr as *mut u64, val) }
+	}
+
+	#[inline(always)]
+	fn read_u128(&self, addr: u32) -> u128 {
+		unsafe { read_unaligned(addr as *const u128) }
+	}
+
+	#[inline(always)]
+	fn write_u128(&mut self, addr: u32, val: u128) {
+		unsafe { write_unaligned(addr as *mut u128, val) }
 	}
 
 	#[inline]
@@ -117,6 +138,64 @@ impl BopHost for Wx86Host {
 			);
 		}
 	}
+
+	#[inline]
+	fn notify_safepoint(&mut self, cpu: &CpuState) {
+		if !cpu.parked_event.is_null() {
+			unsafe {
+				SetEvent(cpu.parked_event);
+			}
+		}
+	}
+
+	#[inline]
+	fn wait_safepoint_resume(&mut self, cpu: &CpuState) {
+		if !cpu.resume_event.is_null() {
+			unsafe {
+				WaitForSingleObject(cpu.resume_event, 20);
+			}
+		} else {
+			unsafe {
+				Sleep(0);
+			}
+		}
+	}
+}
+
+unsafe fn acquire_sync_lock(cpu: &CpuState) {
+	while cpu
+		.sync_lock
+		.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+		.is_err()
+	{
+		unsafe {
+			Sleep(0);
+		}
+	}
+}
+
+unsafe fn ensure_safepoint_events(cpu: &mut CpuState) {
+	unsafe {
+		if cpu.parked_event.is_null() {
+			cpu.parked_event = CreateEventA(null_mut(), 1, 0, null());
+		}
+		if cpu.resume_event.is_null() {
+			cpu.resume_event = CreateEventA(null_mut(), 1, 0, null());
+		}
+	}
+}
+
+unsafe fn close_safepoint_events(cpu: &mut CpuState) {
+	unsafe {
+		if !cpu.parked_event.is_null() {
+			CloseHandle(cpu.parked_event);
+			cpu.parked_event = null_mut();
+		}
+		if !cpu.resume_event.is_null() {
+			CloseHandle(cpu.resume_event);
+			cpu.resume_event = null_mut();
+		}
+	}
 }
 
 #[inline]
@@ -166,6 +245,7 @@ pub unsafe extern "C" fn CpuThreadTerm() -> i32 {
 		if !tib.is_null() && !(*tib).cpu_context.is_null() {
 			let ptr = (*tib).cpu_context;
 			(*tib).cpu_context = null_mut();
+			close_safepoint_events(&mut *ptr.cast::<CpuState>());
 			HeapFree(GetProcessHeap(), 0, ptr);
 		}
 		1
@@ -191,23 +271,110 @@ pub extern "C" fn CpuFlushInstructionCache(_base_address: *mut c_void, _length: 
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn CpuResetToConsistentState(_exception_pointers: *mut c_void) {
+pub unsafe extern "C" fn CpuResetToConsistentState(_exception_pointers: *mut c_void) {
 	// Interpreter commits EIP only after operands succeed, so CpuState is
-	// already consistent.
+	// already consistent; mark the thread outside simulation in case a
+	// cross-thread suspender is waiting on it.
+	unsafe {
+		let cpu = current_cpu();
+		if !cpu.is_null() {
+			let mut host = Wx86Host;
+			(*cpu).leave_running(&mut host);
+		}
+	}
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn CpuSuspendThread(thread: *mut c_void, _cpu_context: *mut c_void) -> u32 {
-	unsafe { SuspendThread(thread) }
+pub unsafe extern "C" fn CpuSuspendThread(thread: *mut c_void, cpu_context: *mut c_void) -> u32 {
+	unsafe {
+		let cur = current_cpu();
+		let target = cpu_context.cast::<CpuState>();
+		if target.is_null() || target == cur {
+			if !cur.is_null() {
+				let mut host = Wx86Host;
+				(*cur).leave_running(&mut host);
+			}
+			return SuspendThread(thread);
+		}
+
+		acquire_sync_lock(&*target);
+		ensure_safepoint_events(&mut *target);
+		if !(*target).resume_event.is_null() {
+			ResetEvent((*target).resume_event);
+		}
+		if !(*target).parked_event.is_null() {
+			ResetEvent((*target).parked_event);
+		}
+		(*target).suspend_req.store(1, Ordering::SeqCst);
+
+		while (*target).sim_state.load(Ordering::SeqCst) == SIM_RUNNING {
+			if !(*target).parked_event.is_null() {
+				WaitForSingleObject((*target).parked_event, 20);
+			} else {
+				Sleep(0);
+			}
+			if WaitForSingleObject(thread, 0) == WAIT_OBJECT_0 {
+				break;
+			}
+		}
+
+		let prev = SuspendThread(thread);
+		(*target).suspend_req.store(0, Ordering::SeqCst);
+		if !(*target).resume_event.is_null() {
+			SetEvent((*target).resume_event);
+		}
+		(*target).sync_lock.store(0, Ordering::Release);
+		prev
+	}
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn CpuTerminateThread(
 	thread: *mut c_void,
-	_cpu_context: *mut c_void,
+	cpu_context: *mut c_void,
 	exit_code: u32,
 ) -> u32 {
-	unsafe { TerminateThread(thread, exit_code) as u32 }
+	unsafe {
+		let cur = current_cpu();
+		let target = cpu_context.cast::<CpuState>();
+		if target.is_null() || target == cur {
+			return TerminateThread(thread, exit_code) as u32;
+		}
+
+		acquire_sync_lock(&*target);
+		ensure_safepoint_events(&mut *target);
+		if !(*target).resume_event.is_null() {
+			ResetEvent((*target).resume_event);
+		}
+		if !(*target).parked_event.is_null() {
+			ResetEvent((*target).parked_event);
+		}
+		(*target).suspend_req.store(1, Ordering::SeqCst);
+
+		for _ in 0..25 {
+			if (*target).sim_state.load(Ordering::SeqCst) != SIM_RUNNING {
+				break;
+			}
+			if !(*target).parked_event.is_null() {
+				WaitForSingleObject((*target).parked_event, 20);
+			} else {
+				Sleep(0);
+			}
+			if WaitForSingleObject(thread, 0) == WAIT_OBJECT_0 {
+				break;
+			}
+		}
+
+		let ok = TerminateThread(thread, exit_code);
+		(*target).suspend_req.store(0, Ordering::SeqCst);
+		if ok != 0 {
+			close_safepoint_events(&mut *target);
+		} else if !(*target).resume_event.is_null() {
+			SetEvent((*target).resume_event);
+		}
+		(*target).sync_lock.store(0, Ordering::Release);
+		ok as u32
+	}
 }
 
 #[unsafe(no_mangle)]

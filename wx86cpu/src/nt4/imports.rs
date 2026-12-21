@@ -9,6 +9,7 @@ use core::{
 };
 
 pub const HEAP_ZERO_MEMORY: u32 = 0x0000_0008;
+pub const WAIT_OBJECT_0: u32 = 0x0000_0000;
 
 unsafe extern "C" {
 	pub fn Wx86DispatchBop(bop: *const BopInstr);
@@ -19,6 +20,17 @@ unsafe extern "C" {
 	pub fn GetProcessHeap() -> *mut c_void;
 	pub fn HeapAlloc(heap: *mut c_void, flags: u32, bytes: usize) -> *mut c_void;
 	pub fn HeapFree(heap: *mut c_void, flags: u32, ptr: *mut c_void) -> i32;
+	pub fn CreateEventA(
+		sec_attr: *mut c_void,
+		manual_reset: i32,
+		initial_state: i32,
+		name: *const u8,
+	) -> *mut c_void;
+	pub fn SetEvent(event: *mut c_void) -> i32;
+	pub fn ResetEvent(event: *mut c_void) -> i32;
+	pub fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
+	pub fn CloseHandle(handle: *mut c_void) -> i32;
+	pub fn Sleep(millis: u32);
 	pub fn SuspendThread(thread: *mut c_void) -> u32;
 	pub fn TerminateThread(thread: *mut c_void, exit_code: u32) -> i32;
 }

@@ -2,7 +2,9 @@
 
 pub mod alu;
 pub mod flags;
+pub mod fpu;
 mod ops;
+pub mod simd;
 #[cfg(test)]
 mod tests;
 
@@ -10,11 +12,18 @@ use crate::{
 	cpu::{
 		alu::Width,
 		flags::{INITIAL_EFLAGS, RESERVED1, TF, USER_WRITABLE_MASK},
+		fpu::FpuState,
+		simd::MXCSR_DEFAULT,
 	},
 	nt4::{
 		BOP_UNSIMULATE, CONTEXT_CONTROL, CONTEXT_DEBUG_REGISTERS, CONTEXT_FLOATING_POINT,
-		CONTEXT_INTEGER, CONTEXT_SEGMENTS, ContextWx86, FloatingSaveArea,
+		CONTEXT_INTEGER, CONTEXT_SEGMENTS, ContextWx86,
 	},
+};
+use core::{
+	ffi::c_void,
+	ptr::null_mut,
+	sync::atomic::{AtomicU32, Ordering},
 };
 use iced_x86::{Decoder, DecoderError, DecoderOptions, Instruction, MemorySize, OpKind, Register};
 
@@ -38,6 +47,10 @@ pub const SEG_CS_DEFAULT: u16 = 0x1B;
 pub const SEG_DS_DEFAULT: u16 = 0x23;
 pub const SEG_FS_DEFAULT: u16 = 0x3B;
 
+pub const SIM_OUTSIDE: u32 = 0;
+pub const SIM_RUNNING: u32 = 1;
+pub const SIM_PARKED: u32 = 2;
+
 /// Guest virtual memory seam. Live NT4 PPC reads/writes the process address
 /// space directly; Linux unit tests back it with a flat buffer.
 pub trait Memory {
@@ -47,6 +60,36 @@ pub trait Memory {
 	fn write_u8(&mut self, addr: u32, val: u8);
 	fn write_u16(&mut self, addr: u32, val: u16);
 	fn write_u32(&mut self, addr: u32, val: u32);
+
+	fn read_u64(&self, addr: u32) -> u64 {
+		u64::from(self.read_u32(addr)) | (u64::from(self.read_u32(addr.wrapping_add(4))) << 32)
+	}
+
+	fn write_u64(&mut self, addr: u32, val: u64) {
+		self.write_u32(addr, val as u32);
+		self.write_u32(addr.wrapping_add(4), (val >> 32) as u32);
+	}
+
+	fn read_u128(&self, addr: u32) -> u128 {
+		u128::from(self.read_u64(addr)) | (u128::from(self.read_u64(addr.wrapping_add(8))) << 64)
+	}
+
+	fn write_u128(&mut self, addr: u32, val: u128) {
+		self.write_u64(addr, val as u64);
+		self.write_u64(addr.wrapping_add(8), (val >> 64) as u64);
+	}
+
+	fn read_bytes(&self, addr: u32, out: &mut [u8]) {
+		for (i, slot) in out.iter_mut().enumerate() {
+			*slot = self.read_u8(addr.wrapping_add(i as u32));
+		}
+	}
+
+	fn write_bytes(&mut self, addr: u32, src: &[u8]) {
+		for (i, &b) in src.iter().enumerate() {
+			self.write_u8(addr.wrapping_add(i as u32), b);
+		}
+	}
 
 	fn atomic_cmpxchg32(&mut self, addr: u32, expected: u32, new: u32) -> Result<u32, u32> {
 		let cur = self.read_u32(addr);
@@ -71,10 +114,16 @@ pub trait Memory {
 	}
 }
 
-/// Host callback seam for Wx86 BOPs and architectural interrupts.
+/// Host callback seam for Wx86 BOPs, interrupts, and safe-point sync.
 pub trait BopHost {
 	fn dispatch_bop(&mut self, cpu: &mut CpuState, bop_addr: u32);
 	fn raise_interrupt(&mut self, cpu: &mut CpuState, vector: u32, has_param: bool, param: u32);
+
+	fn notify_safepoint(&mut self, _cpu: &CpuState) {}
+
+	fn wait_safepoint_resume(&mut self, _cpu: &CpuState) {
+		core::hint::spin_loop();
+	}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,8 +145,15 @@ pub struct CpuState {
 	pub ss: u16,
 	pub fs_base: u32,
 	pub dr: [u32; 6], // dr0..dr3, dr6, dr7
-	pub float_save: FloatingSaveArea,
+	pub fpu: FpuState,
+	pub xmm: [u128; 8],
+	pub mxcsr: u32,
 	pub tsc: u64,
+	pub sim_state: AtomicU32,
+	pub suspend_req: AtomicU32,
+	pub sync_lock: AtomicU32,
+	pub parked_event: *mut c_void,
+	pub resume_event: *mut c_void,
 }
 
 impl CpuState {
@@ -115,8 +171,15 @@ impl CpuState {
 			ss: SEG_DS_DEFAULT,
 			fs_base,
 			dr: [0; 6],
-			float_save: FloatingSaveArea::reset(),
+			fpu: FpuState::new(),
+			xmm: [0; 8],
+			mxcsr: MXCSR_DEFAULT,
 			tsc: 0,
+			sim_state: AtomicU32::new(SIM_OUTSIDE),
+			suspend_req: AtomicU32::new(0),
+			sync_lock: AtomicU32::new(0),
+			parked_event: null_mut(),
+			resume_event: null_mut(),
 		}
 	}
 
@@ -156,7 +219,7 @@ impl CpuState {
 			ctx.seg_ds = u32::from(self.ds);
 		}
 		if (flags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT {
-			ctx.float_save = self.float_save;
+			ctx.float_save = self.fpu.to_floating_save_area();
 		}
 		if (flags & CONTEXT_DEBUG_REGISTERS) == CONTEXT_DEBUG_REGISTERS {
 			ctx.dr0 = self.dr[0];
@@ -193,7 +256,7 @@ impl CpuState {
 			self.ds = ctx.seg_ds as u16;
 		}
 		if (flags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT {
-			self.float_save = ctx.float_save;
+			self.fpu.load_floating_save_area(&ctx.float_save);
 		}
 		if (flags & CONTEXT_DEBUG_REGISTERS) == CONTEXT_DEBUG_REGISTERS {
 			self.dr[0] = ctx.dr0;
@@ -205,10 +268,52 @@ impl CpuState {
 		}
 	}
 
+	/// Dekker-ordered transition into interpreter execution; parks if a
+	/// cross-thread suspend/terminate handshake is active.
+	#[inline]
+	pub fn enter_running<H: BopHost>(&self, host: &mut H) {
+		loop {
+			self.sim_state.store(SIM_RUNNING, Ordering::SeqCst);
+			if self.suspend_req.load(Ordering::SeqCst) == 0 {
+				return;
+			}
+			self.park_at_safepoint(host);
+		}
+	}
+
+	/// Leaves interpreter execution so suspenders observe a consistent state
+	/// immediately (for BOP escapes, interrupts, SEH rollback, or unsimulate).
+	#[inline]
+	pub fn leave_running<H: BopHost>(&self, host: &mut H) {
+		self.sim_state.store(SIM_OUTSIDE, Ordering::SeqCst);
+		if self.suspend_req.load(Ordering::SeqCst) != 0 {
+			host.notify_safepoint(self);
+		}
+	}
+
+	#[cold]
+	fn park_at_safepoint<H: BopHost>(&self, host: &mut H) {
+		self.sim_state.store(SIM_PARKED, Ordering::SeqCst);
+		host.notify_safepoint(self);
+		while self.suspend_req.load(Ordering::SeqCst) != 0 {
+			host.wait_safepoint_resume(self);
+		}
+	}
+
 	/// Runs until a BOP `0xFE` unsimulate instruction returns control to
 	/// `WX86.DLL`.
 	pub fn run<M: Memory, H: BopHost>(&mut self, mem: &mut M, host: &mut H) {
-		while self.step(mem, host) == StepOutcome::Continue {}
+		self.enter_running(host);
+		loop {
+			if self.suspend_req.load(Ordering::Relaxed) != 0 {
+				self.park_at_safepoint(host);
+				self.enter_running(host);
+			}
+			if self.step(mem, host) == StepOutcome::Unsimulate {
+				self.leave_running(host);
+				return;
+			}
+		}
 	}
 
 	/// Decodes and executes a single x86 instruction at `self.eip`.
@@ -232,7 +337,9 @@ impl CpuState {
 				if bop_num == BOP_UNSIMULATE {
 					return StepOutcome::Unsimulate;
 				}
+				self.leave_running(host);
 				host.dispatch_bop(self, start_eip);
+				self.enter_running(host);
 				return StepOutcome::Continue;
 			}
 		}
@@ -264,14 +371,18 @@ impl CpuState {
 		}
 
 		if instr.is_invalid() {
+			self.leave_running(host);
 			host.raise_interrupt(self, INT_INVALID_OPCODE, false, 0);
+			self.enter_running(host);
 			return StepOutcome::Continue;
 		}
 
 		let trap_before = (self.eflags & TF) != 0;
 		let outcome = self.exec(&instr, mem, host);
 		if trap_before && outcome == StepOutcome::Continue {
+			self.leave_running(host);
 			host.raise_interrupt(self, INT_DEBUG, false, 0);
+			self.enter_running(host);
 		}
 		outcome
 	}

@@ -395,7 +395,7 @@ impl CpuState {
 						self.eip = next_eip;
 					}
 					None => {
-						host.raise_interrupt(self, INT_DIVIDE_ERROR, false, 0);
+						self.raise_trap(host, INT_DIVIDE_ERROR, false, 0);
 					}
 				}
 			}
@@ -421,7 +421,7 @@ impl CpuState {
 						self.eip = next_eip;
 					}
 					None => {
-						host.raise_interrupt(self, INT_DIVIDE_ERROR, false, 0);
+						self.raise_trap(host, INT_DIVIDE_ERROR, false, 0);
 					}
 				}
 			}
@@ -491,7 +491,7 @@ impl CpuState {
 					self.eflags = (self.eflags & !(SF | ZF | PF)) | szp8(rem);
 					self.eip = next_eip;
 				} else {
-					host.raise_interrupt(self, INT_DIVIDE_ERROR, false, 0);
+					self.raise_trap(host, INT_DIVIDE_ERROR, false, 0);
 				}
 			}
 			Mnemonic::Aad => {
@@ -889,17 +889,17 @@ impl CpuState {
 			}
 			Mnemonic::Int3 => {
 				self.eip = next_eip;
-				host.raise_interrupt(self, INT_BREAKPOINT, false, 0);
+				self.raise_trap(host, INT_BREAKPOINT, false, 0);
 			}
 			Mnemonic::Int => {
 				let vec = u32::from(instr.immediate8());
 				self.eip = next_eip;
-				host.raise_interrupt(self, vec, false, 0);
+				self.raise_trap(host, vec, false, 0);
 			}
 			Mnemonic::Into => {
 				self.eip = next_eip;
 				if (self.eflags & OF) != 0 {
-					host.raise_interrupt(self, INT_OVERFLOW, false, 0);
+					self.raise_trap(host, INT_OVERFLOW, false, 0);
 				}
 			}
 			Mnemonic::Bound => {
@@ -909,21 +909,30 @@ impl CpuState {
 				let lo = w.sign_extend_i32(self.read_mem(mem, addr, w));
 				let hi = w.sign_extend_i32(self.read_mem(mem, addr.wrapping_add(w.bytes()), w));
 				if idx < lo || idx > hi {
-					host.raise_interrupt(self, INT_BOUND, false, 0);
+					self.raise_trap(host, INT_BOUND, false, 0);
 				} else {
 					self.eip = next_eip;
 				}
 			}
 			Mnemonic::Ud2 => {
-				host.raise_interrupt(self, INT_INVALID_OPCODE, false, 0);
+				self.raise_trap(host, INT_INVALID_OPCODE, false, 0);
 			}
 
 			_ => {
-				host.raise_interrupt(self, INT_INVALID_OPCODE, false, 0);
+				if !self.exec_x87(instr, mem) && !self.exec_simd(instr, mem) {
+					self.raise_trap(host, INT_INVALID_OPCODE, false, 0);
+				}
 			}
 		}
 
 		StepOutcome::Continue
+	}
+
+	#[inline]
+	fn raise_trap<H: BopHost>(&mut self, host: &mut H, vector: u32, has_param: bool, param: u32) {
+		self.leave_running(host);
+		host.raise_interrupt(self, vector, has_param, param);
+		self.enter_running(host);
 	}
 
 	fn exec_alu_rmw<M: Memory>(
@@ -1186,12 +1195,20 @@ impl CpuState {
 				self.regs[REG_ECX] = u32::from_le_bytes(*b"ntel");
 			}
 			1 => {
-				// Family 6, Model 1, Stepping 1 (Pentium Pro / i686): TSC, CX8,
-				// CMOV
-				self.regs[REG_EAX] = 0x0000_0611;
-				self.regs[REG_EBX] = 0;
+				// Family 6, Model 9, Stepping 5 (Pentium M / SSE2): FPU, TSC,
+				// CX8, CMOV, CLFSH, MMX, FXSR, SSE, SSE2
+				self.regs[REG_EAX] = 0x0000_0695;
+				self.regs[REG_EBX] = 0x0000_0800; // CLFLUSH line size = 64B (8 * 8)
 				self.regs[REG_ECX] = 0;
-				self.regs[REG_EDX] = (1 << 4) | (1 << 8) | (1 << 15);
+				self.regs[REG_EDX] = (1 << 0)
+					| (1 << 4)
+					| (1 << 8)
+					| (1 << 15)
+					| (1 << 19)
+					| (1 << 23)
+					| (1 << 24)
+					| (1 << 25)
+					| (1 << 26);
 			}
 			_ => {
 				self.regs[REG_EAX] = 0;

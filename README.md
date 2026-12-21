@@ -84,7 +84,7 @@ Gossamer firmware and loaders are retained from upstream. The newer Mac99 driver
 | `macpanel/` | Native NT 4.0 "Macintosh Properties" Control Panel applet (`macintosh.cpl`), `macinfo.sys`, and USB installer packager | Rust + C; see [macpanel/README.md](macpanel/README.md) |
 | `smb2/` | Native Rust SMB 2.0.2 - 3.1.1 user-mode client, GUI/tray manager, and CLI (`smb2mount.exe`) for `smb2fs.sys` | Rust (`+nt-ppc`); see [smb2/README.md](smb2/README.md) |
 | `wireguard/` | Native Rust WireGuard user-mode helper (`wghelper.exe`) and protocol crate (`wg-proto`) wrapping `firezone/sanstun` for `wgdrv.sys` | Rust (`+nt-ppc`); see [wireguard/README.md](wireguard/README.md) |
-| `wx86cpu/` | Clean-room Rust `wx86cpu.dll` x86-32 CPU plug-in for NT 4.0 PowerPC Wx86 (`iced-x86` decoder, i686 `CMOV`/atomics/SEH) | Rust (`+nt-ppc`); see [wx86cpu/README.md](wx86cpu/README.md) |
+| `wx86cpu/` | Clean-room Rust `wx86cpu.dll` x86-32 CPU plug-in for NT 4.0 PowerPC Wx86 (`iced-x86`, 80-bit `rustc_apfloat` x87, MMX/SSE/SSE2, safe-point threading, SEH) | Rust (`+nt-ppc`); see [wx86cpu/README.md](wx86cpu/README.md) |
 | `nt4/` | NT 4.0 PowerPC SDK/DDK/HAL/CRT headers, import libraries, and experimental Rust `std` support | See [nt4/README.md](nt4/README.md) and [nt4/rust-std/README.md](nt4/rust-std/README.md) |
 | `boot_files/`, `boot_files_unin/` | HFS boot volume templates (`boot.img`, `System`) for Gossamer and Mac99 | Assets |
 | `inc/` | Shared C headers used across firmware and NT drivers | C |
