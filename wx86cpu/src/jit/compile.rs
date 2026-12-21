@@ -25,7 +25,9 @@ use crate::{
 	nt4::BOP_UNSIMULATE,
 };
 use alloc::vec::Vec;
-use iced_x86::{Decoder, DecoderError, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKind, Register};
+use iced_x86::{
+	Decoder, DecoderError, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKind, Register,
+};
 
 const MAX_BLOCK_INSNS: usize = 64;
 
@@ -71,11 +73,7 @@ enum DecodedStep {
 
 /// Decodes and translates one x86 basic block at `entry_eip` into little-endian
 /// PowerPC machine code.
-pub fn compile_block<M: Memory>(
-	mem: &M,
-	entry_eip: u32,
-	helpers: JitHelpers,
-) -> CompileOutcome {
+pub fn compile_block<M: Memory>(mem: &M, entry_eip: u32, helpers: JitHelpers) -> CompileOutcome {
 	let entry_page = entry_eip & !0xFFF;
 	let mut steps: Vec<DecodedStep> = Vec::with_capacity(16);
 	let mut cur_eip = entry_eip;
@@ -203,8 +201,9 @@ pub fn compile_block<M: Memory>(
 			}
 			DecodedStep::Insn(ref insn) => {
 				// Lookahead fusion: `CMP/TEST` immediately followed by `Jcc`
-				// when flags after `Jcc` don't need materialization, or we still
-				// record lazy flags if needed while using CR0 for the branch.
+				// when flags after `Jcc` don't need materialization, or we
+				// still record lazy flags if needed while using CR0 for the
+				// branch.
 				if i + 1 < steps.len()
 					&& let DecodedStep::Insn(ref next_insn) = steps[i + 1]
 					&& let Some(cc) = jcc_code(next_insn.mnemonic())
@@ -212,8 +211,7 @@ pub fn compile_block<M: Memory>(
 						insn,
 						next_insn,
 						cc,
-						flags_needed[i + 1] != 0
-							|| (flags_needed[i] & !jcc_read_mask(cc)) != 0,
+						flags_needed[i + 1] != 0 || (flags_needed[i] & !jcc_read_mask(cc)) != 0,
 					) {
 					terminated = true;
 					break;
@@ -245,24 +243,38 @@ pub fn compile_block<M: Memory>(
 }
 
 fn is_supported(instr: &Instruction) -> bool {
-	if instr.has_lock_prefix() || instr.has_rep_prefix() || instr.has_repne_prefix() {
+	if instr.has_rep_prefix() || instr.has_repne_prefix() {
 		return false;
 	}
-	// Bail on unusual segment overrides (only flat DS/ES/SS/CS and FS are handled).
+	// Bail on unusual segment overrides (only flat DS/ES/SS/CS and FS are
+	// handled).
 	let seg = instr.memory_segment();
 	if !matches!(
 		seg,
-		Register::None
-			| Register::DS
-			| Register::SS
-			| Register::ES
-			| Register::CS
-			| Register::FS
+		Register::None | Register::DS | Register::SS | Register::ES | Register::CS | Register::FS
 	) {
 		return false;
 	}
 
 	let m = instr.mnemonic();
+	if instr.has_lock_prefix() {
+		return match m {
+			Mnemonic::Inc | Mnemonic::Dec | Mnemonic::Add | Mnemonic::Sub => {
+				instr.op0_kind() == OpKind::Memory && op_width(instr, 0) == Width::B32
+			}
+			Mnemonic::Xadd | Mnemonic::Cmpxchg => {
+				instr.op0_kind() == OpKind::Memory
+					&& instr.op1_kind() == OpKind::Register
+					&& op_width(instr, 0) == Width::B32
+			}
+			Mnemonic::Xchg => {
+				((instr.op0_kind() == OpKind::Memory && instr.op1_kind() == OpKind::Register)
+					|| (instr.op0_kind() == OpKind::Register && instr.op1_kind() == OpKind::Memory))
+					&& op_width(instr, 0) == Width::B32
+			}
+			_ => false,
+		};
+	}
 	match m {
 		Mnemonic::Nop
 		| Mnemonic::Pause
@@ -320,12 +332,19 @@ fn is_supported(instr: &Instruction) -> bool {
 		| Mnemonic::Loopne => true,
 
 		// Basic integer ops (reject segment-register MOVs).
-		Mnemonic::Mov => {
-			!is_seg_reg(instr.op0_register()) && !is_seg_reg(instr.op1_register())
-		}
+		Mnemonic::Mov => !is_seg_reg(instr.op0_register()) && !is_seg_reg(instr.op1_register()),
 		Mnemonic::Movzx | Mnemonic::Movsx => true,
 		Mnemonic::Xchg => {
-			instr.op0_kind() == OpKind::Register && instr.op1_kind() == OpKind::Register
+			(instr.op0_kind() == OpKind::Register && instr.op1_kind() == OpKind::Register)
+				|| (((instr.op0_kind() == OpKind::Memory && instr.op1_kind() == OpKind::Register)
+					|| (instr.op0_kind() == OpKind::Register
+						&& instr.op1_kind() == OpKind::Memory))
+					&& op_width(instr, 0) == Width::B32)
+		}
+		Mnemonic::Xadd | Mnemonic::Cmpxchg => {
+			instr.op0_kind() == OpKind::Memory
+				&& instr.op1_kind() == OpKind::Register
+				&& op_width(instr, 0) == Width::B32
 		}
 		Mnemonic::Add
 		| Mnemonic::Adc
@@ -352,7 +371,8 @@ fn is_supported(instr: &Instruction) -> bool {
 		Mnemonic::Mul => op_width(instr, 0) == Width::B32,
 
 		Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc => {
-			instr.op0_kind() == OpKind::Register && op_width(instr, 0) == Width::B32
+			op_width(instr, 0) == Width::B32
+				&& (instr.op0_kind() == OpKind::Register || instr.op0_kind() == OpKind::Memory)
 		}
 		Mnemonic::Bsf | Mnemonic::Bsr => op_width(instr, 0) == Width::B32,
 
@@ -376,7 +396,8 @@ fn is_supported(instr: &Instruction) -> bool {
 		Mnemonic::Push => {
 			instr.memory_size() != MemorySize::UInt16
 				&& !(instr.op0_kind() == OpKind::Register
-					&& (is_seg_reg(instr.op0_register()) || reg_width(instr.op0_register()) != Width::B32))
+					&& (is_seg_reg(instr.op0_register())
+						|| reg_width(instr.op0_register()) != Width::B32))
 		}
 		Mnemonic::Pop => {
 			instr.op0_kind() == OpKind::Register
@@ -393,7 +414,8 @@ fn is_supported(instr: &Instruction) -> bool {
 		}
 		Mnemonic::Ret => instr.op_count() == 0 || instr.op0_kind() == OpKind::Immediate16,
 
-		// Scalar SSE / SSE2 on hardware PPC FPU + 128-bit reg/mem moves & bitwise.
+		// Scalar SSE / SSE2 on hardware PPC FPU + 128-bit reg/mem moves &
+		// bitwise.
 		Mnemonic::Movss
 		| Mnemonic::Movsd
 		| Mnemonic::Addss
@@ -429,7 +451,8 @@ fn is_supported(instr: &Instruction) -> bool {
 		| Mnemonic::Pxor
 		| Mnemonic::Pand
 		| Mnemonic::Por => {
-			// Ensure MOVSD is SSE2 (2 operands), not string MOVSD (0 operands / mem-mem).
+			// Ensure MOVSD is SSE2 (2 operands), not string MOVSD (0 operands /
+			// mem-mem).
 			if m == Mnemonic::Movsd {
 				instr.op_count() == 2
 					&& (is_xmm(instr.op0_register()) || is_xmm(instr.op1_register()))
@@ -519,7 +542,8 @@ fn may_fault(instr: &Instruction) -> bool {
 	false
 }
 
-/// Returns `(read_flags, written_flags)` over `ARITH_MASK` (`CF|PF|AF|ZF|SF|OF`).
+/// Returns `(read_flags, written_flags)` over `ARITH_MASK`
+/// (`CF|PF|AF|ZF|SF|OF`).
 fn flag_usage(instr: &Instruction) -> (u32, u32) {
 	let m = instr.mnemonic();
 	match m {
@@ -531,6 +555,8 @@ fn flag_usage(instr: &Instruction) -> (u32, u32) {
 		| Mnemonic::Or
 		| Mnemonic::Xor
 		| Mnemonic::Test
+		| Mnemonic::Xadd
+		| Mnemonic::Cmpxchg
 		| Mnemonic::Ucomiss
 		| Mnemonic::Comiss
 		| Mnemonic::Ucomisd
@@ -538,7 +564,8 @@ fn flag_usage(instr: &Instruction) -> (u32, u32) {
 		Mnemonic::Adc | Mnemonic::Sbb => (CF, ARITH_MASK),
 		Mnemonic::Inc | Mnemonic::Dec => (0, ARITH_MASK & !CF),
 		Mnemonic::Shl | Mnemonic::Sal | Mnemonic::Shr | Mnemonic::Sar => {
-			// Variable shift by CL may have count == 0 (leaves flags untouched).
+			// Variable shift by CL may have count == 0 (leaves flags
+			// untouched).
 			if instr.op1_kind() == OpKind::Register {
 				(ARITH_MASK, CF | OF | SF | ZF | PF)
 			} else if (instr.immediate8() & 0x1F) == 0 {
@@ -566,7 +593,10 @@ fn flag_usage(instr: &Instruction) -> (u32, u32) {
 		Mnemonic::Popfd => (0, ARITH_MASK),
 		Mnemonic::Loope | Mnemonic::Loopne => (ZF, 0),
 		_ => {
-			if let Some(cc) = jcc_code(m).or_else(|| setcc_code(m)).or_else(|| cmovcc_code(m)) {
+			if let Some(cc) = jcc_code(m)
+				.or_else(|| setcc_code(m))
+				.or_else(|| cmovcc_code(m))
+			{
 				(jcc_read_mask(cc), 0)
 			} else {
 				(0, 0)
@@ -683,7 +713,10 @@ fn reg_base_idx(reg: Register) -> Option<usize> {
 }
 
 fn is_high_byte(reg: Register) -> bool {
-	matches!(reg, Register::AH | Register::CH | Register::DH | Register::BH)
+	matches!(
+		reg,
+		Register::AH | Register::CH | Register::DH | Register::BH
+	)
 }
 
 fn jcc_code(m: Mnemonic) -> Option<u8> {
@@ -769,7 +802,8 @@ impl BlockCompiler {
 		});
 	}
 
-	/// Materializes deferred lazy flags into `R_EFLAGS` if they might be pending.
+	/// Materializes deferred lazy flags into `R_EFLAGS` if they might be
+	/// pending.
 	fn materialize_flags_if_needed(&mut self) {
 		match self.lazy {
 			LazyState::Clean => return,
@@ -847,7 +881,8 @@ impl BlockCompiler {
 		debug_assert_eq!(self.em.len() - insn_offset, CHAIN_SLOT_INSNS);
 	}
 
-	/// Emits fast direct-mapped dispatch-table lookup for target EIP in `target_reg`.
+	/// Emits fast direct-mapped dispatch-table lookup for target EIP in
+	/// `target_reg`.
 	fn emit_indirect_dispatch(&mut self, target_reg: u8) {
 		self.em.mr(R_S0, target_reg);
 		self.em.addic_dot(R_BUDGET, R_BUDGET, -1);
@@ -966,7 +1001,8 @@ impl BlockCompiler {
 		}
 	}
 
-	/// Computes linear address (including `FS:` base when overridden) into `dst`.
+	/// Computes linear address (including `FS:` base when overridden) into
+	/// `dst`.
 	fn emit_linear_addr(&mut self, instr: &Instruction, dst: u8, tmp: u8) {
 		self.emit_effective_addr(instr, dst, tmp);
 		if instr.memory_segment() == Register::FS {
@@ -974,10 +1010,11 @@ impl BlockCompiler {
 		}
 	}
 
-	// PowerPC little-endian mode (MSR_LE=1) cannot execute unaligned lwz/lhz/stw/sth
-	// natively: real G4 hardware traps into NT4's slow KiEmulateReference handler, and
-	// QEMU's LE address-munge corrupts unaligned words crossing an 8-byte boundary.
-	// Fast-path naturally aligned accesses and assemble unaligned ones byte-by-byte.
+	// PowerPC little-endian mode (MSR_LE=1) cannot execute unaligned
+	// lwz/lhz/stw/sth natively: real G4 hardware traps into NT4's slow
+	// KiEmulateReference handler, and QEMU's LE address-munge corrupts
+	// unaligned words crossing an 8-byte boundary. Fast-path naturally aligned
+	// accesses and assemble unaligned ones byte-by-byte.
 	fn emit_load_mem(&mut self, x86_eip: u32, addr_reg: u8, w: Width, dst: u8) {
 		match w {
 			Width::B8 => {
@@ -1114,8 +1151,8 @@ impl BlockCompiler {
 		}
 	}
 
-	/// Evaluates x86 condition code `cc` (`0..=15`) from materialized `R_EFLAGS`
-	/// and emits a branch taken when the condition is **true**.
+	/// Evaluates x86 condition code `cc` (`0..=15`) from materialized
+	/// `R_EFLAGS` and emits a branch taken when the condition is **true**.
 	fn emit_branch_cc_true(&mut self, cc: u8) -> BranchFixup {
 		self.materialize_flags_if_needed();
 		match cc & 0xF {
@@ -1170,7 +1207,8 @@ impl BlockCompiler {
 				self.em.beq_placeholder()
 			}
 			0xC | 0xD => {
-				// SF != OF (0xC) or SF == OF (0xD). Align OF (bit 11) onto SF (bit 7): >> 4.
+				// SF != OF (0xC) or SF == OF (0xD). Align OF (bit 11) onto SF
+				// (bit 7): >> 4.
 				self.em.srwi(R_S5, R_EFLAGS, 4);
 				self.em.xor(R_S5, R_S5, R_EFLAGS);
 				self.em.andi_dot(R_S5, R_S5, SF as u16);
@@ -1248,14 +1286,15 @@ impl BlockCompiler {
 				true
 			}
 			Mnemonic::Test => {
-				// TEST clears OF and CF, so signed comparisons simplify to CR0 against 0.
+				// TEST clears OF and CF, so signed comparisons simplify to CR0
+				// against 0.
 				let (bo, bi) = match cc {
-					0x4 => (BO_TRUE, CR0_EQ),  // JE  (== 0)
-					0x5 => (BO_FALSE, CR0_EQ), // JNE (!= 0)
-					0x8 | 0xC => (BO_TRUE, CR0_LT),   // JS / JL  (< 0)
-					0x9 | 0xD => (BO_FALSE, CR0_LT),  // JNS / JGE (>= 0)
-					0xE => (BO_FALSE, CR0_GT), // JLE (<= 0)
-					0xF => (BO_TRUE, CR0_GT),  // JG  (> 0)
+					0x4 => (BO_TRUE, CR0_EQ),        // JE  (== 0)
+					0x5 => (BO_FALSE, CR0_EQ),       // JNE (!= 0)
+					0x8 | 0xC => (BO_TRUE, CR0_LT),  // JS / JL  (< 0)
+					0x9 | 0xD => (BO_FALSE, CR0_LT), // JNS / JGE (>= 0)
+					0xE => (BO_FALSE, CR0_GT),       // JLE (<= 0)
+					0xF => (BO_TRUE, CR0_GT),        // JG  (> 0)
 					_ => return false,
 				};
 				self.emit_read_op(first, 0, R_S0, R_S4);
@@ -1274,12 +1313,138 @@ impl BlockCompiler {
 		}
 	}
 
+	fn emit_atomic32(&mut self, instr: &Instruction, need_flags: u32) {
+		let m = instr.mnemonic();
+		let ip = instr.ip32();
+		if need_flags != 0 && matches!(m, Mnemonic::Inc | Mnemonic::Dec) {
+			self.materialize_flags_if_needed();
+		}
+		self.emit_linear_addr(instr, R_S7, R_S6);
+		// Hardware `lwarx`/`stwcx.` requires 4-byte alignment; fall back to
+		// Tier 0 if an unaligned atomic ever occurs.
+		self.em.andi_dot(R_S3, R_S7, 3);
+		let aligned = self.em.beq_placeholder();
+		self.emit_exit(ip, EXIT_INTERPRET, 0);
+		self.em.patch_here(aligned);
+
+		let xchg_reg = if m == Mnemonic::Xchg {
+			if instr.op0_kind() == OpKind::Register {
+				instr.op0_register()
+			} else {
+				instr.op1_register()
+			}
+		} else {
+			Register::None
+		};
+		match m {
+			Mnemonic::Add | Mnemonic::Sub | Mnemonic::Xadd | Mnemonic::Cmpxchg => {
+				self.emit_read_op(instr, 1, R_S1, R_S5);
+			}
+			Mnemonic::Xchg => {
+				self.emit_read_reg(xchg_reg, R_S1);
+			}
+			_ => {}
+		}
+		if m == Mnemonic::Cmpxchg {
+			self.em.mr(R_S3, R_EAX);
+		}
+
+		self.em.sync();
+		let retry = self.em.len();
+		self.faults.push(FaultEntry {
+			ppc_pc: self.em.byte_offset(),
+			x86_eip: ip,
+		});
+		self.em.lwarx(R_S0, 0, R_S7);
+		match m {
+			Mnemonic::Inc => {
+				self.em.addi(R_S2, R_S0, 1);
+				self.em.stwcx_dot(R_S2, 0, R_S7);
+				self.em.bc_to(BO_FALSE, CR0_EQ, retry);
+				self.em.isync();
+				if need_flags != 0 {
+					self.em.li(R_S1, 1);
+					self.set_lazy(LAZY_INC32, R_S0, R_S1, R_S2);
+				}
+			}
+			Mnemonic::Dec => {
+				self.em.addi(R_S2, R_S0, -1);
+				self.em.stwcx_dot(R_S2, 0, R_S7);
+				self.em.bc_to(BO_FALSE, CR0_EQ, retry);
+				self.em.isync();
+				if need_flags != 0 {
+					self.em.li(R_S1, 1);
+					self.set_lazy(LAZY_DEC32, R_S0, R_S1, R_S2);
+				}
+			}
+			Mnemonic::Add => {
+				self.em.add(R_S2, R_S0, R_S1);
+				self.em.stwcx_dot(R_S2, 0, R_S7);
+				self.em.bc_to(BO_FALSE, CR0_EQ, retry);
+				self.em.isync();
+				if need_flags != 0 {
+					self.set_lazy(LAZY_ADD32, R_S0, R_S1, R_S2);
+				}
+			}
+			Mnemonic::Sub => {
+				self.em.sub(R_S2, R_S0, R_S1);
+				self.em.stwcx_dot(R_S2, 0, R_S7);
+				self.em.bc_to(BO_FALSE, CR0_EQ, retry);
+				self.em.isync();
+				if need_flags != 0 {
+					self.set_lazy(LAZY_SUB32, R_S0, R_S1, R_S2);
+				}
+			}
+			Mnemonic::Xadd => {
+				self.em.add(R_S2, R_S0, R_S1);
+				self.em.stwcx_dot(R_S2, 0, R_S7);
+				self.em.bc_to(BO_FALSE, CR0_EQ, retry);
+				self.em.isync();
+				self.emit_write_reg(instr.op1_register(), R_S0);
+				if need_flags != 0 {
+					self.set_lazy(LAZY_ADD32, R_S0, R_S1, R_S2);
+				}
+			}
+			Mnemonic::Xchg => {
+				self.em.stwcx_dot(R_S1, 0, R_S7);
+				self.em.bc_to(BO_FALSE, CR0_EQ, retry);
+				self.em.isync();
+				self.emit_write_reg(xchg_reg, R_S0);
+			}
+			Mnemonic::Cmpxchg => {
+				self.em.cmpw(R_S0, R_S3);
+				let mismatch = self.em.bne_placeholder();
+				self.em.stwcx_dot(R_S1, 0, R_S7);
+				self.em.bc_to(BO_FALSE, CR0_EQ, retry);
+				self.em.isync();
+				let done = self.em.b_placeholder();
+				self.em.patch_here(mismatch);
+				self.em.mr(R_EAX, R_S0);
+				self.em.patch_here(done);
+				if need_flags != 0 {
+					self.em.sub(R_S2, R_S3, R_S0);
+					self.set_lazy(LAZY_SUB32, R_S3, R_S0, R_S2);
+				}
+			}
+			_ => unreachable!(),
+		}
+	}
+
 	/// Emits PPC instructions for a single supported x86 instruction.
 	/// Returns `true` if the instruction terminated the basic block.
 	fn emit_insn(&mut self, instr: &Instruction, need_flags: u32) -> bool {
 		let m = instr.mnemonic();
 		let ip = instr.ip32();
 		let next_eip = instr.next_ip32();
+
+		if instr.has_lock_prefix()
+			|| matches!(m, Mnemonic::Xadd | Mnemonic::Cmpxchg)
+			|| (m == Mnemonic::Xchg
+				&& (instr.op0_kind() == OpKind::Memory || instr.op1_kind() == OpKind::Memory))
+		{
+			self.emit_atomic32(instr, need_flags);
+			return false;
+		}
 
 		match m {
 			Mnemonic::Nop | Mnemonic::Pause => false,
@@ -1418,7 +1583,8 @@ impl BlockCompiler {
 				let is_dec = m == Mnemonic::Dec;
 				let w = op_width(instr, 0);
 				if need_flags != 0 {
-					// Preserve CF from any pending lazy op before overwriting R_LAZY_*.
+					// Preserve CF from any pending lazy op before overwriting
+					// R_LAZY_*.
 					self.materialize_flags_if_needed();
 				}
 				let is_mem = instr.op0_kind() == OpKind::Memory;
@@ -1549,16 +1715,13 @@ impl BlockCompiler {
 			Mnemonic::Shl | Mnemonic::Sal | Mnemonic::Shr | Mnemonic::Sar => {
 				let w = op_width(instr, 0);
 				let is_var = instr.op1_kind() == OpKind::Register;
-				let imm_cnt = if is_var {
-					0
-				} else {
-					instr.immediate8() & 0x1F
-				};
+				let imm_cnt = if is_var { 0 } else { instr.immediate8() & 0x1F };
 				if !is_var && imm_cnt == 0 {
 					return false;
 				}
 				if need_flags != 0 {
-					// Shifts preserve AF (and preserve everything when CL & 31 == 0).
+					// Shifts preserve AF (and preserve everything when CL & 31
+					// == 0).
 					self.materialize_flags_if_needed();
 				}
 				let is_mem = instr.op0_kind() == OpKind::Memory;
@@ -1626,11 +1789,7 @@ impl BlockCompiler {
 			}
 			Mnemonic::Rol | Mnemonic::Ror => {
 				let is_var = instr.op1_kind() == OpKind::Register;
-				let imm_cnt = if is_var {
-					0
-				} else {
-					instr.immediate8() & 0x1F
-				};
+				let imm_cnt = if is_var { 0 } else { instr.immediate8() & 0x1F };
 				if !is_var && imm_cnt == 0 {
 					return false;
 				}
@@ -1725,7 +1884,11 @@ impl BlockCompiler {
 						self.em.patch_here(no_ovf);
 					}
 				} else {
-					let (a_idx, b_idx) = if instr.op_count() == 2 { (0, 1) } else { (1, 2) };
+					let (a_idx, b_idx) = if instr.op_count() == 2 {
+						(0, 1)
+					} else {
+						(1, 2)
+					};
 					self.emit_read_op(instr, a_idx, R_S0, R_S4);
 					self.emit_read_op(instr, b_idx, R_S1, R_S5);
 					self.em.mullw(R_S2, R_S0, R_S1);
@@ -1751,21 +1914,49 @@ impl BlockCompiler {
 				if need_flags != 0 {
 					self.materialize_flags_if_needed();
 				}
-				let dst = x86_gpr(reg_base_idx(instr.op0_register()).unwrap_or(0));
-				self.emit_read_op(instr, 1, R_S0, R_S4);
-				self.em.andi_dot(R_S0, R_S0, 31);
-				if need_flags != 0 {
-					self.em.srw(R_S1, dst, R_S0);
-					self.em.rlwimi(R_EFLAGS, R_S1, 0, 31, 31);
-				}
-				if m != Mnemonic::Bt {
-					self.em.li(R_S2, 1);
-					self.em.slw(R_S2, R_S2, R_S0);
-					match m {
-						Mnemonic::Bts => self.em.or(dst, dst, R_S2),
-						Mnemonic::Btr => self.em.andc(dst, dst, R_S2),
-						Mnemonic::Btc => self.em.xor(dst, dst, R_S2),
-						_ => unreachable!(),
+				if instr.op0_kind() == OpKind::Memory {
+					self.emit_linear_addr(instr, R_S7, R_S6);
+					self.emit_read_op(instr, 1, R_S0, R_S4);
+					if instr.op1_kind() == OpKind::Register {
+						// Memory bit offset adds `((bit_idx as i32) >> 5) * 4`.
+						self.em.srawi(R_S3, R_S0, 5);
+						self.em.slwi(R_S3, R_S3, 2);
+						self.em.add(R_S7, R_S7, R_S3);
+					}
+					self.em.andi_dot(R_S0, R_S0, 31);
+					self.emit_load_mem(ip, R_S7, Width::B32, R_S1);
+					if need_flags != 0 {
+						self.em.srw(R_S2, R_S1, R_S0);
+						self.em.rlwimi(R_EFLAGS, R_S2, 0, 31, 31);
+					}
+					if m != Mnemonic::Bt {
+						self.em.li(R_S2, 1);
+						self.em.slw(R_S2, R_S2, R_S0);
+						match m {
+							Mnemonic::Bts => self.em.or(R_S1, R_S1, R_S2),
+							Mnemonic::Btr => self.em.andc(R_S1, R_S1, R_S2),
+							Mnemonic::Btc => self.em.xor(R_S1, R_S1, R_S2),
+							_ => unreachable!(),
+						}
+						self.emit_store_mem(ip, R_S7, Width::B32, R_S1);
+					}
+				} else {
+					let dst = x86_gpr(reg_base_idx(instr.op0_register()).unwrap_or(0));
+					self.emit_read_op(instr, 1, R_S0, R_S4);
+					self.em.andi_dot(R_S0, R_S0, 31);
+					if need_flags != 0 {
+						self.em.srw(R_S1, dst, R_S0);
+						self.em.rlwimi(R_EFLAGS, R_S1, 0, 31, 31);
+					}
+					if m != Mnemonic::Bt {
+						self.em.li(R_S2, 1);
+						self.em.slw(R_S2, R_S2, R_S0);
+						match m {
+							Mnemonic::Bts => self.em.or(dst, dst, R_S2),
+							Mnemonic::Btr => self.em.andc(dst, dst, R_S2),
+							Mnemonic::Btc => self.em.xor(dst, dst, R_S2),
+							_ => unreachable!(),
+						}
 					}
 				}
 				false
@@ -1781,7 +1972,8 @@ impl BlockCompiler {
 					self.em.cntlzw(R_S1, R_S0);
 					self.em.subfic(R_S1, R_S1, 31);
 				} else {
-					// Isolate lowest set bit: `lsb = x & -x`, then `31 - cntlzw(lsb)`.
+					// Isolate lowest set bit: `lsb = x & -x`, then `31 -
+					// cntlzw(lsb)`.
 					self.em.neg(R_S1, R_S0);
 					self.em.and(R_S1, R_S0, R_S1);
 					self.em.cntlzw(R_S1, R_S1);
@@ -1885,7 +2077,8 @@ impl BlockCompiler {
 				self.em.ori(R_EFLAGS, R_EFLAGS, RESERVED1 as u16);
 				self.em.li(R_LAZY_OP, LAZY_NONE as i16);
 				self.lazy = LazyState::Clean;
-				// Exit to dispatcher so TF (single-step) takes effect immediately.
+				// Exit to dispatcher so TF (single-step) takes effect
+				// immediately.
 				self.emit_exit(next_eip, EXIT_DISPATCH, 0);
 				true
 			}
@@ -1901,9 +2094,10 @@ impl BlockCompiler {
 				false
 			}
 			Mnemonic::Popad => {
-				// Load into scratch regs first? Order EDI..EAX (skip ESP at +12).
-				// Checking the top and bottom addresses first isn't needed if we load
-				// into scratch regs or commit only after all 7 loads succeed.
+				// Load into scratch regs first? Order EDI..EAX (skip ESP at
+				// +12). Checking the top and bottom addresses first isn't
+				// needed if we load into scratch regs or commit only after all
+				// 7 loads succeed.
 				let offs = [
 					(0i16, R_S0),
 					(4, R_S1),
@@ -1951,7 +2145,8 @@ impl BlockCompiler {
 				// Materialize lazy flags BEFORE reading op1 into R_S0 so the
 				// helper call cannot clobber R_S0.
 				self.materialize_flags_if_needed();
-				// x86 CMOVcc always reads its memory operand (can fault even if false).
+				// x86 CMOVcc always reads its memory operand (can fault even if
+				// false).
 				self.emit_read_op(instr, 1, R_S0, R_S4);
 				let is_true = self.emit_branch_cc_true(cc);
 				let done = self.em.b_placeholder();
@@ -2025,7 +2220,8 @@ impl BlockCompiler {
 					self.em.mr(R_ESP, R_S1);
 					self.emit_chain_exit(instr.near_branch32());
 				} else {
-					// Read target BEFORE modifying ESP in case target is [esp+...] or faults.
+					// Read target BEFORE modifying ESP in case target is
+					// [esp+...] or faults.
 					self.emit_read_op(instr, 0, R_S7, R_S4);
 					self.em.li32(R_S0, next_eip);
 					self.em.addi(R_S1, R_ESP, -4);
@@ -2047,7 +2243,8 @@ impl BlockCompiler {
 				true
 			}
 
-			// --- Scalar SSE / SSE2 on PPC hardware FPU + 128-bit moves/bitwise ---
+			// --- Scalar SSE / SSE2 on PPC hardware FPU + 128-bit moves/bitwise
+			// ---
 			Mnemonic::Movss => {
 				if instr.op0_kind() == OpKind::Memory {
 					self.emit_linear_addr(instr, R_S7, R_S4);
@@ -2219,8 +2416,8 @@ impl BlockCompiler {
 					}
 				} else if instr.op1_kind() == OpKind::Memory {
 					self.emit_linear_addr(instr, R_S7, R_S4);
-					// Load all 4 lanes before writing cpu.xmm so a mid-load fault
-					// leaves the destination register unmodified.
+					// Load all 4 lanes before writing cpu.xmm so a mid-load
+					// fault leaves the destination register unmodified.
 					let regs = [R_S0, R_S1, R_S2, R_S3];
 					for (lane, &r) in regs.iter().enumerate() {
 						if lane == 0 {
@@ -2367,7 +2564,8 @@ impl BlockCompiler {
 	fn emit_load_f64_op(&mut self, instr: &Instruction, idx: u32, fpr: u8) {
 		if instr.op_kind(idx) == OpKind::Memory {
 			// Load as two 32-bit words into the 8-byte-aligned scratch slot so
-			// 4-byte-aligned x86 stack doubles never trigger PPC alignment traps.
+			// 4-byte-aligned x86 stack doubles never trigger PPC alignment
+			// traps.
 			self.emit_linear_addr(instr, R_S7, R_S4);
 			self.emit_load_mem(instr.ip32(), R_S7, Width::B32, R_S0);
 			self.em.addi(R_S6, R_S7, 4);

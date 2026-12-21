@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![cfg_attr(all(target_arch = "powerpc", target_os = "windows"), no_std)]
 
+pub mod aot;
 pub mod cpu;
 pub mod jit;
 pub mod nt4;

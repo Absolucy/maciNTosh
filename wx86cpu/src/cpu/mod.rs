@@ -9,6 +9,7 @@ pub mod simd;
 mod tests;
 
 use crate::{
+	aot::{AOT_CACHE_LEN, AotCacheSlot},
 	cpu::{
 		alu::Width,
 		flags::{INITIAL_EFLAGS, RESERVED1, TF, USER_WRITABLE_MASK},
@@ -134,20 +135,23 @@ pub enum StepOutcome {
 
 #[repr(C)]
 pub struct CpuState {
+	// Fixed cross-architecture ABI prefix shared with LLVM-compiled `.aot.dll`
+	// modules (identical byte offsets on 64-bit Linux hosts and 32-bit NT4
+	// PPC).
 	pub regs: [u32; 8],
 	pub eip: u32,
 	pub eflags: u32,
+	pub fs_base: u32,
+	pub mxcsr: u32,
+	pub xmm: [u128; 8],
 	pub cs: u16,
 	pub ds: u16,
 	pub es: u16,
 	pub fs: u16,
 	pub gs: u16,
 	pub ss: u16,
-	pub fs_base: u32,
 	pub dr: [u32; 6], // dr0..dr3, dr6, dr7
 	pub fpu: FpuState,
-	pub xmm: [u128; 8],
-	pub mxcsr: u32,
 	pub tsc: u64,
 	pub jit_scratch_f64: u64,
 	pub jit_in_code: AtomicU32,
@@ -156,6 +160,8 @@ pub struct CpuState {
 	pub sync_lock: AtomicU32,
 	pub parked_event: *mut c_void,
 	pub resume_event: *mut c_void,
+	pub aot_cache_gen: u32,
+	pub aot_cache: [AotCacheSlot; AOT_CACHE_LEN],
 }
 
 impl CpuState {
@@ -184,6 +190,8 @@ impl CpuState {
 			sync_lock: AtomicU32::new(0),
 			parked_event: null_mut(),
 			resume_event: null_mut(),
+			aot_cache_gen: 0,
+			aot_cache: [AotCacheSlot::EMPTY; AOT_CACHE_LEN],
 		}
 	}
 

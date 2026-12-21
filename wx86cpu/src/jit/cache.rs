@@ -70,12 +70,7 @@ impl MrswLock {
 			}
 			if self
 				.state
-				.compare_exchange_weak(
-					cur,
-					cur | WRITER_BIT,
-					Ordering::Acquire,
-					Ordering::Relaxed,
-				)
+				.compare_exchange_weak(cur, cur | WRITER_BIT, Ordering::Acquire, Ordering::Relaxed)
 				.is_ok()
 			{
 				break;
@@ -214,8 +209,10 @@ impl JitCache {
 		// In PowerPC swizzled little-endian mode (MSR[LE]=1), 32-bit stores XOR
 		// their physical address by 4. Clearing the old span in 8-byte pairs
 		// ensures both halves of every pair are written so QEMU's TCG dirty
-		// tracking cannot leave stale 1-instruction blocks behind across a flush.
-		let clear_words = (self.code_len_words + (self.code_len_words & 1)).min(self.code_cap_words);
+		// tracking cannot leave stale 1-instruction blocks behind across a
+		// flush.
+		let clear_words =
+			(self.code_len_words + (self.code_len_words & 1)).min(self.code_cap_words);
 		for i in 0..clear_words {
 			unsafe {
 				self.code_base.add(i).write_volatile(0x6000_0000);
@@ -254,7 +251,8 @@ impl JitCache {
 	}
 
 	/// Copies a freshly compiled block into the executable code buffer, assigns
-	/// chain slot IDs, updates the lookup + dispatch tables, and flushes icache.
+	/// chain slot IDs, updates the lookup + dispatch tables, and flushes
+	/// icache.
 	pub fn install_block(
 		&mut self,
 		buf: CompiledBlockBuf,
@@ -267,8 +265,7 @@ impl JitCache {
 		if let Some(existing) = self.lookup(buf.entry_eip) {
 			return Some(existing);
 		}
-		if self.code_len_words + padded_len > self.code_cap_words
-			|| self.blocks.len() >= MAX_BLOCKS
+		if self.code_len_words + padded_len > self.code_cap_words || self.blocks.len() >= MAX_BLOCKS
 		{
 			self.flush_all();
 		}
@@ -282,7 +279,8 @@ impl JitCache {
 			dst[buf.code.len()] = 0x6000_0000;
 		}
 
-		// Assign chain slot indices and patch `lis`/`ori r5, slot_idx` in place.
+		// Assign chain slot indices and patch `lis`/`ori r5, slot_idx` in
+		// place.
 		for desc in buf.chain_slots {
 			let slot_idx = self.chain_slots.len() as u32;
 			let id_pos = desc.insn_offset + CHAIN_SLOT_ID_INSN;
@@ -366,12 +364,10 @@ impl JitCache {
 		// +1: ble +8 (skip over `b target_ppc` to budget exit at +3)
 		words[1] = PpcEmitter::encode_bc(BO_FALSE, CR0_GT, 8);
 		// +0: addic. r29, r29, -1
-		words[0] = (13 << 26)
-			| (u32::from(R_BUDGET) << 21)
-			| (u32::from(R_BUDGET) << 16)
-			| 0xFFFF;
+		words[0] = (13 << 26) | (u32::from(R_BUDGET) << 21) | (u32::from(R_BUDGET) << 16) | 0xFFFF;
 		// Touch both words of every touched 8-byte swizzle pair (MSR[LE]=1 XORs
-		// physical word addresses by 4) so QEMU invalidates every modified slot.
+		// physical word addresses by 4) so QEMU invalidates every modified
+		// slot.
 		let pair_start = word_idx & !1;
 		let pair_end = (word_idx + 6 + ((word_idx + 6) & 1)).min(self.code_len_words);
 		for i in pair_start..pair_end {

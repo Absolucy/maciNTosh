@@ -4,6 +4,8 @@
 pub mod exports;
 #[cfg(all(target_arch = "powerpc", target_os = "windows"))]
 pub mod imports;
+#[cfg(all(target_arch = "powerpc", target_os = "windows", feature = "profile"))]
+pub mod profile;
 
 use core::ffi::c_void;
 

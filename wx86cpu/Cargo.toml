@@ -7,6 +7,13 @@ license = "GPL-2.0-only"
 [lib]
 crate-type = ["lib"]
 
+[[bin]]
+name = "wx86-aot"
+path = "src/bin/wx86_aot.rs"
+
+[features]
+profile = []
+
 [dependencies]
 iced-x86 = { version = "1.22", default-features = false, features = [
 	"no_std",
@@ -17,7 +24,12 @@ iced-x86 = { version = "1.22", default-features = false, features = [
 	"no_d3now",
 ] }
 libm = { version = "0.2", default-features = false }
+pelite = { version = "0.10", default-features = false }
 rustc_apfloat = "0.2"
+
+[target.'cfg(not(all(target_arch = "powerpc", target_os = "windows")))'.dependencies]
+clap = { version = "4", features = ["derive", "env"] }
+color-eyre = "0.6"
 
 [profile.release]
 opt-level = 2

@@ -12,7 +12,21 @@ pub const HEAP_ZERO_MEMORY: u32 = 0x0000_0008;
 pub const WAIT_OBJECT_0: u32 = 0x0000_0000;
 pub const MEM_COMMIT: u32 = 0x0000_1000;
 pub const MEM_RESERVE: u32 = 0x0000_2000;
+pub const MEM_IMAGE: u32 = 0x0100_0000;
 pub const PAGE_EXECUTE_READWRITE: u32 = 0x0000_0040;
+pub const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MemoryBasicInformation {
+	pub base_address: *mut c_void,
+	pub allocation_base: *mut c_void,
+	pub allocation_protect: u32,
+	pub region_size: usize,
+	pub state: u32,
+	pub protect: u32,
+	pub mem_type: u32,
+}
 
 unsafe extern "C" {
 	pub fn Wx86DispatchBop(bop: *const BopInstr);
@@ -30,6 +44,16 @@ unsafe extern "C" {
 		alloc_type: u32,
 		protect: u32,
 	) -> *mut c_void;
+	pub fn VirtualQuery(
+		address: *const c_void,
+		buffer: *mut MemoryBasicInformation,
+		length: usize,
+	) -> usize;
+	pub fn GetModuleFileNameA(module: *mut c_void, filename: *mut u8, size: u32) -> u32;
+	pub fn GetFileAttributesA(filename: *const u8) -> u32;
+	pub fn LoadLibraryA(filename: *const u8) -> *mut c_void;
+	pub fn GetProcAddress(module: *mut c_void, proc_name: *const u8) -> *const c_void;
+	pub fn FreeLibrary(module: *mut c_void) -> i32;
 	pub fn CreateEventA(
 		sec_attr: *mut c_void,
 		manual_reset: i32,
@@ -43,6 +67,28 @@ unsafe extern "C" {
 	pub fn Sleep(millis: u32);
 	pub fn SuspendThread(thread: *mut c_void) -> u32;
 	pub fn TerminateThread(thread: *mut c_void, exit_code: u32) -> i32;
+	#[cfg(feature = "profile")]
+	pub fn CreateFileA(
+		name: *const u8,
+		access: u32,
+		share: u32,
+		sec: *mut c_void,
+		disp: u32,
+		flags: u32,
+		tmpl: *mut c_void,
+	) -> *mut c_void;
+	#[cfg(feature = "profile")]
+	pub fn WriteFile(
+		file: *mut c_void,
+		buf: *const u8,
+		len: u32,
+		written: *mut u32,
+		overlapped: *mut c_void,
+	) -> i32;
+	#[cfg(feature = "profile")]
+	pub fn GetTickCount() -> u32;
+	#[cfg(feature = "profile")]
+	pub fn GetCurrentProcessId() -> u32;
 }
 
 /// Process-heap allocator so `iced-x86`'s lazy decode tables work under

@@ -84,7 +84,7 @@ Gossamer firmware and loaders are retained from upstream. The newer Mac99 driver
 | `macpanel/` | Native NT 4.0 "Macintosh Properties" Control Panel applet (`macintosh.cpl`), `macinfo.sys`, and USB installer packager | Rust + C; see [macpanel/README.md](macpanel/README.md) |
 | `smb2/` | Native Rust SMB 2.0.2 - 3.1.1 user-mode client, GUI/tray manager, and CLI (`smb2mount.exe`) for `smb2fs.sys` | Rust (`+nt-ppc`); see [smb2/README.md](smb2/README.md) |
 | `wireguard/` | Native Rust WireGuard user-mode helper (`wghelper.exe`) and protocol crate (`wg-proto`) wrapping `firezone/sanstun` for `wgdrv.sys` | Rust (`+nt-ppc`); see [wireguard/README.md](wireguard/README.md) |
-| `wx86cpu/` | Clean-room Rust `wx86cpu.dll` x86-32 CPU plug-in for NT 4.0 PowerPC Wx86 (PPCLE runtime JIT, `iced-x86`, 80-bit `rustc_apfloat` x87, MMX/SSE/SSE2, safe-point threading, SEH) | Rust (`+nt-ppc`); see [wx86cpu/README.md](wx86cpu/README.md) |
+| `wx86cpu/` | Clean-room Rust `wx86cpu.dll` x86-32 CPU plug-in and offline LLVM `wx86-aot` compiler for NT 4.0 PowerPC Wx86 (3-tier LLVM AOT + PPCLE runtime JIT + interpreter, `iced-x86`, 80-bit `rustc_apfloat` x87, MMX/SSE/SSE2, safe-point threading, SEH) | Rust (`+nt-ppc`); see [wx86cpu/README.md](wx86cpu/README.md) |
 | `nt4/` | NT 4.0 PowerPC SDK/DDK/HAL/CRT headers, import libraries, and experimental Rust `std` support | See [nt4/README.md](nt4/README.md) and [nt4/rust-std/README.md](nt4/rust-std/README.md) |
 | `boot_files/`, `boot_files_unin/` | HFS boot volume templates (`boot.img`, `System`) for Gossamer and Mac99 | Assets |
 | `inc/` | Shared C headers used across firmware and NT drivers | C |
@@ -200,7 +200,7 @@ This builds `atapimio.sys`, `smb2fs.sys`, and `hello-drv` under `crates/target/p
 - **Macintosh Properties (`macpanel/`):** `make -C macpanel` builds `macintosh.cpl` and `macinfo.sys`; `make -C macpanel kit` packages `macpanel/build/Macintosh-NT4-PPC.zip`. See [macpanel/README.md](macpanel/README.md).
 - **SMB 2/3 client (`smb2/`):** `make -C smb2/smb2mount dist` builds `smb2mount.exe` and `smb2fs.sys` into `smb2/dist/`. Run `cd smb2 && cargo nextest run` for unit and Samba integration tests on Linux. See [smb2/README.md](smb2/README.md).
 - **WireGuard (`wireguard/`):** `make -C wireguard/wghelper dist` builds `wghelper.exe`, `wgdrv.sys`, and `OEMSETUP.INF` into `wireguard/dist/`. Run `cd wireguard && cargo nextest run` for unit and loopback UDP handshake tests on Linux. See [wireguard/README.md](wireguard/README.md).
-- **Wx86 CPU emulator (`wx86cpu/`):** `make -C wx86cpu` builds the clean-room Rust `wx86cpu.dll` drop-in for NT 4.0 PowerPC Wx86; run `cd wx86cpu && cargo nextest run` for Linux host unit tests. See [wx86cpu/README.md](wx86cpu/README.md).
+- **Wx86 CPU emulator (`wx86cpu/`):** `make -C wx86cpu` builds the clean-room Rust `wx86cpu.dll` drop-in for NT 4.0 PowerPC Wx86; `cargo build --manifest-path wx86cpu/Cargo.toml --release --bin wx86-aot` builds the offline LLVM AOT compiler (`wx86-aot app.exe` -> `app.exe.aot.dll`); run `cd wx86cpu && cargo nextest run` for Linux host unit tests. See [wx86cpu/README.md](wx86cpu/README.md).
 - **Experimental Rust `std` (`nt4/rust-std/`):** `make -C nt4/rust-std check` builds and checks the user-mode console, threading, IPv4 networking, and SEH unwind probes. See [nt4/rust-std/README.md](nt4/rust-std/README.md).
 
 ## Known issues

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! 32-bit PowerPC instruction encoder targeting NT 4.0 PowerPC (MPC604/750/7400).
+//! 32-bit PowerPC instruction encoder targeting NT 4.0 PowerPC
+//! (MPC604/750/7400).
 //!
 //! Only emits base 32-bit PowerPC instructions valid on 604, G3 (750), and G4
 //! (7400) without 64-bit, `fsqrt`, `isel`, or `popcntb` extensions.
@@ -552,10 +553,7 @@ impl PpcEmitter {
 	#[inline]
 	#[must_use]
 	pub const fn encode_bc(bo: u8, bi: u8, rel_bytes: i32) -> u32 {
-		(16 << 26)
-			| ((bo as u32) << 21)
-			| ((bi as u32) << 16)
-			| ((rel_bytes as u32) & 0x0000_FFFC)
+		(16 << 26) | ((bo as u32) << 21) | ((bi as u32) << 16) | ((rel_bytes as u32) & 0x0000_FFFC)
 	}
 
 	pub fn b_placeholder(&mut self) -> BranchFixup {
@@ -647,5 +645,21 @@ impl PpcEmitter {
 
 	pub fn mfcr(&mut self, rt: u8) {
 		self.emit(Self::x_form(31, rt, 0, 0, 19, false));
+	}
+
+	pub fn lwarx(&mut self, rt: u8, ra: u8, rb: u8) {
+		self.emit(Self::x_form(31, rt, ra, rb, 20, false));
+	}
+
+	pub fn stwcx_dot(&mut self, rs: u8, ra: u8, rb: u8) {
+		self.emit(Self::x_form(31, rs, ra, rb, 150, true));
+	}
+
+	pub fn sync(&mut self) {
+		self.emit(Self::x_form(31, 0, 0, 0, 598, false));
+	}
+
+	pub fn isync(&mut self) {
+		self.emit(Self::x_form(19, 0, 0, 0, 150, false));
 	}
 }
