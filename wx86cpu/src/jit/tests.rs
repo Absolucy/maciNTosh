@@ -1118,3 +1118,26 @@ fn jit_unaligned_memory_matches_interpreter() {
 		}
 	});
 }
+
+#[test]
+fn jit_cache_install_pads_to_8_bytes_and_flush_clears_old_code() {
+	let mut buf = vec![0xDEAD_BEEFu32; 64];
+	let mut cache = JitCache::new(buf.as_mut_ptr(), 0x2000_0000, buf.len());
+
+	let block = crate::jit::compile::CompiledBlockBuf {
+		entry_eip: 0x1000,
+		end_eip: 0x1005,
+		code: vec![0x3860_0001, 0x3880_0002, 0x4E80_0420], // 3 words (odd)
+		faults: Vec::new(),
+		chain_slots: Vec::new(),
+	};
+	let entry = cache
+		.install_block(block, |_, _| {})
+		.expect("block installs");
+	assert_eq!(entry & 7, 0);
+	assert_eq!(cache.code_slice().len(), 4);
+	assert_eq!(cache.code_slice()[3], 0x6000_0000);
+
+	cache.flush_all();
+	assert_eq!(&buf[0..4], &[0x6000_0000; 4]);
+}
