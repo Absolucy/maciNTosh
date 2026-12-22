@@ -7,7 +7,7 @@ use crate::{
 		PeFingerprint,
 		cfg::{DiscoveredProgram, discover_program, discover_raw_function},
 		fingerprint_mapped_pe,
-		lift::{TargetMode, lift_program},
+		lift::{LiftOutput, TargetMode, lift_program},
 		pe::PeImage,
 	},
 	cpu::{BopHost, CpuState, Memory, REG_EAX, REG_ECX, StepOutcome},
@@ -163,25 +163,7 @@ fn compile_and_load_host_aot(ir: &str) -> LoadedHostAot {
 	}
 }
 
-/// Runs `code` (loaded at `CODE_BASE`) both on Tier 0 interpreter and on real
-/// host `clang -O2`-compiled AOT code (with Tier 0 fallback), asserting exact
-/// register, flag, XMM, host-BOP, and RAM equivalence.
-fn assert_aot_lockstep(
-	code: &[u8],
-	func_entries: &[u32],
-	init_mem: impl Fn(&mut TestMem),
-	init_cpu: impl Fn(&mut CpuState),
-) -> (CpuState, usize, usize) {
-	// Reference run on Tier 0 interpreter.
-	let mut ref_mem = TestMem::new();
-	ref_mem.load(CODE_BASE, code);
-	init_mem(&mut ref_mem);
-	let mut ref_cpu = CpuState::new(STACK_TOP, TEB_ADDR);
-	ref_cpu.eip = CODE_BASE;
-	init_cpu(&mut ref_cpu);
-	let mut ref_host = MockHost::default();
-	ref_cpu.run(&mut *ref_mem, &mut ref_host);
-
+fn lift_host_code(code: &[u8], func_entries: &[u32]) -> (PeFingerprint, LiftOutput) {
 	// Discover functions & lift to LLVM IR for Host64Test.
 	let entry_set: BTreeSet<u32> = func_entries.iter().copied().collect();
 	let mut functions = BTreeMap::new();
@@ -206,6 +188,29 @@ fn assert_aot_lockstep(
 		code_hash: 0xDEAD_BEEF_CAFE_BABE,
 	};
 	let lifted = lift_program(&prog, fp, TargetMode::Host64Test);
+	(fp, lifted)
+}
+
+/// Runs `code` (loaded at `CODE_BASE`) both on Tier 0 interpreter and on real
+/// host `clang -O2`-compiled AOT code (with Tier 0 fallback), asserting exact
+/// register, flag, XMM, host-BOP, and RAM equivalence.
+fn assert_aot_lockstep(
+	code: &[u8],
+	func_entries: &[u32],
+	init_mem: impl Fn(&mut TestMem),
+	init_cpu: impl Fn(&mut CpuState),
+) -> (CpuState, usize, usize) {
+	// Reference run on Tier 0 interpreter.
+	let mut ref_mem = TestMem::new();
+	ref_mem.load(CODE_BASE, code);
+	init_mem(&mut ref_mem);
+	let mut ref_cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+	ref_cpu.eip = CODE_BASE;
+	init_cpu(&mut ref_cpu);
+	let mut ref_host = MockHost::default();
+	ref_cpu.run(&mut *ref_mem, &mut ref_host);
+
+	let (fp, lifted) = lift_host_code(code, func_entries);
 	let loaded = compile_and_load_host_aot(&lifted.ir);
 	assert!(fp.matches_header(loaded.header, CODE_BASE));
 
@@ -489,6 +494,67 @@ fn aot_lockstep_lock_div_and_rep_strings() {
 	assert_eq!(cpu.regs[REG_ECX], (!5u32).wrapping_sub(1)); // -1 - 6 = -7
 	assert_eq!(aot_calls, 1);
 	assert_eq!(tier0_steps, 0);
+}
+
+#[test]
+fn aot_keeps_stack_probes_after_optimization() {
+	// MSVC _chkstk touches each page with TEST, then immediately replaces
+	// its flags. Comparing the final CPU state cannot detect a missing read.
+	#[rustfmt::skip]
+	let code = [
+		0x81, 0xE9, 0, 0x10, 0, 0, // sub ecx, 4096
+		0x2D, 0, 0x10, 0, 0,       // sub eax, 4096
+		0x85, 0x01,                // test [ecx], eax
+		0x3D, 0, 0x10, 0, 0,       // cmp eax, 4096
+		0x73, 0xEC,                // jae loop
+		0xC4, 0xC4, BOP_UNSIMULATE, 0, 0, 0, 0, 0,
+	];
+	let (_, lifted) = lift_host_code(&code, &[CODE_BASE]);
+	let path = env::temp_dir().join(format!("wx86_probe_{}.ll", std::process::id()));
+	fs::write(&path, lifted.ir).expect("write stack probe IR");
+	let out = Command::new("clang")
+		.args(["-O2", "-S", "-emit-llvm", "-x", "ir", "-o", "-"])
+		.arg(&path)
+		.output()
+		.expect("optimize stack probe");
+	let _ = fs::remove_file(path);
+	assert!(
+		out.status.success(),
+		"{}",
+		String::from_utf8_lossy(&out.stderr)
+	);
+	let ir = String::from_utf8(out.stdout).expect("optimized LLVM IR");
+	for align in ["align 4", "align 1"] {
+		assert!(
+			ir.lines()
+				.any(|line| line.contains("load volatile i32") && line.contains(align)),
+			"missing {align} stack probe"
+		);
+	}
+}
+
+#[test]
+fn aot_memory_xchg_is_implicitly_locked() {
+	#[rustfmt::skip]
+	let code = [
+		0x87, 0x01, // xchg [ecx], eax
+		0x93,       // xchg ebx, eax
+		0xC4, 0xC4, BOP_UNSIMULATE, 0, 0, 0, 0, 0,
+	];
+	let (_, lifted) = lift_host_code(&code, &[CODE_BASE]);
+	assert_eq!(lifted.ir.matches("atomicrmw xchg").count(), 1);
+	for addr in [DATA_BASE, DATA_BASE + 1] {
+		let (_, _, steps) = assert_aot_lockstep(
+			&code,
+			&[CODE_BASE],
+			|mem| mem.write_u32(addr, 123),
+			|cpu| {
+				cpu.regs[REG_ECX] = addr;
+				cpu.regs[REG_EAX] = 456;
+			},
+		);
+		assert_eq!(steps == 0, addr == DATA_BASE);
+	}
 }
 
 #[test]

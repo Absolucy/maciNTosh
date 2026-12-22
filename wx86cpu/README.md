@@ -40,6 +40,58 @@ wx86cpu/target/release/wx86-aot --mcpu 7400 path/to/app.dll  # tuned for Sawtoot
 wx86cpu/target/release/wx86-aot --skip-seh path/to/app.exe   # route FS:[0] SEH functions to Tier 1 JIT
 ```
 
+## BYOND 334
+
+Rebuild old sidecars, including those for the system DLLs. The AOT ABI is
+still v2, so the loader can accept an older translation that skips stack
+probes. Dream Seeker allocates a 0x47b8-byte startup frame. MSVC's
+`_chkstk` reads each page with `TEST [ecx], eax` and immediately overwrites
+the flags. LLVM used to drop those reads and skip past NT's guard page.
+The lifter now makes guest loads and stores volatile while keeping register
+state optimizable. Memory `XCHG` with a 32-bit operand also uses an atomic
+exchange without an explicit `LOCK` prefix. Use the default SEH settings.
+
+Two delays can look alike in the 2003 `cellautomata.dmb` world.
+
+- While Dream Daemon loads the map it can show **Public** and an empty
+  log for over a minute in QEMU. Wait for **Invisible** to return and
+  the red Stop button to appear.
+- If the clock then sticks at four seconds, the world's background work
+  can starve the message loop. This also happens with all sidecars removed.
+  BYOND 334's `TimeLib::Backlogged` skips the active timer even when it is
+  the only eligible timer. The optional fix below lets that timer count
+  toward the existing half-second limit. It follows the `host334v3` workaround
+  in the `space2003-bitperfect` archive.
+
+From the repository root, with `bin` pointing to a local copy of the x86
+BYOND installation, prepare a separate output directory for the patched
+DLL and its translations. The example uses the G4 target.
+
+```sh
+bin="/path/to/BYOND/bin"
+out=$(mktemp -d)
+aot=wx86cpu/target/release/wx86-aot
+python3 nt4/patch_byond334.py "$bin/byond.dll" "$out/byond.dll"
+"$aot" --mcpu 7400 --base 0x26000000 "$out/byond.dll"
+"$aot" --mcpu 7400 --base 0x22000000 "$bin/dreamseeker.exe" -o "$out/dreamseeker.exe.aot.dll"
+"$aot" --mcpu 7400 --base 0x24000000 "$bin/dreamdaemon.exe" -o "$out/dreamdaemon.exe.aot.dll"
+```
+
+Back up the originals and install the contents of `$out` in BYOND's
+`bin` directory. Keep `byond.dll` and `byond.dll.aot.dll` together. The
+patch changes the code fingerprint, so the original sidecar will fail
+validation. Rebuild other sidecars from the exact x86 DLLs installed on
+the target, including the app-local VC6 `mfc42.dll` and the Wx86 copy of
+`msvcrt.dll` in `WINNT\system32\Wx86`.
+
+Verified on NT 4.0 PowerPC in QEMU with the 2003 world and Guest login.
+Open the DMB directly in Dream Seeker for single-user play. For a local
+server, select the DMB in Dream Daemon, set port 5000 and visibility
+**Invisible**, and press **Go**. In Dream Seeker, cancel key creation,
+choose **Guest** and use **File → Open Location** (`Ctrl+O`) with
+`127.0.0.1:5000`. Both modes rendered the station and responded to
+movement. Performance on the physical G4 remains unmeasured.
+
 ## Current limits (Stage 3b)
 
 - Self-modifying code invalidation relies on `CpuFlushInstructionCache` (no page write-protection trapping for unannounced self-modifying writes yet; `CpuFlushInstructionCache` invalidates both overlapping JIT blocks and loaded `.aot.dll` modules).

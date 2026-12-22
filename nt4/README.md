@@ -46,10 +46,15 @@ and HAL build paths.
 library for user-mode programs from Lucy's Rust checkout. Run
 `make -C nt4/rust-std check` from the repository root.
 
-## System DLL patches
+## DLL patches
 
 - `patch_comctl32.py`: patches NT 4.0 PowerPC `COMCTL32.dll` (4.70 RTM and
   SP2) so `TVM_GETNEXTITEM` with `TVGN_CHILD` treats `hItem == TVI_ROOT`
   (`0xFFFF0000`) the same as `NULL`, matching ComCtl32 4.71+ / NT5. Fixes
   access violations in TreeView apps such as BYOND 334 Dream Maker. Usage:
   `python3 nt4/patch_comctl32.py COMCTL32.dll [OUT.dll]`.
+- `patch_byond334.py` makes a copy of the original x86 BYOND 334
+  `byond.dll` with the offline timer fix for busy worlds. It checks the
+  input and output hashes and refuses to overwrite an existing file.
+  [Rebuild the matching sidecar](../wx86cpu/README.md#byond-334) from
+  the patched copy.

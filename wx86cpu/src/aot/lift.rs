@@ -430,6 +430,9 @@ fn emit_guest_mem_helpers(ir: &mut String, mode: TargetMode) {
 	}
 	writeln!(ir, "}}").unwrap();
 
+	// Guest reads and writes are observable even when their values are dead.
+	// In particular, MSVC _chkstk uses TEST for its guard-page faults and
+	// overwrites the flags immediately. Keep CpuState and locals optimizable.
 	// Aligned fast-path + out-of-line `noinline cold` unaligned byte fallback
 	// so every aligned x86 load/store stays 3 PPC instructions (fitting much
 	// better in G3/G4 L1 icache and keeping large DLLs well under +/-32 MiB)
@@ -440,7 +443,7 @@ fn emit_guest_mem_helpers(ir: &mut String, mode: TargetMode) {
 	)
 	.unwrap();
 	writeln!(ir, "  %p = call ptr @g_ptr(ptr %mem, i32 %addr)").unwrap();
-	writeln!(ir, "  %v = load i8, ptr %p, align 1").unwrap();
+	writeln!(ir, "  %v = load volatile i8, ptr %p, align 1").unwrap();
 	writeln!(ir, "  ret i8 %v").unwrap();
 	writeln!(ir, "}}").unwrap();
 
@@ -450,7 +453,7 @@ fn emit_guest_mem_helpers(ir: &mut String, mode: TargetMode) {
 	)
 	.unwrap();
 	writeln!(ir, "  %p = call ptr @g_ptr(ptr %mem, i32 %addr)").unwrap();
-	writeln!(ir, "  store i8 %val, ptr %p, align 1").unwrap();
+	writeln!(ir, "  store volatile i8 %val, ptr %p, align 1").unwrap();
 	writeln!(ir, "  ret void").unwrap();
 	writeln!(ir, "}}").unwrap();
 
@@ -460,7 +463,7 @@ fn emit_guest_mem_helpers(ir: &mut String, mode: TargetMode) {
 	)
 	.unwrap();
 	writeln!(ir, "  %p = call ptr @g_ptr(ptr %mem, i32 %addr)").unwrap();
-	writeln!(ir, "  %vs = load i16, ptr %p, align 1").unwrap();
+	writeln!(ir, "  %vs = load volatile i16, ptr %p, align 1").unwrap();
 	writeln!(ir, "  ret i16 %vs").unwrap();
 	writeln!(ir, "}}").unwrap();
 
@@ -474,7 +477,7 @@ fn emit_guest_mem_helpers(ir: &mut String, mode: TargetMode) {
 	writeln!(ir, "  br i1 %al, label %fast, label %slow").unwrap();
 	writeln!(ir, "fast:").unwrap();
 	writeln!(ir, "  %p = call ptr @g_ptr(ptr %mem, i32 %addr)").unwrap();
-	writeln!(ir, "  %vf = load i16, ptr %p, align 2").unwrap();
+	writeln!(ir, "  %vf = load volatile i16, ptr %p, align 2").unwrap();
 	writeln!(ir, "  ret i16 %vf").unwrap();
 	writeln!(ir, "slow:").unwrap();
 	writeln!(ir, "  %vs = call i16 @g_ld16_slow(ptr %mem, i32 %addr)").unwrap();
@@ -487,7 +490,7 @@ fn emit_guest_mem_helpers(ir: &mut String, mode: TargetMode) {
 	)
 	.unwrap();
 	writeln!(ir, "  %p = call ptr @g_ptr(ptr %mem, i32 %addr)").unwrap();
-	writeln!(ir, "  store i16 %val, ptr %p, align 1").unwrap();
+	writeln!(ir, "  store volatile i16 %val, ptr %p, align 1").unwrap();
 	writeln!(ir, "  ret void").unwrap();
 	writeln!(ir, "}}").unwrap();
 
@@ -501,7 +504,7 @@ fn emit_guest_mem_helpers(ir: &mut String, mode: TargetMode) {
 	writeln!(ir, "  br i1 %al, label %fast, label %slow").unwrap();
 	writeln!(ir, "fast:").unwrap();
 	writeln!(ir, "  %p = call ptr @g_ptr(ptr %mem, i32 %addr)").unwrap();
-	writeln!(ir, "  store i16 %val, ptr %p, align 2").unwrap();
+	writeln!(ir, "  store volatile i16 %val, ptr %p, align 2").unwrap();
 	writeln!(ir, "  ret void").unwrap();
 	writeln!(ir, "slow:").unwrap();
 	writeln!(
@@ -518,7 +521,7 @@ fn emit_guest_mem_helpers(ir: &mut String, mode: TargetMode) {
 	)
 	.unwrap();
 	writeln!(ir, "  %p = call ptr @g_ptr(ptr %mem, i32 %addr)").unwrap();
-	writeln!(ir, "  %vs = load i32, ptr %p, align 1").unwrap();
+	writeln!(ir, "  %vs = load volatile i32, ptr %p, align 1").unwrap();
 	writeln!(ir, "  ret i32 %vs").unwrap();
 	writeln!(ir, "}}").unwrap();
 
@@ -532,7 +535,7 @@ fn emit_guest_mem_helpers(ir: &mut String, mode: TargetMode) {
 	writeln!(ir, "  br i1 %al, label %fast, label %slow").unwrap();
 	writeln!(ir, "fast:").unwrap();
 	writeln!(ir, "  %p = call ptr @g_ptr(ptr %mem, i32 %addr)").unwrap();
-	writeln!(ir, "  %vf = load i32, ptr %p, align 4").unwrap();
+	writeln!(ir, "  %vf = load volatile i32, ptr %p, align 4").unwrap();
 	writeln!(ir, "  ret i32 %vf").unwrap();
 	writeln!(ir, "slow:").unwrap();
 	writeln!(ir, "  %vs = call i32 @g_ld32_slow(ptr %mem, i32 %addr)").unwrap();
@@ -545,7 +548,7 @@ fn emit_guest_mem_helpers(ir: &mut String, mode: TargetMode) {
 	)
 	.unwrap();
 	writeln!(ir, "  %p = call ptr @g_ptr(ptr %mem, i32 %addr)").unwrap();
-	writeln!(ir, "  store i32 %val, ptr %p, align 1").unwrap();
+	writeln!(ir, "  store volatile i32 %val, ptr %p, align 1").unwrap();
 	writeln!(ir, "  ret void").unwrap();
 	writeln!(ir, "}}").unwrap();
 
@@ -559,7 +562,7 @@ fn emit_guest_mem_helpers(ir: &mut String, mode: TargetMode) {
 	writeln!(ir, "  br i1 %al, label %fast, label %slow").unwrap();
 	writeln!(ir, "fast:").unwrap();
 	writeln!(ir, "  %p = call ptr @g_ptr(ptr %mem, i32 %addr)").unwrap();
-	writeln!(ir, "  store i32 %val, ptr %p, align 4").unwrap();
+	writeln!(ir, "  store volatile i32 %val, ptr %p, align 4").unwrap();
 	writeln!(ir, "  ret void").unwrap();
 	writeln!(ir, "slow:").unwrap();
 	writeln!(
@@ -595,7 +598,7 @@ fn emit_guest_mem_helpers(ir: &mut String, mode: TargetMode) {
 	writeln!(ir, "  br i1 %al, label %fast, label %slow").unwrap();
 	writeln!(ir, "fast:").unwrap();
 	writeln!(ir, "  %p = call ptr @g_ptr(ptr %mem, i32 %addr)").unwrap();
-	writeln!(ir, "  %vf = load i64, ptr %p, align 8").unwrap();
+	writeln!(ir, "  %vf = load volatile i64, ptr %p, align 8").unwrap();
 	writeln!(ir, "  ret i64 %vf").unwrap();
 	writeln!(ir, "slow:").unwrap();
 	writeln!(ir, "  %vs = call i64 @g_ld64_slow(ptr %mem, i32 %addr)").unwrap();
@@ -626,7 +629,7 @@ fn emit_guest_mem_helpers(ir: &mut String, mode: TargetMode) {
 	writeln!(ir, "  br i1 %al, label %fast, label %slow").unwrap();
 	writeln!(ir, "fast:").unwrap();
 	writeln!(ir, "  %p = call ptr @g_ptr(ptr %mem, i32 %addr)").unwrap();
-	writeln!(ir, "  store i64 %val, ptr %p, align 8").unwrap();
+	writeln!(ir, "  store volatile i64 %val, ptr %p, align 8").unwrap();
 	writeln!(ir, "  ret void").unwrap();
 	writeln!(ir, "slow:").unwrap();
 	writeln!(
@@ -1599,7 +1602,12 @@ impl<'a> FuncEmitter<'a> {
 			}
 			Mnemonic::Xchg => {
 				let w = op_width(instr, 0);
-				if instr.op0_kind() == OpKind::Memory {
+				// A memory XCHG is locked even without an explicit F0 prefix.
+				if w == Width::B32
+					&& (instr.op0_kind() == OpKind::Memory || instr.op1_kind() == OpKind::Memory)
+				{
+					self.emit_atomic32(instr);
+				} else if instr.op0_kind() == OpKind::Memory {
 					let addr = self.compute_ea(instr);
 					let a = self.load_mem(&addr, w);
 					let b = self.read_reg(instr.op1_register(), w);
