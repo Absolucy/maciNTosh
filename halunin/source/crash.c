@@ -148,11 +148,18 @@ static VOID CrashShowCpu(ULONG Va) {
     HalDisplayString((PUCHAR)buf);
 
     __asm__ __volatile__("mfsrin %0, %1" : "=r"(sr) : "r"(Va));
-    _snprintf(buf, sizeof(buf) - 1,
-              "    pvr %08X hid0 %08X l2cr %08X msscr0 %08X iabr %08X\n"
-              "    sr %08X sdr1 %08X phys %08X\n",
-              CRASH_SPR(287), CRASH_SPR(1008), CRASH_SPR(1017), CRASH_SPR(1014), CRASH_SPR(1010),
-              sr, CRASH_SPR(25), pa.LowPart);
+    {
+        ULONG pvr = CRASH_SPR(287);
+        ULONG ver = pvr >> 16;
+        // SPR 1014 (MSSCR0) only exists on MPC74xx/G4; reading it traps on PPC750/G3
+        BOOLEAN hasMsscr0 = (ver == 0x000Cu || ver == 0x800Cu || (ver >= 0x8000u && ver <= 0x8004u));
+        ULONG msscr0 = hasMsscr0 ? CRASH_SPR(1014) : 0u;
+        _snprintf(buf, sizeof(buf) - 1,
+                  "    pvr %08X hid0 %08X l2cr %08X msscr0 %08X%s iabr %08X\n"
+                  "    sr %08X sdr1 %08X phys %08X\n",
+                  pvr, CRASH_SPR(1008), CRASH_SPR(1017), msscr0, hasMsscr0 ? "" : " (n/a)",
+                  CRASH_SPR(1010), sr, CRASH_SPR(25), pa.LowPart);
+    }
     buf[sizeof(buf) - 1] = 0;
     HalDisplayString((PUCHAR)buf);
     _snprintf(buf, sizeof(buf) - 1, "    ibat %08X %08X %08X %08X %08X %08X %08X %08X\n",

@@ -10,6 +10,8 @@ mod firmware;
 mod handoff;
 #[cfg(feature = "handoff-test")]
 mod handoff_test;
+#[cfg(target_os = "windows")]
+mod rt;
 mod screen;
 
 use core::{fmt::Write, panic::PanicInfo};
