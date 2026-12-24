@@ -65,6 +65,12 @@ def manifests(ppc, profile):
         sections = {"SourceDisksFiles.ppc": "\r\n".join(rows)}
         if profile and name == "TXTSETUP.SIF":
             sections.update(mac99.SECTIONS)
+            # Point SetupSourceDevice at macusb's stable alias so GUI-Mode Setup
+            # resolves the USB stick's drive letter instead of Harddisk0 (C:).
+            data = data.replace(
+                b"SetupSourceDevice = \\device\\harddisk0\\partition1\r\n",
+                b"SetupSourceDevice = \\device\\macusb0partition1\r\n",
+            )
         for section, body in sections.items():
             header = f"[{section}]\r\n".encode()
             if data.count(header) != 1:

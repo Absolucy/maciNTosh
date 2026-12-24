@@ -7,6 +7,7 @@
 #include <ntddcdrm.h>
 #include <stdio.h>
 #include "usbms.h"
+#include "ramdisk.h"
 
 #define SIGNATURE_USBMS_DISK    0x4B534455u // 'UDSK'
 #define SIGNATURE_USBMS_PART    0x54525055u // 'UPRT'
@@ -122,6 +123,9 @@ static USBMS_TARGET s_Targets[USBMS_MAX_DEVICES];
 static PUSBMS_DISK_EXT s_Disks[USBMS_MAX_DISKS];
 static ULONG s_DiskCount = 0;
 static volatile BOOLEAN s_BootScanComplete = FALSE;
+static PUSBMS_PART_EXT s_SetupAliasPart = NULL;
+
+#define USBMS_SETUP_ALIAS_NAME "\\Device\\MacUsb0Partition1"
 
 static KSPIN_LOCK s_QueueLock;
 static LIST_ENTRY s_IrpQueue;
@@ -909,6 +913,48 @@ static VOID UsbMsRemoveDriveLetter(CHAR *Letter) {
     *Letter = 0;
 }
 
+static VOID UsbMsClaimSetupAlias(PUSBMS_PART_EXT PartExt) {
+    STRING linkStr, targetStr;
+    UNICODE_STRING linkUs, targetUs;
+
+    if (s_SetupAliasPart != NULL || PartExt == NULL || PartExt->PartitionNumber != 1) {
+        return;
+    }
+
+    RtlInitString(&linkStr, USBMS_SETUP_ALIAS_NAME);
+    RtlInitString(&targetStr, PartExt->NtDeviceName);
+    if (!NT_SUCCESS(RtlAnsiStringToUnicodeString(&linkUs, &linkStr, TRUE))) {
+        return;
+    }
+    if (!NT_SUCCESS(RtlAnsiStringToUnicodeString(&targetUs, &targetStr, TRUE))) {
+        RtlFreeUnicodeString(&linkUs);
+        return;
+    }
+
+    if (NT_SUCCESS(IoCreateSymbolicLink(&linkUs, &targetUs))) {
+        s_SetupAliasPart = PartExt;
+        DbgPrint("[macusb] USBMS alias %s -> %s\n", USBMS_SETUP_ALIAS_NAME, PartExt->NtDeviceName);
+    }
+    RtlFreeUnicodeString(&targetUs);
+    RtlFreeUnicodeString(&linkUs);
+}
+
+static VOID UsbMsReleaseSetupAlias(PUSBMS_PART_EXT PartExt) {
+    STRING linkStr;
+    UNICODE_STRING linkUs;
+
+    if (s_SetupAliasPart == NULL || (PartExt != NULL && s_SetupAliasPart != PartExt)) {
+        return;
+    }
+
+    RtlInitString(&linkStr, USBMS_SETUP_ALIAS_NAME);
+    if (NT_SUCCESS(RtlAnsiStringToUnicodeString(&linkUs, &linkStr, TRUE))) {
+        IoDeleteSymbolicLink(&linkUs);
+        RtlFreeUnicodeString(&linkUs);
+    }
+    s_SetupAliasPart = NULL;
+}
+
 static PUSBMS_PART_EXT UsbMsEnsurePartitionDevice(PUSBMS_DISK_EXT Ext, ULONG Index) {
     CHAR ntName[96];
     STRING ntNameStr;
@@ -993,11 +1039,19 @@ static VOID UsbMsRefreshPartitions(PUSBMS_DISK_EXT Ext) {
             partExt->Active = TRUE;
             UsbMsMarkVerifyIfMounted(partExt->DeviceObject);
 
+            if (partExt->PartitionNumber == 1 && partExt->RecognizedPartition &&
+                partExt->PartitionLength.QuadPart > 0) {
+                UsbMsClaimSetupAlias(partExt);
+            }
+
             if (s_BootScanComplete && !partExt->AssignedAtBoot &&
                 partExt->DriveLetter == 0 &&
                 partExt->RecognizedPartition &&
                 partExt->PartitionLength.QuadPart > 0) {
-                UsbMsAssignDriveLetter(partExt->NtDeviceName, &partExt->DriveLetter);
+                const CHAR *target = (partExt == s_SetupAliasPart)
+                    ? USBMS_SETUP_ALIAS_NAME
+                    : partExt->NtDeviceName;
+                UsbMsAssignDriveLetter(target, &partExt->DriveLetter);
             }
 
             DbgPrint("[macusb]   Partition%u: type=%02x start=%u len=%u KB\n",
@@ -1025,8 +1079,13 @@ static VOID UsbMsRefreshPartitions(PUSBMS_DISK_EXT Ext) {
             partExt->Active = TRUE;
             UsbMsMarkVerifyIfMounted(partExt->DeviceObject);
 
+            UsbMsClaimSetupAlias(partExt);
+
             if (s_BootScanComplete && !partExt->AssignedAtBoot && partExt->DriveLetter == 0) {
-                UsbMsAssignDriveLetter(partExt->NtDeviceName, &partExt->DriveLetter);
+                const CHAR *target = (partExt == s_SetupAliasPart)
+                    ? USBMS_SETUP_ALIAS_NAME
+                    : partExt->NtDeviceName;
+                UsbMsAssignDriveLetter(target, &partExt->DriveLetter);
             }
             newCount = 1;
         }
@@ -1212,9 +1271,11 @@ static NTSTATUS UsbMsCreateLunDevice(PUSBMS_TARGET Target, UCHAR Lun) {
     }
 
     // 512-byte disk / USB flash drive: \Device\HarddiskN\Partition0..M.
-    if (!s_BootScanComplete) {
+    if (!s_BootScanComplete && RamdiskDeviceObject == NULL) {
         // Defer boot-time 512-byte USB disks until after IoAssignDriveLetters
-        // runs so the internal SSD always claims Harddisk0 / C:.
+        // runs so the internal SSD always claims Harddisk0 / C:. Skip deferral
+        // when the Setup ramdisk is loaded (text-mode Setup needs the USB stick
+        // immediately to mount SetupSourceDevice and avoid STOP 0x7B).
         Target->DeferredLunMask |= (1u << Lun);
         OhciBootLog("[macusb] USBMS deferring hd lun%u\r\n", Lun);
         return STATUS_SUCCESS;
@@ -1421,6 +1482,7 @@ VOID UsbMsDetachDevice(PUSB_DEVICE Dev) {
                         if (part->DriveLetter != 0) {
                             UsbMsRemoveDriveLetter(&part->DriveLetter);
                         }
+                        UsbMsReleaseSetupAlias(part);
                     }
                 }
             }
@@ -1446,6 +1508,7 @@ NTSTATUS UsbMsInit(PDRIVER_OBJECT Driver) {
     RtlZeroMemory(s_Disks, sizeof(s_Disks));
     s_DiskCount = 0;
     s_BootScanComplete = FALSE;
+    s_SetupAliasPart = NULL;
     for (i = 0; i < USBMS_MAX_DEVICES; i++) {
         KeInitializeMutex(&s_Targets[i].TargetMutex, 0);
     }
@@ -1497,6 +1560,7 @@ VOID UsbMsShutdown(VOID) {
             }
         }
     }
+    UsbMsReleaseSetupAlias(NULL);
     s_StopWorker = TRUE;
     KeSetEvent(&s_QueueEvent, IO_NO_INCREMENT, FALSE);
     if (s_WorkerThread != NULL) {
