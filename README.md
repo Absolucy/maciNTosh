@@ -73,6 +73,7 @@ Gossamer firmware and loaders are retained from upstream. The newer Mac99 driver
 | `arcloader_grackle/`, `arcgrackle/` | Gossamer/Grackle New World stage 1 loader and stage 2 ARC firmware | C, devkitPPC |
 | `arcloaderold_grackle/` | Gossamer/Grackle Old World stage 1 bootloader | Retro68; see [readme.md](arcloaderold_grackle/readme.md) |
 | `OldWorldIsoBuilder/` | Hybrid APM/ISO-9660 builder for Old World boot media | C; see [readme.md](OldWorldIsoBuilder/readme.md) |
+| `ofscript/` | Host compiler for Rust-like scripts that run in Apple Open Firmware as Forth or CHRP boot scripts | Rust, see [ofscript/README.md](ofscript/README.md) |
 | `baselibc/` | Freestanding C library for big-endian stage 1 loaders (`arc*/baselibc/` holds little-endian builds) | C |
 | `arcpart/` | Keyboard-driven Rust (`no_std`) partition viewer, planner, and Mac-preserving layout tool for Mac99 ARC | Rust; see [arcpart/README.md](arcpart/README.md) |
 | `halunin/` | Mac99/Uni-North Windows NT 4.0 HAL (`halunin.dll`) | C, LLVM |
@@ -196,6 +197,7 @@ This builds `atapimio.sys`, `smb2fs.sys`, and `hello-drv` under `crates/target/p
 
 ### Tools, utilities, and Rust std
 
+- **OFScript** compiles scripts for the Open Firmware prompt or a New World Mac boot volume. Run `cargo run --manifest-path ofscript/Cargo.toml -- ofscript/examples/machine.ofs` to print the Forth. See [the language and boot instructions](ofscript/README.md) for CHRP output and the Sawtooth emulator.
 - **Arcpart (`arcpart/`):** `cargo nextest run` for Linux host/unit tests, `cargo +nt-ppc build -p arcpart --target powerpcle-pc-windows-msvc --release` for `arcpart.exe`, and `arcpart/tools/boot_usb.py` to build a Mac99 boot stick. See [arcpart/README.md](arcpart/README.md).
 - **Macintosh Properties (`macpanel/`):** `make -C macpanel` builds `macintosh.cpl` and `macinfo.sys`; `make -C macpanel kit` packages `macpanel/build/Macintosh-NT4-PPC.zip`. See [macpanel/README.md](macpanel/README.md).
 - **SMB 2/3 client (`smb2/`):** `make -C smb2/smb2mount dist` builds `smb2mount.exe` and `smb2fs.sys` into `smb2/dist/`. Run `cd smb2 && cargo nextest run` for unit and Samba integration tests on Linux. See [smb2/README.md](smb2/README.md).

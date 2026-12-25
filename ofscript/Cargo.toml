@@ -1,0 +1,36 @@
+[package]
+name = "ofscript"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Compile Rust-like scripts to Power Mac Open Firmware Forth"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+color-eyre = "0.6"
+proc-macro2 = { version = "1", features = ["span-locations"] }
+same-file = "1"
+syn = { version = "3", features = ["full", "visit"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+debug = "limited"
+lto = "thin"
+codegen-units = 1
+overflow-checks = false
+
+[lints.clippy]
+complexity = "warn"
+correctness = "warn"
+perf = "warn"
+style = "warn"
+suspicious = "warn"
+assigning_clones = "warn"
+create_dir = "warn"
+default_trait_access = "warn"
+inefficient_to_string = "warn"
+redundant_type_annotations = "warn"
+self_named_module_files = "warn"
+str_to_string = "warn"

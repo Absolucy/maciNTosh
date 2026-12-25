@@ -1,0 +1,15 @@
+const LIMIT: cell = 10;
+
+fn main() {
+	println("Sum of 1 through 10 = ", sum(LIMIT));
+}
+
+fn sum(limit: cell) -> cell {
+	let mut n = 1;
+	let mut total = 0;
+	while n <= limit {
+		total += n;
+		n += 1;
+	}
+	total
+}

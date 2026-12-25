@@ -1,0 +1,50 @@
+extern "forth" {
+	#[link_name = "u<"]
+	fn below(a: cell, b: cell) -> bool;
+	fn depth() -> cell;
+}
+
+fn pack(x: cell, y: cell) -> cell {
+	x * 10 + y
+}
+
+fn count(label: &str, n: cell) -> cell {
+	len(label) + n
+}
+
+fn early(flag: bool) -> cell {
+	// An early return must discard the pending 100 and string pair.
+	100 + count("unused", if flag { return 12; } else { 4 })
+}
+
+fn main() {
+	let mut sum = 0;
+	let mut x = 1;
+	while x <= 3 {
+		let mut y = 1;
+		while y <= 2 {
+			sum += pack(x, y);
+			y += 1;
+		}
+		x += 1;
+	}
+	if sum == 129 {
+		println("sum \"ok\" = ", sum);
+	}
+	println("early: ", 2 + early(true), early(false));
+	let model = property("/", "model");
+	println("model: ", model, " matches=", model == "PowerMac3,1");
+	println("missing: ", property("/chosen", "absent") == "" && !has_node("/absent"));
+	println("escape: </BOOT-SCRIPT> &lt;");
+	let seven = -7;
+	let one = 1;
+	println("signed: ", seven / 3, seven % 3, !0, 0x8000_0000);
+	println("bits: ", (one << 7) >> 2, below(1, 0xffff_ffff));
+	println("math: ", min(42, 17), max(-2, 76), abs(seven), clamp(42, 1, 4));
+	println("bytes: ", ascii_lower('U'), byte_at("abc", 1), byte_at("abc", -1));
+	println("slice: ", slice("firmware", 4, 100), slice("abc", 8, 1), ".");
+	println("matches: ", starts_with(model, "Power"), ends_with(model, ",1"));
+	println("lookup: ", has_word("dup"), property_cell("/", "absent"));
+	println("skip: ", true || { print("oops"); false }, false && { print("oops"); true });
+	println("depth: ", depth());
+}

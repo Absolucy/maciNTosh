@@ -1,0 +1,6 @@
+// Read the current Mac's firmware device tree.
+fn main() {
+	println("Model: ", property("/", "model"));
+	println("Boot path: ", property("/chosen", "bootpath"));
+	println("Open Firmware: ", property("/openprom", "model"));
+}
