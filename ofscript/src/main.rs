@@ -2,7 +2,7 @@
 
 use clap::Parser;
 use color_eyre::eyre::{Result, WrapErr, ensure, eyre};
-use ofscript::{Format, compile};
+use ofscript::{Format, compile, compile_chrp};
 use std::{
 	fs,
 	io::{self, Write},
@@ -21,6 +21,9 @@ struct Args {
 	/// Wrap the program in a CHRP boot script for New World Macs
 	#[arg(long)]
 	chrp: bool,
+	/// Custom <DESCRIPTION> text for --chrp output
+	#[arg(long, requires = "chrp")]
+	description: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -36,12 +39,12 @@ fn main() -> ExitCode {
 fn run(args: Args) -> Result<()> {
 	let path = args.input.display();
 	let source = fs::read_to_string(&args.input).wrap_err_with(|| format!("reading {path}"))?;
-	let format = if args.chrp {
-		Format::Chrp
-	} else {
-		Format::Forth
-	};
-	let program = compile(&source, format).map_err(|error| {
+	let program = match (&args.description, args.chrp) {
+		(Some(desc), true) => compile_chrp(&source, desc),
+		(None, true) => compile(&source, Format::Chrp),
+		(_, false) => compile(&source, Format::Forth),
+	}
+	.map_err(|error| {
 		let pos = error.span().start();
 		let line = source
 			.lines()

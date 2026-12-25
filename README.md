@@ -197,7 +197,7 @@ This builds `atapimio.sys`, `smb2fs.sys`, and `hello-drv` under `crates/target/p
 
 ### Tools, utilities, and Rust std
 
-- **OFScript** compiles scripts for the Open Firmware prompt or a New World Mac boot volume. Run `cargo run --manifest-path ofscript/Cargo.toml -- ofscript/examples/machine.ofs` to print the Forth. See [the language and boot instructions](ofscript/README.md) for CHRP output and the Sawtooth emulator.
+- **OFScript** compiles scripts for the Open Firmware prompt or a New World Mac boot volume. Run `cargo run --manifest-path ofscript/Cargo.toml -- ofscript/examples/machine.ofs` to print the Forth, or `ofscript/bootmenu/build_usb.sh` to build the graphical Open Firmware boot menu and USB installer stick. See [ofscript/README.md](ofscript/README.md) and [ofscript/bootmenu/README.md](ofscript/bootmenu/README.md).
 - **Arcpart (`arcpart/`):** `cargo nextest run` for Linux host/unit tests, `cargo +nt-ppc build -p arcpart --target powerpcle-pc-windows-msvc --release` for `arcpart.exe`, and `arcpart/tools/boot_usb.py` to build a Mac99 boot stick. See [arcpart/README.md](arcpart/README.md).
 - **Macintosh Properties (`macpanel/`):** `make -C macpanel` builds `macintosh.cpl` and `macinfo.sys`; `make -C macpanel kit` packages `macpanel/build/Macintosh-NT4-PPC.zip`. See [macpanel/README.md](macpanel/README.md).
 - **SMB 2/3 client (`smb2/`):** `make -C smb2/smb2mount dist` builds `smb2mount.exe` and `smb2fs.sys` into `smb2/dist/`. Run `cd smb2 && cargo nextest run` for unit and Samba integration tests on Linux. See [smb2/README.md](smb2/README.md).

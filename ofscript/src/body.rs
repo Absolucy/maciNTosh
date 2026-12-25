@@ -45,6 +45,7 @@ impl Slot {
 struct Body<'a> {
 	symbols: &'a Symbols<'a>,
 	function: &'a Function<'a>,
+	format: Format,
 	locals: Vec<Slot>,
 	next_slot: usize,
 	// Temporaries below the expression being evaluated, excluding the
@@ -63,6 +64,7 @@ pub(crate) fn compile(
 	let mut body = Body {
 		symbols,
 		function,
+		format,
 		locals: Vec::new(),
 		next_slot: 0,
 		pending: 0,
@@ -100,7 +102,16 @@ fn identifier(expr: &Expr) -> Result<&Ident> {
 
 impl Body<'_> {
 	fn declare(&mut self, id: &PatIdent, ty: Ty) {
-		let word = format!("{}-{}", self.function.word, self.next_slot);
+		let prefix = if self.format == Format::Chrp {
+			self.function
+				.word
+				.split('-')
+				.next()
+				.unwrap_or(&self.function.word)
+		} else {
+			&self.function.word
+		};
+		let word = format!("{prefix}-{}", self.next_slot);
 		self.next_slot += 1;
 		writeln!(self.def.text, "0 value {word}").expect("writing to String");
 		if ty == Str {

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-use ofscript::{Format, compile};
+use ofscript::{Format, compile, compile_chrp};
 use std::{fs, io, process::Command};
 
 fn forth(src: &str) -> String {
@@ -150,9 +150,17 @@ fn firmware_lines_are_bounded_even_after_escaping() {
 		include_str!("probe.ofs"),
 		include_str!("../examples/machine.ofs"),
 		include_str!("../examples/count.ofs"),
+		include_str!("../bootmenu/bootmenu.ofs"),
 	] {
 		for format in [Format::Forth, Format::Chrp] {
 			let output = compile(src, format).expect("compile example");
+			if format == Format::Chrp {
+				assert!(
+					output.len() < 65536,
+					"CHRP script exceeds Apple OF 64 KiB limit: {} bytes",
+					output.len()
+				);
+			}
 			for line in output.lines() {
 				assert!(line.is_ascii() && line.len() <= 78, "{line:?}");
 			}
@@ -192,4 +200,30 @@ fn cli_reports_source_location_and_preserves_files_on_error() -> io::Result<()> 
 	assert!(!run()?.status.success());
 	assert_eq!(fs::read_to_string(&input)?, valid);
 	Ok(())
+}
+
+#[test]
+fn chrp_custom_description_and_io_builtins() {
+	let src = r#"
+fn main() {
+	let buf = alloc_mem(64);
+	mem_fill(buf, 64, 0);
+	mem_write_u8(buf, 0x50);
+	mem_write_u32(buf + 4, 1);
+	let ih = dev_open("hd:0");
+	if ih != 0 {
+		let _ok = dev_seek(ih, 512, 0);
+		let _r = dev_read(ih, buf, 512);
+		let _w = dev_write(ih, buf, 512);
+		dev_close(ih);
+	}
+	let _nv = set_nvram("boot-device", str_from_mem(buf, 1));
+	free_mem(buf, 64);
+}
+"#;
+	let out = compile_chrp(src, "Boot Menu").expect("compile custom CHRP");
+	assert!(out.contains("<DESCRIPTION>\nBoot Menu\n</DESCRIPTION>"));
+	assert!(out.contains("ofs-dev-open"));
+	assert!(out.contains("ofs-set-nvram"));
+	assert!(compile_chrp("fn main() {}", "Bad<Tag>").is_err());
 }

@@ -94,6 +94,12 @@ Only functions reachable from `main`, their storage and the required helper defi
 | `can_open(path)` | Try opening a device or file, close a successful handle and return a flag. |
 | `probe_usb()` | Request a USB rescan if the ROM provides `probe-usb`. Success means the command ran. |
 | `boot(path)` | Pass a device specifier to Apple's `$boot`. A successful OS handoff normally never returns. Returns false if the word is absent or throws, true if it returns normally. |
+| `alloc_mem(len)`, `free_mem(addr, len)` | Allocate or free firmware scratch memory (`alloc-mem` / `free-mem`). |
+| `mem_read_u8(addr)`, `mem_write_u8(addr, val)`, `mem_read_u32(addr)`, `mem_write_u32(addr, val)`, `mem_copy(src, dst, len)`, `mem_fill(addr, len, val)` | Byte/32-bit memory access and block copy/fill. |
+| `str_addr(text)`, `str_from_mem(addr, len)` | Convert between `&str` and `(addr, len)` memory slices. |
+| `dev_open(path)`, `dev_close(ih)`, `dev_seek(ih, lo, hi)`, `dev_read(ih, addr, len)`, `dev_write(ih, addr, len)` | Exception-safe Open Firmware device I/O (`open-dev`, `close-dev`, `seek`, `read`, `write`). |
+| `set_nvram(name, value)` | Update an Open Firmware NVRAM variable via Apple's `$setenv`. |
+| `reboot()`, `shutdown()` | Invoke `reset-all` or `shut-down` if present. |
 
 To use another firmware word, declare its stack effect as a function signature. For example, the unsigned comparison word `u<` takes two cells and leaves one flag.
 

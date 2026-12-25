@@ -1,0 +1,1342 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Graphical Open Firmware boot menu and USB-to-drive installer for New World Macs.
+
+// Palette indices 64..76 ('@'..'L') keep OF's own console colors intact.
+const COL_BG: cell = 64;
+const COL_CARD: cell = 65;
+const COL_BORDER: cell = 66;
+const COL_SEL: cell = 67;
+const COL_ACCENT: cell = 68;
+const COL_TEXT: cell = 69;
+const COL_MUTED: cell = 70;
+const COL_GREEN: cell = 71;
+const COL_AMBER: cell = 72;
+const COL_RED: cell = 73;
+const COL_SILVER: cell = 74;
+const COL_DARK: cell = 75;
+const COL_HEADER: cell = 76;
+
+// State buffer layout (4096 bytes allocated once at startup).
+const MEM_SIZE: cell = 4096;
+const OFF_SECTOR: cell = 0;
+const OFF_PATH: cell = 512;
+const OFF_LABEL: cell = 640;
+const OFF_PREFIX: cell = 768;
+const OFF_SUB: cell = 896;
+const OFF_ENTRIES: cell = 1024;
+
+const MAX_ENTRIES: cell = 14;
+const ENTRY_STRIDE: cell = 160;
+const ENT_KIND: cell = 0;
+const ENT_LABEL_LEN: cell = 4;
+const ENT_PATH_LEN: cell = 8;
+const ENT_SUB_LEN: cell = 12;
+const ENT_LABEL: cell = 16;
+const ENT_PATH: cell = 64;
+const ENT_SUB: cell = 144;
+
+const KIND_DISK: cell = 0;
+const KIND_NT: cell = 1;
+const KIND_USB: cell = 2;
+const KIND_CD: cell = 3;
+const KIND_INSTALL: cell = 4;
+const KIND_RESCAN: cell = 5;
+const KIND_OF: cell = 6;
+const KIND_REBOOT: cell = 7;
+const KIND_SHUTDOWN: cell = 8;
+
+// 800 KiB HFS partition image (1600 x 512-byte sectors), copied in 16 KiB chunks.
+const BOOTMENU_SECTORS: cell = 1600;
+const COPY_CHUNK: cell = 16384;
+const COPY_CHUNKS: cell = 50;
+const AUTO_BOOT_SECS: cell = 5;
+
+const KEY_UP: cell = 256;
+const KEY_DOWN: cell = 257;
+const KEY_ESC: cell = 27;
+
+// -- Buffer & string helpers --
+
+fn buf_append(dst: cell, cur: cell, cap: cell, s: &str) -> cell {
+	let n = min(len(s), cap - cur);
+	if n > 0 {
+		mem_copy(str_addr(s), dst + cur, n);
+	}
+	cur + n
+}
+
+fn buf_append_byte(dst: cell, cur: cell, cap: cell, b: cell) -> cell {
+	if cur < cap {
+		mem_write_u8(dst + cur, b);
+		cur + 1
+	} else {
+		cur
+	}
+}
+
+fn buf_append_uint(dst: cell, cur: cell, cap: cell, n: cell) -> cell {
+	if n < 0 {
+		return cur;
+	}
+	if n == 0 {
+		return buf_append_byte(dst, cur, cap, '0');
+	}
+	let mut div = 1;
+	while div <= n / 10 {
+		div = div * 10;
+	}
+	let mut pos = cur;
+	let mut rem = n;
+	while div > 0 {
+		pos = buf_append_byte(dst, pos, cap, '0' + rem / div);
+		rem = rem % div;
+		div = div / 10;
+	}
+	pos
+}
+
+fn cstr_len(addr: cell, max_len: cell) -> cell {
+	let mut i = 0;
+	while i < max_len {
+		if mem_read_u8(addr + i) == 0 {
+			return i;
+		}
+		i += 1;
+	}
+	max_len
+}
+
+fn sector_seek(ih: cell, sec: cell) -> bool {
+	dev_seek(ih, sec << 9, sec >> 23)
+}
+
+fn read_sector(ih: cell, sec: cell, buf: cell) -> bool {
+	if !sector_seek(ih, sec) {
+		return false;
+	}
+	dev_read(ih, buf, 512) == 512
+}
+
+fn write_sector(ih: cell, sec: cell, buf: cell) -> bool {
+	if !sector_seek(ih, sec) {
+		return false;
+	}
+	dev_write(ih, buf, 512) == 512
+}
+
+fn is_apm_sig(buf: cell) -> bool {
+	mem_read_u8(buf) == 0x50 && mem_read_u8(buf + 1) == 0x4d
+}
+
+fn build_part_path(buf: cell, dev: &str, part: cell, suffix: &str) -> &str {
+	let mut n = 0;
+	n = buf_append(buf, n, 120, dev);
+	n = buf_append_byte(buf, n, 120, ':');
+	if part >= 0 {
+		n = buf_append_uint(buf, n, 120, part);
+	}
+	n = buf_append(buf, n, 120, suffix);
+	str_from_mem(buf, n)
+}
+
+fn extract_boot_prefix(mem: cell) -> cell {
+	let bp = property("/chosen", "bootpath");
+	let mut n = len(bp);
+	if n == 0 {
+		return 0;
+	}
+	let mut cut = -1;
+	let mut i = 0;
+	while i < n {
+		if byte_at(bp, i) == '\\' {
+			cut = i + 1;
+			i = n;
+		} else {
+			i += 1;
+		}
+	}
+	let dst = mem + OFF_PREFIX;
+	if cut > 0 {
+		let c = min(cut, 100);
+		mem_copy(str_addr(bp), dst, c);
+		return c;
+	}
+	// Fallback: look for ',' and append '\'.
+	i = 0;
+	while i < n {
+		if byte_at(bp, i) == ',' {
+			cut = i + 1;
+			i = n;
+		} else {
+			i += 1;
+		}
+	}
+	if cut > 0 {
+		let c = min(cut, 99);
+		mem_copy(str_addr(bp), dst, c);
+		mem_write_u8(dst + c, '\\');
+		return c + 1;
+	}
+	0
+}
+
+fn has_installer_img(mem: cell, prefix_len: cell) -> bool {
+	if prefix_len <= 0 {
+		return false;
+	}
+	let pbuf = mem + OFF_PATH;
+	let mut n = buf_append(pbuf, 0, 120, str_from_mem(mem + OFF_PREFIX, prefix_len));
+	n = buf_append(pbuf, n, 120, "bootmenu.img");
+	can_open(str_from_mem(pbuf, n))
+}
+
+// -- Entry table --
+
+fn entry_addr(mem: cell, idx: cell) -> cell {
+	mem + OFF_ENTRIES + idx * ENTRY_STRIDE
+}
+
+fn add_entry(mem: cell, count: cell, kind: cell, title: &str, path: &str, sub: &str) -> cell {
+	if count >= MAX_ENTRIES {
+		return count;
+	}
+	let e = entry_addr(mem, count);
+	mem_write_u32(e + ENT_KIND, kind);
+	let tl = min(len(title), 46);
+	mem_write_u32(e + ENT_LABEL_LEN, tl);
+	if tl > 0 {
+		mem_copy(str_addr(title), e + ENT_LABEL, tl);
+	}
+	let pl = min(len(path), 78);
+	mem_write_u32(e + ENT_PATH_LEN, pl);
+	if pl > 0 {
+		mem_copy(str_addr(path), e + ENT_PATH, pl);
+	}
+	let sl = min(len(sub), 15);
+	mem_write_u32(e + ENT_SUB_LEN, sl);
+	if sl > 0 {
+		mem_copy(str_addr(sub), e + ENT_SUB, sl);
+	}
+	count + 1
+}
+
+fn entry_kind(mem: cell, idx: cell) -> cell {
+	mem_read_u32(entry_addr(mem, idx) + ENT_KIND)
+}
+
+fn entry_label(mem: cell, idx: cell) -> &str {
+	let e = entry_addr(mem, idx);
+	str_from_mem(e + ENT_LABEL, mem_read_u32(e + ENT_LABEL_LEN))
+}
+
+fn entry_path(mem: cell, idx: cell) -> &str {
+	let e = entry_addr(mem, idx);
+	str_from_mem(e + ENT_PATH, mem_read_u32(e + ENT_PATH_LEN))
+}
+
+fn entry_sub(mem: cell, idx: cell) -> &str {
+	let e = entry_addr(mem, idx);
+	str_from_mem(e + ENT_SUB, mem_read_u32(e + ENT_SUB_LEN))
+}
+
+fn is_hfs_type(t: &str) -> bool {
+	t == "Apple_HFS" || t == "Apple_HFSX" || t == "Apple_Bootstrap"
+}
+
+// -- Device discovery --
+
+fn scan_hd(mem: cell, mut count: cell) -> cell {
+	let ih = dev_open("hd:0");
+	if ih == 0 {
+		return count;
+	}
+	let sbuf = mem + OFF_SECTOR;
+	let pbuf = mem + OFF_PATH;
+	let lbuf = mem + OFF_LABEL;
+	let subbuf = mem + OFF_SUB;
+	if read_sector(ih, 1, sbuf) && is_apm_sig(sbuf) {
+		let map_cnt = clamp(mem_read_u32(sbuf + 4), 1, 32);
+		let mut p = 1;
+		while p <= map_cnt && count < MAX_ENTRIES {
+			if read_sector(ih, p, sbuf) && is_apm_sig(sbuf) {
+				let pname = str_from_mem(sbuf + 16, cstr_len(sbuf + 16, 32));
+				let ptype = str_from_mem(sbuf + 48, cstr_len(sbuf + 48, 32));
+				if pname != "BootMenu" && pname != "BootMenuUSB" && is_hfs_type(ptype) {
+					let pcnt = mem_read_u32(sbuf + 12);
+					let mut sn = buf_append(subbuf, 0, 15, "hd:");
+					sn = buf_append_uint(subbuf, sn, 15, p);
+					let sub = str_from_mem(subbuf, sn);
+
+					// Only probe for ARC's stage1.elf on small boot volumes (<= 32 MiB)
+					// so we skip slow HFS+ root lookups on huge Mac OS partitions.
+					let mut added_nt = false;
+					if pcnt <= 65536 {
+						let nt_path = build_part_path(pbuf, "hd", p, ",\\stage1.elf");
+						if can_open(nt_path) {
+							count = add_entry(mem, count, KIND_NT, "Windows NT (ARC)", nt_path, sub);
+							added_nt = true;
+						}
+					}
+					if !added_nt {
+						let mac_path = build_part_path(pbuf, "hd", p, ",\\\\:tbxi");
+						if can_open(mac_path) {
+							let title = if len(pname) > 0 {
+								let ln = buf_append(lbuf, 0, 44, pname);
+								str_from_mem(lbuf, ln)
+							} else {
+								"Mac OS"
+							};
+							count = add_entry(mem, count, KIND_DISK, title, mac_path, sub);
+						}
+					}
+				}
+			}
+			p += 1;
+		}
+	}
+	dev_close(ih);
+	count
+}
+
+fn scan_usb_part(mem: cell, count: cell, dev: &str, part: cell, pname: &str) -> cell {
+	let pbuf = mem + OFF_PATH;
+	let lbuf = mem + OFF_LABEL;
+	let subbuf = mem + OFF_SUB;
+
+	let mut sn = buf_append(subbuf, 0, 15, dev);
+	sn = buf_append_byte(subbuf, sn, 15, ':');
+	sn = buf_append_uint(subbuf, sn, 15, part);
+	let sub = str_from_mem(subbuf, sn);
+
+	let nt_path = build_part_path(pbuf, dev, part, ",\\stage1.elf");
+	if can_open(nt_path) {
+		let mut ln = buf_append(lbuf, 0, 44, "USB: Windows NT / ARC");
+		if len(pname) > 0 {
+			ln = buf_append(lbuf, ln, 44, " (");
+			ln = buf_append(lbuf, ln, 44, pname);
+			ln = buf_append(lbuf, ln, 44, ")");
+		}
+		return add_entry(mem, count, KIND_USB, str_from_mem(lbuf, ln), nt_path, sub);
+	}
+	let tbxi_path = build_part_path(pbuf, dev, part, ",\\\\:tbxi");
+	if can_open(tbxi_path) {
+		let mut ln = buf_append(lbuf, 0, 44, "USB: ");
+		if len(pname) > 0 {
+			ln = buf_append(lbuf, ln, 44, pname);
+		} else {
+			ln = buf_append(lbuf, ln, 44, "Bootable Stick");
+		}
+		return add_entry(mem, count, KIND_USB, str_from_mem(lbuf, ln), tbxi_path, sub);
+	}
+	count
+}
+
+fn scan_usb_dev(mem: cell, mut count: cell, dev: &str, full_node: &str) -> cell {
+	if !has_node(full_node) {
+		return count;
+	}
+	let pbuf = mem + OFF_PATH;
+	let raw = build_part_path(pbuf, dev, 0, "");
+	let ih = dev_open(raw);
+	if ih == 0 {
+		return count;
+	}
+	let sbuf = mem + OFF_SECTOR;
+	let mut found_apm = false;
+	if read_sector(ih, 1, sbuf) && is_apm_sig(sbuf) {
+		found_apm = true;
+		let map_cnt = clamp(mem_read_u32(sbuf + 4), 1, 16);
+		let mut p = 1;
+		while p <= map_cnt && count < MAX_ENTRIES {
+			if read_sector(ih, p, sbuf) && is_apm_sig(sbuf) {
+				let pname = str_from_mem(sbuf + 16, cstr_len(sbuf + 16, 32));
+				let ptype = str_from_mem(sbuf + 48, cstr_len(sbuf + 48, 32));
+				if pname != "BootMenu" && pname != "BootMenuUSB" && is_hfs_type(ptype) {
+					count = scan_usb_part(mem, count, dev, p, pname);
+				}
+			}
+			p += 1;
+		}
+	}
+	dev_close(ih);
+	if !found_apm {
+		count = scan_usb_part(mem, count, dev, 2, "");
+		count = scan_usb_part(mem, count, dev, 3, "");
+		count = scan_usb_part(mem, count, dev, 1, "");
+	}
+	count
+}
+
+fn scan_usb_bus(mem: cell, mut count: cell, alias: &str, d1: &str, d2: &str) -> cell {
+	let base = property("/aliases", alias);
+	if len(base) == 0 {
+		return count;
+	}
+	let buf = mem + OFF_LABEL;
+	let mut n = buf_append(buf, 0, 120, base);
+	n = buf_append(buf, n, 120, "/disk@1");
+	count = scan_usb_dev(mem, count, d1, str_from_mem(buf, n));
+
+	n = buf_append(buf, 0, 120, base);
+	n = buf_append(buf, n, 120, "/disk@2");
+	scan_usb_dev(mem, count, d2, str_from_mem(buf, n))
+}
+
+fn scan_all_usb(mem: cell, mut count: cell) -> cell {
+	count = scan_usb_bus(mem, count, "usb0", "usb0/disk@1", "usb0/disk@2");
+	count = scan_usb_bus(mem, count, "usb1", "usb1/disk@1", "usb1/disk@2");
+	count = scan_usb_bus(mem, count, "usb2", "usb2/disk@1", "usb2/disk@2");
+	let ud = property("/aliases", "ud");
+	if len(ud) > 0 {
+		count = scan_usb_dev(mem, count, "ud", ud);
+	}
+	count
+}
+
+fn scan_cd(mem: cell, count: cell) -> cell {
+	if len(property("/aliases", "cd")) == 0 {
+		return count;
+	}
+	// Avoid spinning up an empty optical drive on startup; probe on selection.
+	add_entry(mem, count, KIND_CD, "Boot from CD / DVD", "", "cd")
+}
+
+fn boot_cd() -> bool {
+	if can_open("cd:2,\\stage1.elf") {
+		return boot("cd:2,\\stage1.elf");
+	}
+	if can_open("cd:3,\\stage1.elf") {
+		return boot("cd:3,\\stage1.elf");
+	}
+	boot("cd:,\\\\:tbxi")
+}
+
+fn scan_entries(mem: cell, can_install: bool) -> cell {
+	let mut count = 0;
+	count = scan_hd(mem, count);
+	count = scan_all_usb(mem, count);
+	count = scan_cd(mem, count);
+	if can_install {
+		count = add_entry(mem, count, KIND_INSTALL, "Install Boot Menu to Internal Drive", "", "hd:0");
+	}
+	count = add_entry(mem, count, KIND_RESCAN, "Rescan USB Devices", "", "R");
+	count = add_entry(mem, count, KIND_OF, "Open Firmware Prompt", "", "O");
+	count = add_entry(mem, count, KIND_REBOOT, "Reboot", "", "B");
+	count = add_entry(mem, count, KIND_SHUTDOWN, "Shut Down", "", "X");
+	count
+}
+
+// -- Graphics & icons --
+
+fn init_palette() {
+	set_color(COL_BG, 13, 19, 31);
+	set_color(COL_CARD, 22, 32, 50);
+	set_color(COL_BORDER, 43, 59, 86);
+	set_color(COL_SEL, 29, 78, 216);
+	set_color(COL_ACCENT, 96, 165, 250);
+	set_color(COL_TEXT, 241, 245, 249);
+	set_color(COL_MUTED, 148, 163, 184);
+	set_color(COL_GREEN, 34, 197, 94);
+	set_color(COL_AMBER, 245, 158, 11);
+	set_color(COL_RED, 239, 68, 68);
+	set_color(COL_SILVER, 203, 213, 225);
+	set_color(COL_DARK, 51, 65, 85);
+	set_color(COL_HEADER, 17, 26, 43);
+}
+
+fn draw_box(x: cell, y: cell, w: cell, h: cell, fill: cell, border: cell) {
+	rect(x, y, w, h, border);
+	if w > 2 && h > 2 {
+		rect(x + 1, y + 1, w - 2, h - 2, fill);
+	}
+}
+
+// 10x10 icons drawn at 2x scale (20x20 px). Each pixel byte is a palette index.
+fn draw_icon_disk(x: cell, y: cell, bg: cell) {
+	rect(x, y, 20, 20, bg);
+	// Hard drive chassis with green activity LED.
+	bitmap("KKJJJJJJKK", x, y + 2, 10, 2);
+	bitmap("KJJJJJJJJK", x, y + 4, 10, 2);
+	bitmap("KJJKKKKJJK", x, y + 6, 10, 2);
+	bitmap("KJJKKKKJJK", x, y + 8, 10, 2);
+	bitmap("KJJJJJJJJK", x, y + 10, 10, 2);
+	bitmap("KKKKKKKKKK", x, y + 12, 10, 2);
+	bitmap("KJJJJJJGJK", x, y + 14, 10, 2);
+	bitmap("KKKKKKKKKK", x, y + 16, 10, 2);
+}
+
+fn draw_icon_nt(x: cell, y: cell, bg: cell) {
+	rect(x, y, 20, 20, bg);
+	// Four-pane window emblem.
+	bitmap("IIKKGGKK", x + 2, y + 2, 8, 2);
+	bitmap("IIKKGGKK", x + 2, y + 4, 8, 2);
+	bitmap("IIKKGGKK", x + 2, y + 6, 8, 2);
+	bitmap("KKKKKKKK", x + 2, y + 8, 8, 2);
+	bitmap("DDKKHHKK", x + 2, y + 10, 8, 2);
+	bitmap("DDKKHHKK", x + 2, y + 12, 8, 2);
+	bitmap("DDKKHHKK", x + 2, y + 14, 8, 2);
+	bitmap("KKKKKKKK", x + 2, y + 16, 8, 2);
+}
+
+fn draw_icon_usb(x: cell, y: cell, bg: cell) {
+	rect(x, y, 20, 20, bg);
+	// Metal USB plug + green body.
+	bitmap("JJJJ", x + 6, y, 4, 2);
+	bitmap("JKJJ", x + 6, y + 2, 4, 2);
+	bitmap("JJJJ", x + 6, y + 4, 4, 2);
+	bitmap("GGGGGG", x + 4, y + 6, 6, 2);
+	bitmap("GGGGGG", x + 4, y + 8, 6, 2);
+	bitmap("GGEEGG", x + 4, y + 10, 6, 2);
+	bitmap("GGGGGG", x + 4, y + 12, 6, 2);
+	bitmap("GGGGGG", x + 4, y + 14, 6, 2);
+	bitmap("GGGGGG", x + 4, y + 16, 6, 2);
+}
+
+fn draw_icon_cd(x: cell, y: cell, bg: cell) {
+	rect(x, y, 20, 20, bg);
+	bitmap("JJJJ", x + 6, y + 2, 4, 2);
+	bitmap("JJJJJJ", x + 4, y + 4, 6, 2);
+	bitmap("JJDDJJJJ", x + 2, y + 6, 8, 2);
+	bitmap("JJJKKJJJ", x + 2, y + 8, 8, 2);
+	bitmap("JJJKKJJJ", x + 2, y + 10, 8, 2);
+	bitmap("JJJJDDJJ", x + 2, y + 12, 8, 2);
+	bitmap("JJJJJJ", x + 4, y + 14, 6, 2);
+	bitmap("JJJJ", x + 6, y + 16, 4, 2);
+}
+
+fn draw_icon_install(x: cell, y: cell, bg: cell) {
+	rect(x, y, 20, 20, bg);
+	// Down arrow onto drive tray.
+	bitmap("DD", x + 8, y + 2, 2, 2);
+	bitmap("DD", x + 8, y + 4, 2, 2);
+	bitmap("DD", x + 8, y + 6, 2, 2);
+	bitmap("DDDDDD", x + 4, y + 8, 6, 2);
+	bitmap("DDDD", x + 6, y + 10, 4, 2);
+	bitmap("DD", x + 8, y + 12, 2, 2);
+	bitmap("JJJJJJJJ", x + 2, y + 16, 8, 2);
+}
+
+fn draw_icon_of(x: cell, y: cell, bg: cell) {
+	rect(x, y, 20, 20, bg);
+	// Prompt box with ">_" glyph.
+	draw_box(x + 1, y + 2, 18, 16, COL_DARK, COL_SILVER);
+	label(">", x + 4, y + 4, 1, COL_AMBER, COL_DARK);
+}
+
+fn draw_icon_reboot(x: cell, y: cell, bg: cell) {
+	rect(x, y, 20, 20, bg);
+	// Circular amber restart arrow.
+	bitmap("HHHHHH", x + 4, y + 2, 6, 2);
+	bitmap("HHKKHHHH", x + 2, y + 4, 8, 2);
+	bitmap("HHKKKKHH", x + 2, y + 6, 8, 2);
+	bitmap("HHKKKKKK", x + 2, y + 8, 8, 2);
+	bitmap("HHKKKKHH", x + 2, y + 10, 8, 2);
+	bitmap("HHKKKKHH", x + 2, y + 12, 8, 2);
+	bitmap("HHHHHHHH", x + 2, y + 14, 8, 2);
+	bitmap("HHHHHH", x + 4, y + 16, 6, 2);
+}
+
+fn draw_icon_power(x: cell, y: cell, bg: cell) {
+	rect(x, y, 20, 20, bg);
+	bitmap("II", x + 8, y + 2, 2, 2);
+	bitmap("II", x + 8, y + 4, 2, 2);
+	bitmap("II", x + 8, y + 6, 2, 2);
+	bitmap("IKKIIKKI", x + 2, y + 6, 8, 2);
+	bitmap("IKKKKKKI", x + 2, y + 8, 8, 2);
+	bitmap("IKKKKKKI", x + 2, y + 10, 8, 2);
+	bitmap("IKKKKKKI", x + 2, y + 12, 8, 2);
+	bitmap("IIIIIIII", x + 2, y + 14, 8, 2);
+}
+
+fn draw_entry_icon(kind: cell, x: cell, y: cell, bg: cell) {
+	if kind == KIND_DISK {
+		draw_icon_disk(x, y, bg);
+	} else if kind == KIND_NT {
+		draw_icon_nt(x, y, bg);
+	} else if kind == KIND_USB || kind == KIND_RESCAN {
+		draw_icon_usb(x, y, bg);
+	} else if kind == KIND_CD {
+		draw_icon_cd(x, y, bg);
+	} else if kind == KIND_INSTALL {
+		draw_icon_install(x, y, bg);
+	} else if kind == KIND_OF {
+		draw_icon_of(x, y, bg);
+	} else if kind == KIND_REBOOT {
+		draw_icon_reboot(x, y, bg);
+	} else {
+		draw_icon_power(x, y, bg);
+	}
+}
+
+fn layout_card_w() -> cell {
+	let sw = screen_width();
+	clamp(sw - 64, 480, 680)
+}
+
+fn layout_card_x() -> cell {
+	(screen_width() - layout_card_w()) / 2
+}
+
+fn draw_row(mem: cell, idx: cell, selected: bool, card_x: cell, card_w: cell, list_y: cell) {
+	let row_h = 30;
+	let ry = list_y + idx * row_h;
+	let bg = if selected { COL_SEL } else { COL_CARD };
+	let fg = if selected { COL_TEXT } else { COL_SILVER };
+	let sub_fg = if selected { COL_ACCENT } else { COL_MUTED };
+
+	rect(card_x + 10, ry, card_w - 20, row_h - 2, bg);
+	if selected {
+		rect(card_x + 10, ry, 4, row_h - 2, COL_ACCENT);
+	}
+
+	let kind = entry_kind(mem, idx);
+	draw_entry_icon(kind, card_x + 22, ry + 4, bg);
+
+	let fw = font_width();
+	let fh = font_height();
+	let ty = ry + (row_h - 2 - fh) / 2;
+
+	// Hotkey badge 1..9 for the first nine entries.
+	if idx < 9 {
+		let num_buf = mem + OFF_LABEL;
+		mem_write_u8(num_buf, '1' + idx);
+		mem_write_u8(num_buf + 1, '.');
+		label(str_from_mem(num_buf, 2), card_x + 50, ty, 1, sub_fg, bg);
+	}
+
+	let title = entry_label(mem, idx);
+	label(title, card_x + 50 + fw * 3, ty, 1, fg, bg);
+
+	let sub = entry_sub(mem, idx);
+	if len(sub) > 0 {
+		let sx = card_x + card_w - 22 - len(sub) * fw;
+		label(sub, sx, ty, 1, sub_fg, bg);
+	}
+}
+
+fn draw_status_bar(card_x: cell, card_w: cell, y: cell, msg: &str, col: cell) {
+	rect(card_x + 2, y, card_w - 4, 24, COL_HEADER);
+	let fh = font_height();
+	label(msg, card_x + 16, y + (24 - fh) / 2, 1, col, COL_HEADER);
+}
+
+fn draw_menu_gfx(mem: cell, count: cell, sel: cell, status: &str, status_col: cell) {
+	let sw = screen_width();
+	let sh = screen_height();
+	let fw = font_width();
+	let fh = font_height();
+
+	rect(0, 0, sw, sh, COL_BG);
+
+	let card_w = layout_card_w();
+	let card_x = layout_card_x();
+	let row_h = 30;
+	let header_h = 52;
+	let footer_h = 52;
+	let card_h = min(sh - 32, header_h + count * row_h + 20 + footer_h);
+	let card_y = max(16, (sh - card_h) / 2);
+
+	draw_box(card_x, card_y, card_w, card_h, COL_CARD, COL_BORDER);
+	rect(card_x + 1, card_y + 1, card_w - 2, header_h, COL_HEADER);
+	rect(card_x + 1, card_y + header_h, card_w - 2, 2, COL_ACCENT);
+
+	label("MACINTOSH BOOT MENU", card_x + 18, card_y + 10, 2, COL_TEXT, COL_HEADER);
+
+	let model = property("/", "model");
+	if len(model) > 0 {
+		let mx = card_x + card_w - 18 - len(model) * fw;
+		label(model, mx, card_y + 10, 1, COL_ACCENT, COL_HEADER);
+	}
+	let of_ver = property("/openprom", "model");
+	if len(of_ver) > 0 {
+		let ox = card_x + card_w - 18 - len(of_ver) * fw;
+		label(of_ver, ox, card_y + 10 + fh + 2, 1, COL_MUTED, COL_HEADER);
+	}
+
+	let list_y = card_y + header_h + 12;
+	let mut i = 0;
+	while i < count {
+		draw_row(mem, i, i == sel, card_x, card_w, list_y);
+		i += 1;
+	}
+
+	let foot_y = card_y + card_h - footer_h;
+	rect(card_x + 1, foot_y, card_w - 2, 1, COL_BORDER);
+	draw_status_bar(card_x, card_w, foot_y + 2, status, status_col);
+
+	let hint_y = foot_y + 28;
+	rect(card_x + 1, hint_y, card_w - 2, 22, COL_CARD);
+	label(
+		"Up/Down: Select  Enter: Boot  R: Rescan USB  O: OF Prompt",
+		card_x + 16,
+		hint_y + (22 - fh) / 2,
+		1,
+		COL_MUTED,
+		COL_CARD,
+	);
+}
+
+fn draw_menu_text(mem: cell, count: cell, sel: cell, status: &str) {
+	println("");
+	println("=== MACINTOSH BOOT MENU (", property("/", "model"), ") ===");
+	let mut i = 0;
+	while i < count {
+		if i == sel {
+			print(" > ");
+		} else {
+			print("   ");
+		}
+		if i < 9 {
+			emit('1' + i);
+			print(". ");
+		}
+		print(entry_label(mem, i));
+		let sub = entry_sub(mem, i);
+		if len(sub) > 0 {
+			print("  [", sub, "]");
+		}
+		println("");
+		i += 1;
+	}
+	if len(status) > 0 {
+		println("Status: ", status);
+	}
+	println("Keys: j/k or arrows, 1-9, Enter, R=Rescan USB, O=OF Prompt");
+}
+
+// -- Input handling --
+
+fn read_input_key() -> cell {
+	let k = read_key();
+	if k != KEY_ESC {
+		return k;
+	}
+	// Briefly wait for CSI sequence (ESC [ A / ESC [ B) on arrow keys.
+	let deadline = get_msecs() + 40;
+	while !key_pressed() && get_msecs() < deadline {
+		ms(5);
+	}
+	if !key_pressed() {
+		return KEY_ESC;
+	}
+	let k2 = read_key();
+	if k2 != '[' {
+		return k2;
+	}
+	let deadline2 = get_msecs() + 40;
+	while !key_pressed() && get_msecs() < deadline2 {
+		ms(5);
+	}
+	if !key_pressed() {
+		return KEY_ESC;
+	}
+	let k3 = read_key();
+	if k3 == 'A' {
+		return KEY_UP;
+	}
+	if k3 == 'B' {
+		return KEY_DOWN;
+	}
+	k3
+}
+
+// -- Built-in USB-to-Internal-Drive Installer --
+
+fn draw_install_screen(gfx: bool, title: &str, l1: &str, l2: &str, l3: &str, l4: &str, col: cell) {
+	if !gfx {
+		println("");
+		println("=== ", title, " ===");
+		if len(l1) > 0 { println(l1); }
+		if len(l2) > 0 { println(l2); }
+		if len(l3) > 0 { println(l3); }
+		if len(l4) > 0 { println(l4); }
+		return;
+	}
+	let sw = screen_width();
+	let sh = screen_height();
+	let card_w = layout_card_w();
+	let card_x = layout_card_x();
+	let card_h = 260;
+	let card_y = max(16, (sh - card_h) / 2);
+
+	rect(0, 0, sw, sh, COL_BG);
+	draw_box(card_x, card_y, card_w, card_h, COL_CARD, COL_BORDER);
+	rect(card_x + 1, card_y + 1, card_w - 2, 46, COL_HEADER);
+	rect(card_x + 1, card_y + 47, card_w - 2, 2, col);
+	label(title, card_x + 18, card_y + 14, 2, COL_TEXT, COL_HEADER);
+
+	label(l1, card_x + 22, card_y + 72, 1, COL_TEXT, COL_CARD);
+	label(l2, card_x + 22, card_y + 100, 1, COL_SILVER, COL_CARD);
+	label(l3, card_x + 22, card_y + 128, 1, COL_MUTED, COL_CARD);
+	label(l4, card_x + 22, card_y + 184, 1, col, COL_CARD);
+}
+
+fn draw_progress(gfx: bool, done: cell, total: cell) {
+	if !gfx {
+		if done % 10 == 0 {
+			print(".");
+		}
+		return;
+	}
+	let sh = screen_height();
+	let card_w = layout_card_w();
+	let card_x = layout_card_x();
+	let card_y = max(16, (sh - 260) / 2);
+	let bar_x = card_x + 22;
+	let bar_y = card_y + 152;
+	let bar_w = card_w - 44;
+	draw_box(bar_x, bar_y, bar_w, 20, COL_DARK, COL_BORDER);
+	let fill_w = ((bar_w - 4) * done) / total;
+	if fill_w > 0 {
+		rect(bar_x + 2, bar_y + 2, fill_w, 16, COL_GREEN);
+	}
+}
+
+fn read_exact(ih: cell, buf: cell, want: cell) -> bool {
+	let mut got = 0;
+	while got < want {
+		let r = dev_read(ih, buf + got, want - got);
+		if r <= 0 {
+			return false;
+		}
+		got += r;
+	}
+	true
+}
+
+fn write_apm_entry(buf: cell, map_cnt: cell, start: cell, cnt: cell, name: &str, ptype: &str) {
+	mem_fill(buf, 512, 0);
+	mem_write_u8(buf, 0x50);
+	mem_write_u8(buf + 1, 0x4d);
+	mem_write_u32(buf + 4, map_cnt);
+	mem_write_u32(buf + 8, start);
+	mem_write_u32(buf + 12, cnt);
+	mem_copy(str_addr(name), buf + 16, min(len(name), 31));
+	mem_copy(str_addr(ptype), buf + 48, min(len(ptype), 31));
+	mem_write_u32(buf + 80, 0);
+	mem_write_u32(buf + 84, cnt);
+	// Valid + allocated + readable + writable.
+	mem_write_u32(buf + 88, 0x33);
+}
+
+fn run_installer(mem: cell, prefix_len: cell, gfx: bool) {
+	let sbuf = mem + OFF_SECTOR;
+	let pbuf = mem + OFF_PATH;
+	let lbuf = mem + OFF_LABEL;
+
+	let hd = dev_open("hd:0");
+	if hd == 0 {
+		draw_install_screen(
+			gfx,
+			"INSTALL FAILED",
+			"Could not open internal drive hd:0.",
+			"",
+			"",
+			"Press any key to return to the menu.",
+			COL_RED,
+		);
+		read_input_key();
+		return;
+	}
+
+	if !read_sector(hd, 1, sbuf) || !is_apm_sig(sbuf) {
+		dev_close(hd);
+		draw_install_screen(
+			gfx,
+			"INSTALL FAILED",
+			"Internal drive hd:0 does not have an Apple Partition Map.",
+			"",
+			"",
+			"Press any key to return to the menu.",
+			COL_RED,
+		);
+		read_input_key();
+		return;
+	}
+
+	let map_cnt = mem_read_u32(sbuf + 4);
+	let map_cap = mem_read_u32(sbuf + 12);
+	let mut existing_part = 0;
+	let mut existing_start = 0;
+	let mut free_part = 0;
+	let mut free_start = 0;
+	let mut free_cnt = 0;
+
+	let mut p = 1;
+	while p <= map_cnt && p <= 63 {
+		if read_sector(hd, p, sbuf) && is_apm_sig(sbuf) {
+			let pstart = mem_read_u32(sbuf + 8);
+			let pcnt = mem_read_u32(sbuf + 12);
+			let pname = str_from_mem(sbuf + 16, cstr_len(sbuf + 16, 32));
+			let ptype = str_from_mem(sbuf + 48, cstr_len(sbuf + 48, 32));
+			if pname == "BootMenu" && pcnt >= BOOTMENU_SECTORS && existing_part == 0 {
+				existing_part = p;
+				existing_start = pstart;
+			}
+			if ptype == "Apple_Free" && pcnt >= BOOTMENU_SECTORS && free_part == 0 {
+				free_part = p;
+				free_start = pstart;
+				free_cnt = pcnt;
+			}
+		}
+		p += 1;
+	}
+	dev_close(hd);
+
+	// Mode 1: update existing BootMenu in place.
+	// Mode 2: replace exact-size Apple_Free slot.
+	// Mode 3: split Apple_Free and append a new BootMenu slot.
+	let mut mode = 0;
+	let mut target_part = 0;
+	let mut target_start = 0;
+	if existing_part > 0 {
+		mode = 1;
+		target_part = existing_part;
+		target_start = existing_start;
+	} else if free_part > 0 && free_cnt == BOOTMENU_SECTORS {
+		mode = 2;
+		target_part = free_part;
+		target_start = free_start;
+	} else if free_part > 0 && map_cnt < map_cap && map_cnt < 63 {
+		mode = 3;
+		target_part = map_cnt + 1;
+		target_start = free_start;
+	}
+
+	if mode == 0 {
+		draw_install_screen(
+			gfx,
+			"NO FREE SPACE FOUND",
+			"No existing BootMenu or 800 KiB Apple_Free gap on hd:0.",
+			"Refusing to modify any Mac OS or Windows NT partitions.",
+			"Leave at least 1 MiB of Apple_Free space to auto-install.",
+			"Press any key to return to the menu.",
+			COL_AMBER,
+		);
+		read_input_key();
+		return;
+	}
+
+	let mut ln = 0;
+	if mode == 1 {
+		ln = buf_append(lbuf, ln, 70, "Action: Update existing BootMenu at hd:");
+	} else {
+		ln = buf_append(lbuf, ln, 70, "Action: Create 800 KiB BootMenu at hd:");
+	}
+	ln = buf_append_uint(lbuf, ln, 70, target_part);
+	let line1 = str_from_mem(lbuf, ln);
+
+	let mut pn = buf_append(pbuf, 0, 70, "NVRAM boot-device will be set to hd:");
+	pn = buf_append_uint(pbuf, pn, 70, target_part);
+	pn = buf_append(pbuf, pn, 70, ",\\\\:tbxi");
+	let line2 = str_from_mem(pbuf, pn);
+
+	draw_install_screen(
+		gfx,
+		"INSTALL BOOT MENU",
+		line1,
+		line2,
+		"Existing Mac OS and Windows NT partitions are untouched.",
+		"Press Y to install, or any other key to cancel.",
+		COL_ACCENT,
+	);
+
+	let confirm = read_input_key();
+	if ascii_lower(confirm) != 'y' {
+		return;
+	}
+
+	draw_install_screen(
+		gfx,
+		"INSTALLING...",
+		"Writing 800 KiB BootMenu HFS volume to hd:0...",
+		line2,
+		"Do not power off or unplug the USB stick.",
+		"",
+		COL_GREEN,
+	);
+
+	// Open bootmenu.img from the booted volume.
+	let mut src_len = buf_append(pbuf, 0, 120, str_from_mem(mem + OFF_PREFIX, prefix_len));
+	src_len = buf_append(pbuf, src_len, 120, "bootmenu.img");
+	let src = dev_open(str_from_mem(pbuf, src_len));
+	let dst = dev_open("hd:0");
+	if src == 0 || dst == 0 {
+		dev_close(src);
+		dev_close(dst);
+		draw_install_screen(
+			gfx,
+			"INSTALL FAILED",
+			"Could not open bootmenu.img or hd:0 for writing.",
+			"",
+			"",
+			"Press any key to return to the menu.",
+			COL_RED,
+		);
+		read_input_key();
+		return;
+	}
+
+	let chunk_buf = alloc_mem(COPY_CHUNK);
+	let mut ok = chunk_buf != 0;
+	let mut c = 0;
+	while ok && c < COPY_CHUNKS {
+		let sec = target_start + c * 32;
+		if !read_exact(src, chunk_buf, COPY_CHUNK) {
+			ok = false;
+		} else if !sector_seek(dst, sec) {
+			ok = false;
+		} else if dev_write(dst, chunk_buf, COPY_CHUNK) != COPY_CHUNK {
+			ok = false;
+		} else {
+			c += 1;
+			draw_progress(gfx, c, COPY_CHUNKS);
+		}
+	}
+	if chunk_buf != 0 {
+		free_mem(chunk_buf, COPY_CHUNK);
+	}
+	dev_close(src);
+
+	// Update APM only after the HFS payload is safely on disk.
+	if ok && mode == 2 {
+		write_apm_entry(sbuf, map_cnt, target_start, BOOTMENU_SECTORS, "BootMenu", "Apple_Bootstrap");
+		ok = write_sector(dst, target_part, sbuf);
+	} else if ok && mode == 3 {
+		let new_map_cnt = map_cnt + 1;
+		// Shrink the Apple_Free entry first.
+		if read_sector(dst, free_part, sbuf) && is_apm_sig(sbuf) {
+			let rem = free_cnt - BOOTMENU_SECTORS;
+			mem_write_u32(sbuf + 4, new_map_cnt);
+			mem_write_u32(sbuf + 8, free_start + BOOTMENU_SECTORS);
+			mem_write_u32(sbuf + 12, rem);
+			mem_write_u32(sbuf + 84, rem);
+			ok = write_sector(dst, free_part, sbuf);
+		} else {
+			ok = false;
+		}
+		// Write the new BootMenu partition entry.
+		if ok {
+			write_apm_entry(
+				sbuf,
+				new_map_cnt,
+				target_start,
+				BOOTMENU_SECTORS,
+				"BootMenu",
+				"Apple_Bootstrap",
+			);
+			ok = write_sector(dst, target_part, sbuf);
+		}
+		// Update pmMapBlkCnt across all existing entries.
+		let mut i = 1;
+		while ok && i <= map_cnt {
+			if i != free_part {
+				if read_sector(dst, i, sbuf) && is_apm_sig(sbuf) {
+					mem_write_u32(sbuf + 4, new_map_cnt);
+					ok = write_sector(dst, i, sbuf);
+				} else {
+					ok = false;
+				}
+			}
+			i += 1;
+		}
+	}
+	dev_close(dst);
+
+	if !ok {
+		draw_install_screen(
+			gfx,
+			"INSTALL FAILED",
+			"I/O error while writing BootMenu to hd:0.",
+			"",
+			"",
+			"Press any key to return to the menu.",
+			COL_RED,
+		);
+		read_input_key();
+		return;
+	}
+
+	let bdev = build_part_path(pbuf, "hd", target_part, ",\\\\:tbxi");
+	let nv_ok = set_nvram("boot-device", bdev);
+	let _ab_ok = set_nvram("auto-boot?", "true");
+	let verify_ok = can_open(bdev);
+
+	if nv_ok && verify_ok {
+		draw_install_screen(
+			gfx,
+			"INSTALL COMPLETE",
+			"Boot Menu installed and verified on internal drive!",
+			bdev,
+			"Unplug the USB stick before rebooting.",
+			"Press Enter to reboot, or Esc to return to menu.",
+			COL_GREEN,
+		);
+	} else {
+		draw_install_screen(
+			gfx,
+			"INSTALL COMPLETE (CHECK NVRAM)",
+			"BootMenu partition written, but NVRAM or verify failed.",
+			bdev,
+			"You can boot manually or setenv boot-device from OF.",
+			"Press Enter to reboot, or Esc to return to menu.",
+			COL_AMBER,
+		);
+	}
+	let done_key = read_input_key();
+	if done_key == 13 || done_key == 10 {
+		if gfx {
+			screen_close();
+		}
+		reboot();
+	}
+}
+
+// -- Main loop --
+
+fn main() {
+	let mem = alloc_mem(MEM_SIZE);
+	if mem == 0 {
+		println("Boot Menu: alloc-mem failed");
+		return;
+	}
+
+	let gfx = screen_open();
+	if gfx {
+		init_palette();
+		let sw = screen_width();
+		let sh = screen_height();
+		rect(0, 0, sw, sh, COL_BG);
+		let card_w = layout_card_w();
+		let card_x = layout_card_x();
+		let card_y = max(16, (sh - 120) / 2);
+		draw_box(card_x, card_y, card_w, 120, COL_CARD, COL_BORDER);
+		rect(card_x + 1, card_y + 1, card_w - 2, 52, COL_HEADER);
+		rect(card_x + 1, card_y + 52, card_w - 2, 2, COL_ACCENT);
+		label("MACINTOSH BOOT MENU", card_x + 18, card_y + 10, 2, COL_TEXT, COL_HEADER);
+		label("Scanning drives...", card_x + 18, card_y + 76, 1, COL_AMBER, COL_CARD);
+	}
+
+	let prefix_len = extract_boot_prefix(mem);
+	let can_install = has_installer_img(mem, prefix_len);
+	let mut count = scan_entries(mem, can_install);
+	let mut sel = 0;
+
+	// Auto-boot countdown only when there is an actual OS/USB entry first
+	// and we are NOT running from the USB installer stick.
+	let mut auto_boot = !can_install && count > 0 && entry_kind(mem, 0) <= KIND_USB;
+	let mut deadline = get_msecs() + AUTO_BOOT_SECS * 1000;
+	let mut last_sec = AUTO_BOOT_SECS;
+
+	let mut running = true;
+	let mut need_redraw = true;
+	let mut status_col = COL_MUTED;
+	let mut status_mode = 0;
+	// status_mode: 0 = ready/countdown, 1 = rescanned, 2 = boot failed
+
+	while running {
+		if need_redraw {
+			let sbuf = mem + OFF_SUB;
+			let status = if auto_boot {
+				let mut n = buf_append(sbuf, 0, 60, "Auto-booting in ");
+				n = buf_append_uint(sbuf, n, 60, last_sec);
+				n = buf_append(sbuf, n, 60, "s... (press any key to cancel)");
+				status_col = COL_AMBER;
+				str_from_mem(sbuf, n)
+			} else if status_mode == 1 {
+				status_col = COL_GREEN;
+				"USB buses rescanned."
+			} else if status_mode == 2 {
+				status_col = COL_RED;
+				"Boot failed. Check device or press R to rescan USB."
+			} else if can_install {
+				status_col = COL_ACCENT;
+				"Running from USB. Select Install to copy to hd:0."
+			} else {
+				status_col = COL_MUTED;
+				"Select a boot target and press Enter."
+			};
+
+			if gfx {
+				draw_menu_gfx(mem, count, sel, status, status_col);
+			} else {
+				draw_menu_text(mem, count, sel, status);
+			}
+			need_redraw = false;
+		}
+
+		let mut key = 0;
+		if auto_boot {
+			while auto_boot && !key_pressed() {
+				let now = get_msecs();
+				if now >= deadline {
+					auto_boot = false;
+					key = 13;
+				} else {
+					let rem = (deadline - now + 999) / 1000;
+					if rem != last_sec {
+						last_sec = rem;
+						let sbuf = mem + OFF_SUB;
+						let mut n = buf_append(sbuf, 0, 60, "Auto-booting in ");
+						n = buf_append_uint(sbuf, n, 60, last_sec);
+						n = buf_append(sbuf, n, 60, "s... (press any key to cancel)");
+						if gfx {
+							let sh = screen_height();
+							let card_w = layout_card_w();
+							let card_x = layout_card_x();
+							let card_h = min(sh - 32, 52 + count * 30 + 20 + 52);
+							let card_y = max(16, (sh - card_h) / 2);
+							let foot_y = card_y + card_h - 52;
+							draw_status_bar(card_x, card_w, foot_y + 2, str_from_mem(sbuf, n), COL_AMBER);
+						}
+					}
+					ms(25);
+				}
+			}
+			if key == 0 {
+				auto_boot = false;
+				key = read_input_key();
+				status_mode = 0;
+				need_redraw = true;
+			}
+		} else {
+			key = read_input_key();
+		}
+
+		let lk = ascii_lower(key);
+		let mut activate = false;
+
+		if key == KEY_UP || lk == 'k' || lk == 'w' || key == 16 {
+			let prev = sel;
+			sel = if sel > 0 { sel - 1 } else { count - 1 };
+			if gfx && !need_redraw {
+				let sh = screen_height();
+				let card_w = layout_card_w();
+				let card_x = layout_card_x();
+				let card_h = min(sh - 32, 52 + count * 30 + 20 + 52);
+				let card_y = max(16, (sh - card_h) / 2);
+				let list_y = card_y + 64;
+				draw_row(mem, prev, false, card_x, card_w, list_y);
+				draw_row(mem, sel, true, card_x, card_w, list_y);
+			} else {
+				need_redraw = true;
+			}
+		} else if key == KEY_DOWN || lk == 'j' || lk == 's' || key == 14 {
+			let prev = sel;
+			sel = if sel + 1 < count { sel + 1 } else { 0 };
+			if gfx && !need_redraw {
+				let sh = screen_height();
+				let card_w = layout_card_w();
+				let card_x = layout_card_x();
+				let card_h = min(sh - 32, 52 + count * 30 + 20 + 52);
+				let card_y = max(16, (sh - card_h) / 2);
+				let list_y = card_y + 64;
+				draw_row(mem, prev, false, card_x, card_w, list_y);
+				draw_row(mem, sel, true, card_x, card_w, list_y);
+			} else {
+				need_redraw = true;
+			}
+		} else if key >= '1' && key <= '9' {
+			let idx = key - '1';
+			if idx < count {
+				sel = idx;
+				activate = true;
+			}
+		} else if key == 13 || key == 10 || key == ' ' {
+			activate = true;
+		} else if lk == 'r' {
+			if gfx {
+				let sh = screen_height();
+				let card_w = layout_card_w();
+				let card_x = layout_card_x();
+				let card_h = min(sh - 32, 52 + count * 30 + 20 + 52);
+				let card_y = max(16, (sh - card_h) / 2);
+				let foot_y = card_y + card_h - 52;
+				draw_status_bar(card_x, card_w, foot_y + 2, "Probing USB buses...", COL_AMBER);
+			}
+			probe_usb();
+			count = scan_entries(mem, can_install);
+			sel = clamp(sel, 0, count - 1);
+			status_mode = 1;
+			need_redraw = true;
+		} else if lk == 'i' && can_install {
+			run_installer(mem, prefix_len, gfx);
+			count = scan_entries(mem, can_install);
+			sel = clamp(sel, 0, count - 1);
+			status_mode = 0;
+			need_redraw = true;
+		} else if lk == 'o' || key == KEY_ESC {
+			running = false;
+		} else if lk == 'b' {
+			if gfx {
+				screen_close();
+			}
+			reboot();
+		} else if lk == 'x' {
+			if gfx {
+				screen_close();
+			}
+			shutdown();
+		}
+
+		if activate && sel < count {
+			let kind = entry_kind(mem, sel);
+			if kind == KIND_INSTALL {
+				run_installer(mem, prefix_len, gfx);
+				count = scan_entries(mem, can_install);
+				sel = clamp(sel, 0, count - 1);
+				status_mode = 0;
+				need_redraw = true;
+			} else if kind == KIND_RESCAN {
+				probe_usb();
+				count = scan_entries(mem, can_install);
+				sel = clamp(sel, 0, count - 1);
+				status_mode = 1;
+				need_redraw = true;
+			} else if kind == KIND_OF {
+				running = false;
+			} else if kind == KIND_REBOOT {
+				if gfx {
+					screen_close();
+				}
+				reboot();
+			} else if kind == KIND_SHUTDOWN {
+				if gfx {
+					screen_close();
+				}
+				shutdown();
+			} else if kind == KIND_CD {
+				if gfx {
+					screen_close();
+				}
+				println("Booting CD / DVD ...");
+				let _ok = boot_cd();
+				if gfx {
+					let _re = screen_open();
+					init_palette();
+				}
+				status_mode = 2;
+				need_redraw = true;
+			} else {
+				let target = entry_path(mem, sel);
+				if gfx {
+					screen_close();
+				}
+				println("Booting ", target, " ...");
+				let _ok = boot(target);
+				// Only reached if boot failed or returned.
+				if gfx {
+					let _re = screen_open();
+					init_palette();
+				}
+				status_mode = 2;
+				need_redraw = true;
+			}
+		}
+	}
+
+	if gfx {
+		screen_close();
+	}
+	free_mem(mem, MEM_SIZE);
+}

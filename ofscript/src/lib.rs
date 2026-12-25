@@ -93,6 +93,24 @@ fn resolve(
 /// Compile a script with a parameterless `fn main()`. The returned program
 /// defines its words and invokes main once, without changing the numeric base.
 pub fn compile(source: &str, format: Format) -> Result<String> {
+	compile_inner(source, format, "OFScript")
+}
+
+/// Compile a CHRP boot script with a custom `<DESCRIPTION>` tag.
+pub fn compile_chrp(source: &str, description: &str) -> Result<String> {
+	if description.is_empty()
+		|| description.contains(['<', '>', '&', '\r', '\n'])
+		|| !description.is_ascii()
+	{
+		return Err(Error::new(
+			Span::call_site(),
+			"CHRP description must be non-empty single-line ASCII without <, >, or &",
+		));
+	}
+	compile_inner(source, Format::Chrp, description)
+}
+
+fn compile_inner(source: &str, format: Format, description: &str) -> Result<String> {
 	let file = syn::parse_file(source)?;
 	let symbols = Symbols::collect(&file)?;
 	let mut defs = BTreeMap::new();
@@ -118,17 +136,18 @@ pub fn compile(source: &str, format: Format) -> Result<String> {
 
 	let mut output = String::new();
 	if format == Format::Chrp {
-		output.push_str(
+		writeln!(
+			output,
 			"<CHRP-BOOT>
 <COMPATIBLE>
 MacRISC MacRISC3 MacRISC4
 </COMPATIBLE>
 <DESCRIPTION>
-OFScript
+{description}
 </DESCRIPTION>
-<BOOT-SCRIPT>
-",
-		);
+<BOOT-SCRIPT>"
+		)
+		.expect("writing to String");
 	}
 	let helpers: BTreeSet<_> = ordered.iter().flat_map(|def| &def.helpers).collect();
 	let mut prelude = forth::Forth::new(format);
