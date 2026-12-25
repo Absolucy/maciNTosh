@@ -219,20 +219,25 @@ static void PrintDevices(ULONG DiskCount, ULONG CdromCount) {
 	if (SysPart[0] != 0) printf(" System partition: %s\r\n", SysPart);
 }
 
-static bool TrySetupLoader(PVENDOR_VECTOR_TABLE Api, PCHAR Alias, PCHAR Path, size_t PathSize) {
-	PCHAR Device = ArcEnvGetDevice(Alias);
-	if (Device == NULL) return false;
-	// printed first, so a slow optical or Zip drive shows where it's stuck
-	printf(" Checking %s\r\n", Alias);
-	snprintf(Path, PathSize, "%s\\ppc\\setupldr", Device);
+static bool TryLoaderPath(PVENDOR_VECTOR_TABLE Api, PCHAR Device, const char *RelPath, PCHAR Path, size_t PathSize) {
+	snprintf(Path, PathSize, "%s%s", Device, RelPath);
 	U32LE FileId;
 	if (ARC_FAIL(Api->OpenRoutine(Path, ArcOpenReadOnly, &FileId))) return false;
 	Api->CloseRoutine(FileId.v);
 	return true;
 }
 
-// First \ppc\setupldr found, hard disk partitions before optical drives, in
-// the order the device list prints them.
+static bool TrySetupLoader(PVENDOR_VECTOR_TABLE Api, PCHAR Alias, PCHAR Path, size_t PathSize) {
+	PCHAR Device = ArcEnvGetDevice(Alias);
+	if (Device == NULL) return false;
+	// printed first, so a slow optical or Zip drive shows where it's stuck
+	printf(" Checking %s\r\n", Alias);
+	if (TryLoaderPath(Api, Device, "\\ppc\\setupldr", Path, PathSize)) return true;
+	return TryLoaderPath(Api, Device, "\\xp\\osloader.exe", Path, PathSize);
+}
+
+// First \ppc\setupldr or \xp\osloader.exe found, hard disk partitions before
+// optical drives, in the order the device list prints them.
 static bool FindSetupLoader(PVENDOR_VECTOR_TABLE Api, ULONG DiskCount, ULONG CdromCount, PCHAR Path, size_t PathSize) {
 	char Alias[16];
 	for (ULONG Hd = 0; Hd < DiskCount; Hd++) {
@@ -597,7 +602,7 @@ static void ArcMain() {
 			ArcSetPosition(3, 0);
 			if (!FindSetupLoader(Api, DiskCount, CdromCount, PathName, sizeof(PathName))) {
 				ArcSetScreenColour(ArcColourCyan, ArcColourBlack);
-				printf(" No \\ppc\\setupldr on any disk or CD");
+				printf(" No \\ppc\\setupldr or \\xp\\osloader.exe on any disk or CD");
 				ArcSetScreenColour(ArcColourWhite, ArcColourBlue);
 				IOSKBD_ReadChar();
 				continue;

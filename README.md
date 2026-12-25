@@ -99,7 +99,7 @@ Gossamer firmware and loaders are retained from upstream. The newer Mac99 driver
 - **Internal IDE:** Mac I/O IDE and ATA-6 (Intrepid, U2) controllers forked from OpenBIOS. Supports LBA48 past 128 GiB up to 4,294,967,295 sectors (just under 2 TiB at 512 bytes/sector). The NT boot partition still has an 8030 MiB CHS limit. PCI IDE controllers are not supported.
 - **SCSI (pre-Mac99):** MESH SCSI controller on Gossamer systems.
 - **USB OHCI (Mac99):** Keyboard and USB mass storage support in `arcunin` (broken and disabled on pre-Mac99 systems).
-- **Mac99 firmware additions:** Standard PE image loading (for `arcpart.exe`), off-target partition metadata backup and verification, and a `Start Windows NT Setup` menu entry that locates `\ppc\setupldr` on USB or optical media.
+- **Mac99 firmware additions:** Standard PE image loading (for `arcpart.exe`), off-target partition metadata backup and verification, and a `Start Windows NT Setup` menu entry that locates `\ppc\setupldr` or `\xp\osloader.exe` on USB or optical media.
 
 ### Windows NT 4.0 drivers in this repository
 
