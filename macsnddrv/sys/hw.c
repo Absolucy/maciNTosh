@@ -1,5 +1,39 @@
 // Hardware layer for Apple KeyLargo/Heathrow DAVBus (AWACS/Screamer) and DBDMA.
 #include "macsnd_sys.h"
+#include <runtime.h>
+#include <macinfo.h>
+
+static BOOLEAN MacSndModelEquals(const char *Model, const char *Expected) {
+    while (*Expected != '\0') {
+        if (*Model != *Expected) {
+            return FALSE;
+        }
+        Model++;
+        Expected++;
+    }
+    return (BOOLEAN)(*Model == '\0');
+}
+
+static ULONG MacSndDetectHwModel(VOID) {
+    PVOID *rb = RUNTIME_BLOCK;
+    const MAC_BOOT *mb;
+
+    if (rb == NULL) {
+        return MACSND_HW_OTHER;
+    }
+    mb = (const MAC_BOOT *)rb[MAC_SLOT];
+    if (mb == NULL || mb->Magic != MAC_BOOT_MAGIC) {
+        return MACSND_HW_OTHER;
+    }
+    if (MacSndModelEquals(mb->Model, "PowerMac2,1")) {
+        return MACSND_HW_IMAC1;
+    }
+    if (MacSndModelEquals(mb->Model, "PowerMac2,2") ||
+        MacSndModelEquals(mb->Model, "PowerMac4,1")) {
+        return MACSND_HW_IMAC2;
+    }
+    return MACSND_HW_OTHER;
+}
 
 // Native AWACS/Screamer hardware sample rate table (indices 0..7).
 static const ULONG s_AwacsRates[8] = {
@@ -109,12 +143,18 @@ static VOID MacSndWriteCodecRaw(PMACSND_DEVEXT Dev, ULONG RegIdx, ULONG Data) {
     ULONG cmd = ((RegIdx & 0x7u) << AWACS_CC_ADDR_SHIFT) | (Data & AWACS_CC_DATA_MASK);
 
     if (Dev->IsScreamer) {
+        // CS4210 recalibration can hold VALID low well past 20 ms; wait up to 2 s at passive IRQL.
+        BOOLEAN canSleep = (BOOLEAN)(KeGetCurrentIrql() < DISPATCH_LEVEL);
         for (timeout = 0; timeout < 2000u; timeout++) {
             ULONG st = MacSndRead32L(Dev, Dev->AwacsBase + AWACS_REG_CODEC_STAT);
             if ((st & AWACS_STAT_VALID) != 0) {
                 break;
             }
-            KeStallExecutionProcessor(10);
+            if (canSleep) {
+                MacSndSleepMs(1u);
+            } else {
+                KeStallExecutionProcessor(10);
+            }
         }
     }
 
@@ -147,7 +187,7 @@ static BOOLEAN MacSndDetectMacIo(PMACSND_DEVEXT Dev) {
 
     slot.u.AsULONG = 0;
 
-    for (bus = 0; bus < 4u; bus++) {
+    for (bus = 0; bus < 16u; bus++) {
         for (dev = 0; dev < PCI_MAX_DEVICES; dev++) {
             ULONG got;
             USHORT did;
@@ -271,7 +311,7 @@ VOID MacSndDmaStart(PMACSND_DEVEXT Dev) {
         );
 }
 
-static VOID MacSndDmaFlushFifoWithStop(PMACSND_DEVEXT Dev) {
+VOID MacSndDmaFlushFifoWithStop(PMACSND_DEVEXT Dev) {
     PUCHAR stopDesc = Dev->StopDescVirt;
 
     MacSndDmaStop(Dev);
@@ -331,7 +371,37 @@ VOID MacSndHwApplyMixer(PMACSND_DEVEXT Dev) {
     MacSndWriteCodecReg(Dev, 4u, volReg);
 
     r1 |= (AWACS_R1_MUTE_HEADPHONE | AWACS_R1_MUTE_SPEAKER);
-    if (!muted) {
+    if (Dev->HwModel == MACSND_HW_IMAC1 || Dev->HwModel == MACSND_HW_IMAC2) {
+        // Slot-loading iMac G3 uses PAROUT1 to gate the internal speaker amp:
+        // active-high mute on PowerMac2,1 (IMAC1), active-low mute on PowerMac2,2/4,1 (IMAC2).
+        // Front headphone jacks share Route C (SPK); side line-out uses Route A (HD).
+        if (Dev->HwModel == MACSND_HW_IMAC1) {
+            r1 |= AWACS_R1_PAROUT1;
+        } else {
+            r1 &= ~AWACS_R1_PAROUT1;
+        }
+
+        if (!muted) {
+            if (Dev->OutputRoute == MACSND_SPEAKER ||
+                (Dev->OutputRoute == MACSND_AUTO && !Dev->HeadphonePlugged)) {
+                r1 &= ~AWACS_R1_MUTE_SPEAKER;
+                if (Dev->HwModel == MACSND_HW_IMAC1) {
+                    r1 &= ~AWACS_R1_PAROUT1;
+                } else {
+                    r1 |= AWACS_R1_PAROUT1;
+                }
+            } else if (Dev->OutputRoute == MACSND_HEADPHONE) {
+                r1 &= ~(AWACS_R1_MUTE_HEADPHONE | AWACS_R1_MUTE_SPEAKER);
+            } else {
+                if ((Dev->ImacJackSense & AWACS_SENSE_IMAC_SIDE) != 0u) {
+                    r1 &= ~AWACS_R1_MUTE_HEADPHONE;
+                }
+                if ((Dev->ImacJackSense & (AWACS_SENSE_IMAC_HP_L | AWACS_SENSE_IMAC_HP_R)) != 0u) {
+                    r1 &= ~AWACS_R1_MUTE_SPEAKER;
+                }
+            }
+        }
+    } else if (!muted) {
         if (Dev->OutputRoute == MACSND_SPEAKER) {
             r1 &= ~AWACS_R1_MUTE_SPEAKER;
         } else if (Dev->OutputRoute == MACSND_HEADPHONE || Dev->HeadphonePlugged) {
@@ -346,10 +416,18 @@ VOID MacSndHwApplyMixer(PMACSND_DEVEXT Dev) {
 
 VOID MacSndHwUpdateAutomute(PMACSND_DEVEXT Dev) {
     ULONG stat = MacSndRead32L(Dev, Dev->AwacsBase + AWACS_REG_CODEC_STAT);
-    // PowerMac3,1 (KeyLargo Screamer) uses bit 2 (AWACS_SENSE_LINEOUT = 0x04) ONLY;
-    // bit 3 (0x08) is not the headphone jack on Sawtooth and can read high when unplugged.
-    ULONG senseMask = Dev->IsKeyLargo ? AWACS_SENSE_LINEOUT : AWACS_SENSE_HEADPHONE;
-    BOOLEAN plugged = (BOOLEAN)((stat & senseMask) != 0);
+    ULONG senseMask;
+    BOOLEAN plugged;
+
+    if (Dev->HwModel == MACSND_HW_IMAC1 || Dev->HwModel == MACSND_HW_IMAC2) {
+        senseMask = AWACS_SENSE_IMAC_ALL;
+        Dev->ImacJackSense = stat & AWACS_SENSE_IMAC_ALL;
+    } else {
+        // PowerMac3,1 (KeyLargo Screamer) uses bit 2 (AWACS_SENSE_LINEOUT = 0x04) ONLY;
+        // bit 3 (0x08) is not the headphone jack on Sawtooth and can read high when unplugged.
+        senseMask = Dev->IsKeyLargo ? AWACS_SENSE_LINEOUT : AWACS_SENSE_HEADPHONE;
+    }
+    plugged = (BOOLEAN)((stat & senseMask) != 0);
 
     if (plugged != Dev->HeadphonePlugged) {
         Dev->HeadphonePlugged = plugged;
@@ -485,13 +563,19 @@ NTSTATUS MacSndHwInit(PMACSND_DEVEXT Dev) {
     }
 
     stat = MacSndRead32L(Dev, Dev->AwacsBase + AWACS_REG_CODEC_STAT);
+    Dev->HwModel = MacSndDetectHwModel();
     Dev->CodecRev = (stat & AWACS_STAT_REV_MASK) >> AWACS_STAT_REV_SHIFT;
     Dev->CodecMfg = (stat & AWACS_STAT_MFG_MASK) >> AWACS_STAT_MFG_SHIFT;
     Dev->IsScreamer = (BOOLEAN)(Dev->IsKeyLargo || Dev->CodecRev >= 3u);
-    Dev->HeadphonePlugged = (BOOLEAN)((stat & (Dev->IsKeyLargo ? AWACS_SENSE_LINEOUT : AWACS_SENSE_HEADPHONE)) != 0);
+    if (Dev->HwModel == MACSND_HW_IMAC1 || Dev->HwModel == MACSND_HW_IMAC2) {
+        Dev->ImacJackSense = stat & AWACS_SENSE_IMAC_ALL;
+        Dev->HeadphonePlugged = (BOOLEAN)(Dev->ImacJackSense != 0u);
+    } else {
+        Dev->HeadphonePlugged = (BOOLEAN)((stat & (Dev->IsKeyLargo ? AWACS_SENSE_LINEOUT : AWACS_SENSE_HEADPHONE)) != 0);
+    }
 
-    DbgPrint("[macsnd] codec stat=%08x rev=%u mfg=%u screamer=%u jack=%s\n",
-        stat, Dev->CodecRev, Dev->CodecMfg, Dev->IsScreamer,
+    DbgPrint("[macsnd] codec stat=%08x rev=%u mfg=%u screamer=%u hwmodel=%u jack=%s\n",
+        stat, Dev->CodecRev, Dev->CodecMfg, Dev->IsScreamer, Dev->HwModel,
         Dev->HeadphonePlugged ? "headphone/line-out" : "speaker");
 
     if (!MacSndAllocateDmaMemory(Dev)) {
@@ -499,9 +583,15 @@ NTSTATUS MacSndHwInit(PMACSND_DEVEXT Dev) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    // Default mixer volumes: ~85% master, 100% wave, unmuted.
-    Dev->MasterVolLeft = 56000u;
-    Dev->MasterVolRight = 56000u;
+    // Default mixer volumes: ~67% (-7.5 dB) on iMac G3 to avoid overdriving the internal amp,
+    // ~85% (-3 dB) on other PowerMacs; 100% wave, unmuted.
+    if (Dev->HwModel == MACSND_HW_IMAC1 || Dev->HwModel == MACSND_HW_IMAC2) {
+        Dev->MasterVolLeft = 43690u;
+        Dev->MasterVolRight = 43690u;
+    } else {
+        Dev->MasterVolLeft = 56000u;
+        Dev->MasterVolRight = 56000u;
+    }
     Dev->MasterMute = FALSE;
     Dev->WaveVolLeft = 65535u;
     Dev->WaveVolRight = 65535u;
@@ -513,21 +603,34 @@ NTSTATUS MacSndHwInit(PMACSND_DEVEXT Dev) {
     MacSndWrite32L(Dev, Dev->AwacsBase + AWACS_REG_BYTESWAP, 0u);
 
     // Program initial codec registers muted before recalibration.
-    // PAROUT0|PAROUT1 enables the internal speaker amp on PowerMac3,1 (G4 AGP).
-    MacSndWriteCodecReg(Dev, 0u, AWACS_R0_MUX_CD | AWACS_R0_GAINLINE | 0xFFu);
-    MacSndWriteCodecReg(
-        Dev,
-        1u,
-        AWACS_R1_MUTE_SPEAKER | AWACS_R1_MUTE_HEADPHONE | AWACS_R1_PAROUT0 | AWACS_R1_PAROUT1
-        );
+    // Leaving CD mux off and input gain at 0 on slot-loading iMac G3 avoids output hiss/noise.
+    if (Dev->HwModel == MACSND_HW_IMAC1) {
+        MacSndWriteCodecReg(Dev, 0u, AWACS_R0_GAINLINE);
+        MacSndWriteCodecReg(Dev, 1u, AWACS_R1_MUTE_SPEAKER | AWACS_R1_MUTE_HEADPHONE | AWACS_R1_PAROUT1);
+    } else if (Dev->HwModel == MACSND_HW_IMAC2) {
+        MacSndWriteCodecReg(Dev, 0u, AWACS_R0_GAINLINE);
+        MacSndWriteCodecReg(Dev, 1u, AWACS_R1_MUTE_SPEAKER | AWACS_R1_MUTE_HEADPHONE | AWACS_R1_PAROUT0);
+    } else {
+        // PAROUT0|PAROUT1 enables the internal speaker amp on PowerMac3,1 (G4 AGP).
+        MacSndWriteCodecReg(Dev, 0u, AWACS_R0_MUX_CD | AWACS_R0_GAINLINE | 0xFFu);
+        MacSndWriteCodecReg(
+            Dev,
+            1u,
+            AWACS_R1_MUTE_SPEAKER | AWACS_R1_MUTE_HEADPHONE | AWACS_R1_PAROUT0 | AWACS_R1_PAROUT1
+            );
+    }
     MacSndWriteCodecReg(Dev, 2u, AWACS_VOL_ENCODE(15u, 15u));
     MacSndWriteCodecReg(Dev, 4u, AWACS_VOL_ENCODE(15u, 15u));
 
     if (Dev->IsScreamer) {
-        // Reg 5 = 0 dB (loopthrough is disabled in reg 1; 0 dB avoids muting G4 AGP output).
+        // Reg 5 is Play-through Volume on iMac G3 (mute it); on G4 AGP it is Master Volume (0 dB).
         // Reg 6 = power mode 0 (active full power).
         // Reg 7 = 0 (normal mode).
-        MacSndWriteCodecReg(Dev, 5u, 0x0000u);
+        if (Dev->HwModel == MACSND_HW_IMAC1 || Dev->HwModel == MACSND_HW_IMAC2) {
+            MacSndWriteCodecReg(Dev, 5u, AWACS_VOL_ENCODE(15u, 15u));
+        } else {
+            MacSndWriteCodecReg(Dev, 5u, 0x0000u);
+        }
         MacSndWriteCodecReg(Dev, 6u, 0x0000u);
         MacSndWriteCodecReg(Dev, 7u, 0x0000u);
 
@@ -546,6 +649,7 @@ NTSTATUS MacSndHwInit(PMACSND_DEVEXT Dev) {
         MacSndSleepMs(2u);
         MacSndWriteCodecRaw(Dev, 1u, Dev->CodecReg[1]);
         MacSndWriteCodecRaw(Dev, 6u, Dev->CodecReg[6]);
+        MacSndWriteCodecRaw(Dev, 0u, Dev->CodecReg[0]);
     }
 
     // Flush DBDMA TX channel with a single STOP command to prevent initial FIFO hiss.
@@ -590,13 +694,15 @@ VOID MacSndHwCleanup(PMACSND_DEVEXT Dev) {
 
     if (Dev->AwacsBase != NULL) {
         // Mute outputs and disable DAVBus interrupts.
+        ULONG r1 = Dev->CodecReg[1] | AWACS_R1_MUTE_SPEAKER | AWACS_R1_MUTE_HEADPHONE;
+        if (Dev->HwModel == MACSND_HW_IMAC1) {
+            r1 |= AWACS_R1_PAROUT1;
+        } else if (Dev->HwModel == MACSND_HW_IMAC2) {
+            r1 &= ~AWACS_R1_PAROUT1;
+        }
         Dev->ControlReg &= ~(AWACS_CTRL_IEPC | AWACS_CTRL_IEE);
         MacSndWrite32L(Dev, Dev->AwacsBase + AWACS_REG_CONTROL, Dev->ControlReg);
-        MacSndWriteCodecReg(
-            Dev,
-            1u,
-            Dev->CodecReg[1] | AWACS_R1_MUTE_SPEAKER | AWACS_R1_MUTE_HEADPHONE
-            );
+        MacSndWriteCodecReg(Dev, 1u, r1);
     }
 
     if (Dev->TxInterrupt != NULL) {

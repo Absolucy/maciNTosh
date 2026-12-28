@@ -781,6 +781,9 @@ static VOID UsbMsProcessIrp(PIRP Irp) {
 static VOID UsbMsWorkerThread(PVOID Context) {
     (VOID)Context;
 
+    // Match realtime I/O priority to avoid Hc->IoMutex inversion with MacUsbPollThread.
+    KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
+
     while (!s_StopWorker) {
         KeWaitForSingleObject(&s_QueueEvent, Executive, KernelMode, FALSE, NULL);
         if (s_StopWorker) {

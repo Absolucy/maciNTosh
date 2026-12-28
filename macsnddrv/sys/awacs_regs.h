@@ -95,6 +95,13 @@
 #define AWACS_SENSE_LINEIN          0x02u
 #define AWACS_SENSE_MIC             0x01u
 
+// Slot-loading iMac G3 (PowerMac2,1 / 2,2 / 4,1) jack sense bit layout.
+#define AWACS_SENSE_IMAC_LINEIN     0x08u
+#define AWACS_SENSE_IMAC_HP_R       0x04u
+#define AWACS_SENSE_IMAC_HP_L       0x02u
+#define AWACS_SENSE_IMAC_SIDE       0x01u
+#define AWACS_SENSE_IMAC_ALL        (AWACS_SENSE_IMAC_SIDE | AWACS_SENSE_IMAC_HP_L | AWACS_SENSE_IMAC_HP_R)
+
 // DBDMA channel register offsets (little-endian 32-bit MMIO).
 #define DBDMA_REG_CONTROL           0x00u
 #define DBDMA_REG_STATUS            0x04u

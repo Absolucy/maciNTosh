@@ -129,72 +129,110 @@ static __inline ULONG MacSndPackScaledSample(PMACSND_DEVEXT Dev, LONG L, LONG R)
     return (((ULONG)(USHORT)(SHORT)L) << 16) | ((ULONG)(USHORT)(SHORT)R);
 }
 
-// Fill one DMA period from PendingIrps. Returns TRUE if any source audio was written.
-static BOOLEAN MacSndFillPeriodLocked(PMACSND_DEVEXT Dev, ULONG PeriodIdx, ULONG PeriodSeq) {
-    PUCHAR dst = Dev->PeriodVirt[PeriodIdx];
-    ULONG numFrames = Dev->PeriodBytes >> 2;
-    ULONG srcBytes = 0;
+// Commit the staged partial period at NextFillIdx (remaining frames are already zeroed).
+static VOID MacSndCommitPartialPeriodLocked(PMACSND_DEVEXT Dev) {
+    ULONG idx = Dev->NextFillIdx;
+    ULONG periodFrames = Dev->PeriodBytes >> 2;
+    PUCHAR dst = Dev->PeriodVirt[idx];
     ULONG i;
-    BOOLEAN gotAny = FALSE;
 
-    if (Dev->SrcRate == Dev->HwRate) {
-        // 1:1 native sample rate fast path.
-        for (i = 0; i < numFrames; i++) {
-            LONG l = 0, r = 0;
-            if (MacSndReadNextSrcFrameLocked(Dev, PeriodSeq, &l, &r, &srcBytes)) {
-                gotAny = TRUE;
-                MacSndDmaWrite32BE(Dev, dst + (i << 2), MacSndPackScaledSample(Dev, l, r));
-            } else {
-                MacSndDmaWrite32BE(Dev, dst + (i << 2), 0u);
-            }
-        }
-    } else {
-        // 16.16 fixed-point linear interpolation resampler.
-        ULONG step = Dev->ResampStep;
-        ULONG frac = Dev->ResampFrac;
-
-        if (!Dev->HasCurSample) {
-            if (MacSndReadNextSrcFrameLocked(Dev, PeriodSeq, &Dev->CurLeft, &Dev->CurRight, &srcBytes)) {
-                Dev->PrevLeft = Dev->CurLeft;
-                Dev->PrevRight = Dev->CurRight;
-                Dev->HasCurSample = TRUE;
-                gotAny = TRUE;
-            }
-        }
-
-        for (i = 0; i < numFrames; i++) {
-            LONG l, r;
-
-            if (!Dev->HasCurSample) {
-                MacSndDmaWrite32BE(Dev, dst + (i << 2), 0u);
-                continue;
-            }
-
-            gotAny = TRUE;
-            l = Dev->PrevLeft + (((Dev->CurLeft - Dev->PrevLeft) * (LONG)frac) >> 16);
-            r = Dev->PrevRight + (((Dev->CurRight - Dev->PrevRight) * (LONG)frac) >> 16);
-            MacSndDmaWrite32BE(Dev, dst + (i << 2), MacSndPackScaledSample(Dev, l, r));
-
-            frac += step;
-            while (frac >= 0x10000u) {
-                frac -= 0x10000u;
-                Dev->PrevLeft = Dev->CurLeft;
-                Dev->PrevRight = Dev->CurRight;
-                if (!MacSndReadNextSrcFrameLocked(Dev, PeriodSeq, &Dev->CurLeft, &Dev->CurRight, &srcBytes)) {
-                    Dev->HasCurSample = FALSE;
-                    frac = 0u;
-                    break;
-                }
-            }
-        }
-        Dev->ResampFrac = frac;
+    if (Dev->PeriodFillFrames == 0u) {
+        return;
     }
 
+    for (i = Dev->PeriodFillFrames; i < periodFrames; i++) {
+        MacSndDmaWrite32BE(Dev, dst + (i << 2), 0u);
+    }
     __asm__ __volatile__("eieio" ::: "memory");
 
-    Dev->PeriodSrcBytes[PeriodIdx] = srcBytes;
-    Dev->PeriodHasAudio[PeriodIdx] = gotAny;
-    return gotAny;
+    Dev->PeriodSrcBytes[idx] = Dev->PeriodFillSrcBytes;
+    Dev->PeriodHasAudio[idx] = TRUE;
+    Dev->NextSeq++;
+    Dev->NextFillIdx = (idx + 1u) % MACSND_NUM_PERIODS;
+    Dev->QueuedPeriods++;
+    Dev->PeriodFillFrames = 0u;
+    Dev->PeriodFillSrcBytes = 0u;
+    Dev->IdlePeriods = 0u;
+}
+
+// Fill DMA periods from PendingIrps into NextFillIdx.
+// Leaves a trailing partial period open in PeriodFillFrames so consecutive writes
+// append without silence gaps; callers commit the partial tail when QueuedPeriods < 2.
+static VOID MacSndStageFromPendingLocked(PMACSND_DEVEXT Dev) {
+    ULONG periodFrames = Dev->PeriodBytes >> 2;
+
+    while (!IsListEmpty(&Dev->PendingIrps) &&
+           ((Dev->NextFillIdx + 1u) % MACSND_NUM_PERIODS) != Dev->HwPlayIdx) {
+        ULONG idx = Dev->NextFillIdx;
+        ULONG seq = Dev->NextSeq + 1u;
+        PUCHAR dst = Dev->PeriodVirt[idx];
+        ULONG i = Dev->PeriodFillFrames;
+        ULONG srcBytes = 0u;
+
+        if (Dev->SrcRate == Dev->HwRate) {
+            // 1:1 native sample rate fast path.
+            while (i < periodFrames) {
+                LONG l = 0, r = 0;
+                if (!MacSndReadNextSrcFrameLocked(Dev, seq, &l, &r, &srcBytes)) {
+                    break;
+                }
+                MacSndDmaWrite32BE(Dev, dst + (i << 2), MacSndPackScaledSample(Dev, l, r));
+                i++;
+            }
+        } else {
+            // 16.16 fixed-point linear interpolation resampler (overflow-safe 15-bit fraction).
+            ULONG step = Dev->ResampStep;
+            ULONG frac = Dev->ResampFrac;
+
+            if (!Dev->HasCurSample) {
+                if (MacSndReadNextSrcFrameLocked(Dev, seq, &Dev->CurLeft, &Dev->CurRight, &srcBytes)) {
+                    Dev->PrevLeft = Dev->CurLeft;
+                    Dev->PrevRight = Dev->CurRight;
+                    Dev->HasCurSample = TRUE;
+                }
+            }
+
+            while (i < periodFrames && Dev->HasCurSample) {
+                LONG halfFrac = (LONG)(frac >> 1);
+                LONG l = Dev->PrevLeft + (((Dev->CurLeft - Dev->PrevLeft) * halfFrac) >> 15);
+                LONG r = Dev->PrevRight + (((Dev->CurRight - Dev->PrevRight) * halfFrac) >> 15);
+                MacSndDmaWrite32BE(Dev, dst + (i << 2), MacSndPackScaledSample(Dev, l, r));
+                i++;
+
+                frac += step;
+                while (frac >= 0x10000u) {
+                    frac -= 0x10000u;
+                    Dev->PrevLeft = Dev->CurLeft;
+                    Dev->PrevRight = Dev->CurRight;
+                    if (!MacSndReadNextSrcFrameLocked(Dev, seq, &Dev->CurLeft, &Dev->CurRight, &srcBytes)) {
+                        Dev->HasCurSample = FALSE;
+                        frac = 0u;
+                        break;
+                    }
+                }
+            }
+            Dev->ResampFrac = frac;
+        }
+
+        Dev->PeriodFillFrames = i;
+        Dev->PeriodFillSrcBytes += srcBytes;
+
+        if (i == periodFrames) {
+            __asm__ __volatile__("eieio" ::: "memory");
+            Dev->PeriodSrcBytes[idx] = Dev->PeriodFillSrcBytes;
+            Dev->PeriodHasAudio[idx] = TRUE;
+            Dev->NextSeq = seq;
+            Dev->NextFillIdx = (idx + 1u) % MACSND_NUM_PERIODS;
+            Dev->QueuedPeriods++;
+            Dev->PeriodFillFrames = 0u;
+            Dev->PeriodFillSrcBytes = 0u;
+            Dev->IdlePeriods = 0u;
+        } else {
+            // PendingIrps emptied mid-period; flush partial writes to memory and keep open.
+            __asm__ __volatile__("eieio" ::: "memory");
+            break;
+        }
+    }
 }
 
 static VOID MacSndDetachForCompletionLocked(PIRP Irp, PLIST_ENTRY ToComplete) {
@@ -251,6 +289,9 @@ VOID MacSndStreamResetLocked(PMACSND_DEVEXT Dev, PLIST_ENTRY ToComplete) {
     Dev->HwPlayIdx = 0u;
     Dev->NextFillIdx = 0u;
     Dev->QueuedPeriods = 0u;
+    Dev->PeriodFillFrames = 0u;
+    Dev->PeriodFillSrcBytes = 0u;
+    Dev->IdlePeriods = 0u;
     Dev->NextSeq = 0u;
     Dev->CompletedSeq = 0u;
     Dev->BytesPlayed = 0u;
@@ -268,7 +309,7 @@ VOID MacSndStreamResetLocked(PMACSND_DEVEXT Dev, PLIST_ENTRY ToComplete) {
 VOID MacSndStreamKickLocked(PMACSND_DEVEXT Dev, PLIST_ENTRY ToComplete) {
     UNREFERENCED_PARAMETER(ToComplete);
 
-    if (Dev->Paused || IsListEmpty(&Dev->PendingIrps)) {
+    if (Dev->Paused || (IsListEmpty(&Dev->PendingIrps) && Dev->PeriodFillFrames == 0u)) {
         return;
     }
 
@@ -277,6 +318,9 @@ VOID MacSndStreamKickLocked(PMACSND_DEVEXT Dev, PLIST_ENTRY ToComplete) {
         Dev->HwPlayIdx = 0u;
         Dev->NextFillIdx = 0u;
         Dev->QueuedPeriods = 0u;
+        Dev->PeriodFillFrames = 0u;
+        Dev->PeriodFillSrcBytes = 0u;
+        Dev->IdlePeriods = 0u;
 
         // Pre-zero all periods so unused tail periods always play silence.
         for (i = 0; i < MACSND_NUM_PERIODS; i++) {
@@ -286,14 +330,9 @@ VOID MacSndStreamKickLocked(PMACSND_DEVEXT Dev, PLIST_ENTRY ToComplete) {
         }
         MacSndDmaSetupDescriptors(Dev);
 
-        // Fill up to (NUM_PERIODS - 1) periods before starting DMA.
-        while (Dev->QueuedPeriods < (MACSND_NUM_PERIODS - 1u) && !IsListEmpty(&Dev->PendingIrps)) {
-            ULONG seq = ++Dev->NextSeq;
-            if (!MacSndFillPeriodLocked(Dev, Dev->NextFillIdx, seq)) {
-                break;
-            }
-            Dev->NextFillIdx = (Dev->NextFillIdx + 1u) % MACSND_NUM_PERIODS;
-            Dev->QueuedPeriods++;
+        MacSndStageFromPendingLocked(Dev);
+        if (Dev->QueuedPeriods < 2u && Dev->PeriodFillFrames > 0u) {
+            MacSndCommitPartialPeriodLocked(Dev);
         }
 
         if (Dev->QueuedPeriods > 0u) {
@@ -304,14 +343,10 @@ VOID MacSndStreamKickLocked(PMACSND_DEVEXT Dev, PLIST_ENTRY ToComplete) {
         return;
     }
 
-    // DMA already running: top up ring buffer up to (NUM_PERIODS - 1) periods ahead.
-    while (Dev->QueuedPeriods < (MACSND_NUM_PERIODS - 1u) && !IsListEmpty(&Dev->PendingIrps)) {
-        ULONG seq = ++Dev->NextSeq;
-        if (!MacSndFillPeriodLocked(Dev, Dev->NextFillIdx, seq)) {
-            break;
-        }
-        Dev->NextFillIdx = (Dev->NextFillIdx + 1u) % MACSND_NUM_PERIODS;
-        Dev->QueuedPeriods++;
+    // DMA already running: top up ring buffer ahead of HwPlayIdx.
+    MacSndStageFromPendingLocked(Dev);
+    if (Dev->QueuedPeriods < 2u && Dev->PeriodFillFrames > 0u && IsListEmpty(&Dev->PendingIrps)) {
+        MacSndCommitPartialPeriodLocked(Dev);
     }
 }
 
@@ -335,6 +370,9 @@ VOID MacSndStreamProcessDmaLocked(PMACSND_DEVEXT Dev, PLIST_ENTRY ToComplete) {
             Dev->HwPlayIdx = 0u;
             Dev->NextFillIdx = 0u;
             Dev->QueuedPeriods = 0u;
+            Dev->PeriodFillFrames = 0u;
+            Dev->PeriodFillSrcBytes = 0u;
+            Dev->IdlePeriods = 0u;
             Dev->DmaRunning = FALSE;
             MacSndStreamKickLocked(Dev, ToComplete);
             return;
@@ -350,6 +388,18 @@ VOID MacSndStreamProcessDmaLocked(PMACSND_DEVEXT Dev, PLIST_ENTRY ToComplete) {
         MacSndDmaWrite16L(Dev, desc + DBDMA_OFF_REQ_COUNT, (USHORT)Dev->PeriodBytes);
         __asm__ __volatile__("eieio" ::: "memory");
 
+        // If DMA caught up to a staged partial period (whose tail was already zeroed),
+        // finalize its bookkeeping before accounting completion.
+        if (Dev->PeriodFillFrames > 0u && Dev->HwPlayIdx == Dev->NextFillIdx) {
+            Dev->PeriodSrcBytes[Dev->HwPlayIdx] = Dev->PeriodFillSrcBytes;
+            Dev->PeriodHasAudio[Dev->HwPlayIdx] = TRUE;
+            Dev->NextSeq++;
+            Dev->NextFillIdx = (Dev->NextFillIdx + 1u) % MACSND_NUM_PERIODS;
+            Dev->QueuedPeriods++;
+            Dev->PeriodFillFrames = 0u;
+            Dev->PeriodFillSrcBytes = 0u;
+        }
+
         if (Dev->PeriodHasAudio[Dev->HwPlayIdx]) {
             Dev->BytesPlayed += Dev->PeriodSrcBytes[Dev->HwPlayIdx];
             Dev->PeriodSrcBytes[Dev->HwPlayIdx] = 0u;
@@ -358,15 +408,18 @@ VOID MacSndStreamProcessDmaLocked(PMACSND_DEVEXT Dev, PLIST_ENTRY ToComplete) {
             if (Dev->QueuedPeriods > 0u) {
                 Dev->QueuedPeriods--;
             }
+            Dev->IdlePeriods = 0u;
+        } else {
+            Dev->IdlePeriods++;
         }
 
         // Immediately silence the completed period so underruns never replay stale audio.
         MacSndZeroPeriod(Dev, Dev->HwPlayIdx);
         Dev->HwPlayIdx = (Dev->HwPlayIdx + 1u) % MACSND_NUM_PERIODS;
 
-        // If NextFillIdx lagged behind HwPlayIdx during an underrun, resync it.
-        if (Dev->QueuedPeriods == 0u) {
-            Dev->NextFillIdx = Dev->HwPlayIdx;
+        // While idle, keep NextFillIdx one slot ahead of the descriptor DBDMA is currently playing.
+        if (Dev->QueuedPeriods == 0u && Dev->PeriodFillFrames == 0u) {
+            Dev->NextFillIdx = (Dev->HwPlayIdx + 1u) % MACSND_NUM_PERIODS;
         }
     }
 
@@ -381,13 +434,19 @@ VOID MacSndStreamProcessDmaLocked(PMACSND_DEVEXT Dev, PLIST_ENTRY ToComplete) {
         MacSndDetachForCompletionLocked(irp, ToComplete);
     }
 
-    // Refill DMA ring if more pending IRPs exist.
-    if (!Dev->Paused && !IsListEmpty(&Dev->PendingIrps)) {
+    // Refill DMA ring if more pending IRPs exist, or flush staged partial tail before DMA reaches it.
+    if (!Dev->Paused && (!IsListEmpty(&Dev->PendingIrps) || Dev->PeriodFillFrames > 0u)) {
         MacSndStreamKickLocked(Dev, ToComplete);
-    } else if (Dev->QueuedPeriods == 0u && IsListEmpty(&Dev->PendingIrps) && IsListEmpty(&Dev->DrainingIrps)) {
-        // All queued audio has finished playing out of the DAC; stop DMA cleanly.
+    } else if (Dev->QueuedPeriods == 0u &&
+               Dev->PeriodFillFrames == 0u &&
+               IsListEmpty(&Dev->PendingIrps) &&
+               IsListEmpty(&Dev->DrainingIrps) &&
+               Dev->IdlePeriods >= 4u) {
+        // Coast through ~93 ms of silence before stopping DBDMA so WOM_DONE-driven apps
+        // do not trigger stop/start pops between buffers.
         MacSndDmaStop(Dev);
         Dev->DmaRunning = FALSE;
+        Dev->IdlePeriods = 0u;
         MacSndStopPollTimerLocked(Dev);
     }
 }

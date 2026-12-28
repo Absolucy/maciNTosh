@@ -201,8 +201,14 @@ static NTSTATUS MacSndDispatchIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
                     }
                     dev->PeriodBytes = periodBytes;
 
-                    MacSndHwSetRate(dev, hwIdx);
-                    MacSndDmaSetupDescriptors(dev);
+                    // Flush AWACS/DBDMA TX FIFO at passive IRQL before changing rate (matches Linux prepare).
+                    KeReleaseSpinLock(&dev->StreamLock, oldIrql);
+                    MacSndDmaFlushFifoWithStop(dev);
+                    KeAcquireSpinLock(&dev->StreamLock, &oldIrql);
+                    if (dev->WaveOwner == sp->FileObject) {
+                        MacSndHwSetRate(dev, hwIdx);
+                        MacSndDmaSetupDescriptors(dev);
+                    }
                 }
                 KeReleaseSpinLock(&dev->StreamLock, oldIrql);
             }

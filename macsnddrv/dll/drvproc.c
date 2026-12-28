@@ -1,6 +1,8 @@
 // DllMain, DriverProc, SCM service install/remove, and shared IOCTL helpers for macsnd.dll.
 #include "macsnd_dll.h"
+#ifndef MACSND_NO_SCM_INSTALL
 #include <winsvc.h>
+#endif
 
 #define MACSND_SERVICE_NAME_W   L"macsnd"
 #define MACSND_SERVICE_DISP_W   L"Apple PowerMac AWACS/Screamer Audio Driver"
@@ -107,6 +109,7 @@ BOOL MacSndIsPresent(VOID) {
         && ret >= sizeof(MACSND_CAPS);
 }
 
+#ifndef MACSND_NO_SCM_INSTALL
 static LRESULT MacSndInstallService(VOID) {
     SC_HANDLE hScm;
     SC_HANDLE hSvc;
@@ -182,6 +185,7 @@ static LRESULT MacSndRemoveService(VOID) {
     CloseServiceHandle(hScm);
     return DRVCNF_RESTART;
 }
+#endif
 
 LRESULT APIENTRY DriverProc(
     DWORD dwDriverId,
@@ -207,10 +211,18 @@ LRESULT APIENTRY DriverProc(
         return DRVCNF_OK;
 
     case DRV_INSTALL:
+#ifndef MACSND_NO_SCM_INSTALL
         return MacSndInstallService();
+#else
+        return DRVCNF_OK;
+#endif
 
     case DRV_REMOVE:
+#ifndef MACSND_NO_SCM_INSTALL
         return MacSndRemoveService();
+#else
+        return DRVCNF_OK;
+#endif
 
     default:
         return DefDriverProc(dwDriverId, hDriver, uMsg, lParam1, lParam2);

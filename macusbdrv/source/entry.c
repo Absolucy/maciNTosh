@@ -107,6 +107,9 @@ static VOID MacUsbPollThread(PVOID Context) {
     BOOLEAN flushedDeferredDisks = FALSE;
     (VOID)Context;
 
+    // Beat 100% CPU foreground apps (e.g., Pinball) so HID input never starves.
+    KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY + 1);
+
 #ifdef USB_DIAG
     HalDisplayString((PUCHAR)"[probe] poll thread started\r\n");
 #endif

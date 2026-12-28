@@ -8,6 +8,11 @@
 #define MACSND_NUM_PERIODS      8u
 #define MACSND_MAX_PERIOD_BYTES PAGE_SIZE
 
+// Machine-specific Screamer output/mute wiring variants.
+#define MACSND_HW_OTHER         0u
+#define MACSND_HW_IMAC1         1u // PowerMac2,1 (Late 1999 slot-loading iMac G3)
+#define MACSND_HW_IMAC2         2u // PowerMac2,2 / PowerMac4,1 (2000/2001 slot-loading iMac G3)
+
 // Per-IRP tracking fields stored inside Irp->Tail.Overlay.DriverContext:
 //   [0] = PVOID (ULONG) current byte offset consumed from IRP buffer
 //   [1] = PVOID (ULONG) EndSeq: period sequence number containing last byte of IRP
@@ -33,11 +38,13 @@ typedef struct _MACSND_DEVEXT {
 
     // Codec state.
     BOOLEAN             IsScreamer;
+    ULONG               HwModel;        // MACSND_HW_*
     ULONG               CodecRev;
     ULONG               CodecMfg;
     ULONG               ControlReg;     // Cached AWACS_REG_CONTROL base bits
     ULONG               CodecReg[8];    // Cached codec regs 0..7
     BOOLEAN             HeadphonePlugged;
+    ULONG               ImacJackSense;  // Latched AWACS_SENSE_IMAC_* bits
     ULONG               OutputRoute;
 
     // Mixer state.
@@ -91,6 +98,9 @@ typedef struct _MACSND_DEVEXT {
     ULONG               HwPlayIdx;      // Oldest active DBDMA descriptor index
     ULONG               NextFillIdx;    // Next descriptor index CPU should fill
     ULONG               QueuedPeriods;  // Count of audio periods in flight (0..NUM_PERIODS)
+    ULONG               PeriodFillFrames;   // Frames staged in PeriodVirt[NextFillIdx]
+    ULONG               PeriodFillSrcBytes; // Source bytes staged in PeriodVirt[NextFillIdx]
+    ULONG               IdlePeriods;        // Consecutive empty periods before DMA stop
     ULONG               NextSeq;        // Monotonic period sequence counter
     ULONG               CompletedSeq;   // Last completed period sequence number
     ULONG               PeriodSrcBytes[MACSND_NUM_PERIODS];
@@ -118,6 +128,7 @@ VOID     MacSndHwApplyMixer(PMACSND_DEVEXT Dev);
 VOID     MacSndHwUpdateAutomute(PMACSND_DEVEXT Dev);
 VOID     MacSndDmaStop(PMACSND_DEVEXT Dev);
 VOID     MacSndDmaStart(PMACSND_DEVEXT Dev);
+VOID     MacSndDmaFlushFifoWithStop(PMACSND_DEVEXT Dev);
 VOID     MacSndDmaSetupDescriptors(PMACSND_DEVEXT Dev);
 VOID     MacSndZeroPeriod(PMACSND_DEVEXT Dev, ULONG PeriodIdx);
 
