@@ -186,42 +186,7 @@ fn translate_ppc_user_pfn(addr: u32) -> Option<u32> {
 	None
 }
 
-// UTF-16LE `\??\C:\WINDOWS\SysWOW32\ntdll.dll`
-static NTDLL_X86_PATH: [u16; 33] = [
-	b'\\' as u16,
-	b'?' as u16,
-	b'?' as u16,
-	b'\\' as u16,
-	b'C' as u16,
-	b':' as u16,
-	b'\\' as u16,
-	b'W' as u16,
-	b'I' as u16,
-	b'N' as u16,
-	b'D' as u16,
-	b'O' as u16,
-	b'W' as u16,
-	b'S' as u16,
-	b'\\' as u16,
-	b'S' as u16,
-	b'y' as u16,
-	b's' as u16,
-	b'W' as u16,
-	b'O' as u16,
-	b'W' as u16,
-	b'3' as u16,
-	b'2' as u16,
-	b'\\' as u16,
-	b'n' as u16,
-	b't' as u16,
-	b'd' as u16,
-	b'l' as u16,
-	b'l' as u16,
-	b'.' as u16,
-	b'd' as u16,
-	b'l' as u16,
-	b'l' as u16,
-];
+const NTDLL_X86_PATH: &[u16] = super::utf16::utf16!(r"\??\C:\WINDOWS\SysWOW32\ntdll.dll");
 
 // Virtualized x86 KiIntSystemCall gate at KUSER_SHARED_DATA + 0x300:
 //   [0x7FFE0300] = 0x7FFE0304

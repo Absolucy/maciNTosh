@@ -1,43 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
+use super::utf16::utf16;
 
-const SYSTEM32_UPPER: &[u16] = &[
-	b'\\' as u16,
-	b'S' as u16,
-	b'Y' as u16,
-	b'S' as u16,
-	b'T' as u16,
-	b'E' as u16,
-	b'M' as u16,
-	b'3' as u16,
-	b'2' as u16,
-	b'\\' as u16,
-];
-
-const SYSWOW32: &[u16] = &[
-	b'\\' as u16,
-	b'S' as u16,
-	b'y' as u16,
-	b's' as u16,
-	b'W' as u16,
-	b'O' as u16,
-	b'W' as u16,
-	b'3' as u16,
-	b'2' as u16,
-	b'\\' as u16,
-];
-
-const KNOWNDLLS_UPPER: &[u16] = &[
-	b'\\' as u16,
-	b'K' as u16,
-	b'N' as u16,
-	b'O' as u16,
-	b'W' as u16,
-	b'N' as u16,
-	b'D' as u16,
-	b'L' as u16,
-	b'L' as u16,
-	b'S' as u16,
-];
+const SYSTEM32_UPPER: &[u16] = utf16!(r"\SYSTEM32\");
+const SYSWOW32: &[u16] = utf16!(r"\SysWOW32\");
+const KNOWNDLLS_UPPER: &[u16] = utf16!(r"\KNOWNDLLS");
 
 #[inline]
 fn ascii_upper(ch: u16) -> u16 {

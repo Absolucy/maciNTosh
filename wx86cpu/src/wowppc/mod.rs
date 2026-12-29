@@ -5,6 +5,7 @@ pub mod exports;
 pub mod path;
 #[cfg(all(target_arch = "powerpc", target_os = "windows"))]
 pub mod syscall;
+pub mod utf16;
 
 use crate::nt4::ContextWx86;
 use core::ffi::c_void;
