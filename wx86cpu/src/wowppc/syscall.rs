@@ -1,35 +1,42 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+extern crate alloc;
 use crate::{
 	cpu::{CpuState, REG_EAX, REG_EDX},
 	jit::ContextPpc,
 	wowppc::{
-		CURRENT_PROCESS, CURRENT_THREAD, ExceptionRecord, InitialTeb, MEM_COMMIT, MEM_RELEASE,
-		MEM_RESERVE, ObjectAttributes, PAGE_READWRITE, PENDING_THREAD_MAGIC, PendingThread,
-		STATUS_NOT_IMPLEMENTED, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
-		STATUS_SUCCESS, UnicodeString, X86Context,
+		CURRENT_PROCESS, CURRENT_THREAD, ExceptionRecord, InitialTeb, IoStatusBlock, MEM_COMMIT,
+		MEM_RELEASE, MEM_RESERVE, ObjectAttributes, PAGE_READWRITE, PENDING_THREAD_MAGIC,
+		PendingThread, STATUS_NOT_IMPLEMENTED, STATUS_OBJECT_NAME_NOT_FOUND,
+		STATUS_OBJECT_PATH_NOT_FOUND, STATUS_SUCCESS, UnicodeString, X86Context,
 		exports::{WowPpcThread, flush_jit_range, push_x86_exception_frame, set_gpsi},
 		nt::{
 			DbgPrint, NtAllocateVirtualMemory, NtFlushInstructionCache, NtFreeVirtualMemory,
 			NtTerminateProcess, NtTestAlert, log_hex,
 		},
-		path::{is_known_dlls_path, redirect_system32_path},
+		path::{
+			is_known_dlls_path, is_ksecdd_path, is_svcctrl_start_event, redirect_system32_path,
+		},
 	},
 };
+use alloc::vec;
 use core::{
 	arch::global_asm,
 	ffi::c_void,
-	ptr::{null_mut, read_unaligned, write_unaligned},
+	ptr::{copy_nonoverlapping, null_mut, read_unaligned, write_unaligned},
 	sync::atomic::{AtomicU32, Ordering},
 };
 
 // XP SP1 / SP3 NT syscall indices (verified 284/284 exact parity with XP PPC
 // systable.s).
 pub const SYS_CALLBACK_RETURN: u32 = 0x0014;
+pub const SYS_CLOSE: u32 = 0x0019;
 pub const SYS_CONNECT_PORT: u32 = 0x001F;
 pub const SYS_CONTINUE: u32 = 0x0020;
+pub const SYS_CREATE_EVENT: u32 = 0x0023;
 pub const SYS_CREATE_FILE: u32 = 0x0025;
 pub const SYS_CREATE_THREAD: u32 = 0x0035;
+pub const SYS_DEVICE_IO_CONTROL_FILE: u32 = 0x0042;
 pub const SYS_FLUSH_INSTRUCTION_CACHE: u32 = 0x004E;
 pub const SYS_FREE_VIRTUAL_MEMORY: u32 = 0x0053;
 pub const SYS_GET_CONTEXT_THREAD: u32 = 0x0055;
@@ -38,18 +45,59 @@ pub const SYS_OPEN_DIRECTORY_OBJECT: u32 = 0x0071;
 pub const SYS_OPEN_FILE: u32 = 0x0074;
 pub const SYS_OPEN_SECTION: u32 = 0x007D;
 pub const SYS_QUERY_ATTRIBUTES_FILE: u32 = 0x008B;
+pub const SYS_QUERY_DIRECTORY_FILE: u32 = 0x0091;
 pub const SYS_QUERY_FULL_ATTRIBUTES_FILE: u32 = 0x0095;
+pub const SYS_QUERY_INFORMATION_FILE: u32 = 0x0097;
 pub const SYS_QUERY_INFORMATION_PROCESS: u32 = 0x009A;
 pub const SYS_QUERY_SYSTEM_INFORMATION: u32 = 0x00AD;
+pub const SYS_QUERY_VOLUME_INFORMATION_FILE: u32 = 0x00B3;
 pub const SYS_RAISE_EXCEPTION: u32 = 0x00B5;
 pub const SYS_REQUEST_WAIT_REPLY_PORT: u32 = 0x00C8;
 pub const SYS_SECURE_CONNECT_PORT: u32 = 0x00D2;
 pub const SYS_SET_CONTEXT_THREAD: u32 = 0x00D5;
+pub const SYS_SET_INFORMATION_FILE: u32 = 0x00E0;
 pub const SYS_SET_INFORMATION_PROCESS: u32 = 0x00E4;
+pub const SYS_SET_VOLUME_INFORMATION_FILE: u32 = 0x00F8;
 pub const SYS_UNMAP_VIEW_OF_SECTION: u32 = 0x010B;
 pub const SYS_USER_INITIALIZE_CLIENT_PFN_ARRAYS: u32 = 0x11BF;
 
 static CSR_REMOTE_DELTA: AtomicU32 = AtomicU32::new(0);
+static KSECDD_RNG_SEQ: AtomicU32 = AtomicU32::new(1);
+
+// Synthetic handle returned when `\Device\KsecDD` is absent on XP PPC so
+// `advapi32!RtlGenRandom` / `rpcrt4!UuidCreate` / `ole32!DllMain` succeed.
+const KSECDD_SYNTH_HANDLE: u32 = 0x7F5E_CDD0;
+const IOCTL_KSEC_RNG: u32 = 0x0039_0008;
+const IOCTL_KSEC_RNG_REKEY: u32 = 0x0039_000C;
+const STATUS_ACCESS_DENIED: i32 = 0xC000_0022u32 as i32;
+
+unsafe fn fill_ksecdd_random(dst: *mut u8, len: usize, tsc: u64) {
+	let seq = KSECDD_RNG_SEQ.fetch_add(1, Ordering::Relaxed);
+	let lo = unsafe { read_unaligned(0xFFFF_E008 as *const u32) };
+	let hi = unsafe { read_unaligned(0xFFFF_E00C as *const u32) };
+	let mut state = ((u64::from(hi) << 32) | u64::from(lo))
+		^ tsc.rotate_left(17)
+		^ (u64::from(seq).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+	if state == 0 {
+		state = 0xA5A5_5A5A_1234_5678;
+	}
+	let mut off = 0usize;
+	while off < len {
+		state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+		let mut z = state;
+		z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+		z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+		z ^= z >> 31;
+		let bytes = z.to_le_bytes();
+		let take = (len - off).min(8);
+		for (i, &b) in bytes[..take].iter().enumerate() {
+			unsafe {
+				*dst.add(off + i) = b;
+			}
+		}
+		off += take;
+	}
+}
 
 pub const MAX_SYSCALL_WORDS: u32 = 18;
 
@@ -193,6 +241,56 @@ unsafe fn oa_name_slice<'a>(oa_ptr: u32) -> Option<(&'a ObjectAttributes, &'a [u
 	Some((oa, slice))
 }
 
+const STATUS_BUFFER_OVERFLOW: i32 = 0x8000_0005u32 as i32;
+
+/// Runs an I/O query/set syscall whose buffer at `args[buf_idx]` (`len` at
+/// `args[len_idx]`) may only be 4-byte aligned on x86, while PowerPC XP
+/// `iomgr` probes `IopQuerySetAlignmentRequirement` (8-byte alignment for
+/// structs containing `LARGE_INTEGER`).
+unsafe fn dispatch_with_aligned_io_buf(
+	num: u32,
+	args: *const u32,
+	words: u32,
+	buf_idx: usize,
+	len_idx: usize,
+	is_output: bool,
+) -> i32 {
+	let buf_ptr = unsafe { read_unaligned(args.add(buf_idx)) };
+	let len = unsafe { read_unaligned(args.add(len_idx)) } as usize;
+	if buf_ptr == 0 || (buf_ptr & 7) == 0 || len == 0 || len > 0x0010_0000 {
+		return unsafe { raw_syscall(num, args, words) };
+	}
+
+	let mut local_args = [0u32; MAX_SYSCALL_WORDS as usize];
+	let count = words.min(MAX_SYSCALL_WORDS) as usize;
+	for i in 0..count {
+		local_args[i] = unsafe { read_unaligned(args.add(i)) };
+	}
+
+	let mut stack_buf = [0u64; 512];
+	let mut heap_buf;
+	let aligned_ptr: *mut u8 = if len <= core::mem::size_of_val(&stack_buf) {
+		stack_buf.as_mut_ptr().cast::<u8>()
+	} else {
+		heap_buf = vec![0u64; len.div_ceil(8)];
+		heap_buf.as_mut_ptr().cast::<u8>()
+	};
+
+	if !is_output {
+		unsafe {
+			copy_nonoverlapping(buf_ptr as *const u8, aligned_ptr, len);
+		}
+	}
+	local_args[buf_idx] = aligned_ptr as u32;
+	let st = unsafe { raw_syscall(num, local_args.as_ptr(), words) };
+	if is_output && (st >= 0 || st == STATUS_BUFFER_OVERFLOW) {
+		unsafe {
+			copy_nonoverlapping(aligned_ptr, buf_ptr as *mut u8, len);
+		}
+	}
+	st
+}
+
 /// Calls a file/object syscall whose `OBJECT_ATTRIBUTES*` sits at
 /// `args[oa_idx]`, redirecting `\System32\` -> `\SysWOW32\` first and falling
 /// back to the original path if the `SysWOW32` file does not exist.
@@ -306,9 +404,96 @@ pub unsafe fn dispatch_int2e(thread: *mut WowPpcThread) -> SyscallAction {
 			STATUS_NOT_IMPLEMENTED
 		}
 
-		SYS_OPEN_DIRECTORY_OBJECT | SYS_OPEN_SECTION | SYS_OPEN_FILE | SYS_CREATE_FILE => unsafe {
+		SYS_CREATE_EVENT => {
+			// When services.exe (SCM) is not running on minimal XP PPC,
+			// advapi32!ScWaitForServiceController tries OpenEventW on
+			// SvcctrlStartEvent_A3752DX, falls back to CreateEventW
+			// (unsignaled), and then blocks for 180 seconds waiting for SCM.
+			// Fail that fallback creation immediately; once services.exe is
+			// running, OpenEventW succeeds before CreateEventW is ever reached.
+			let oa_ptr = unsafe { read_unaligned(args.add(2)) };
+			let initial_state = unsafe { read_unaligned(args.add(4)) };
+			if (initial_state & 0xFF) == 0
+				&& unsafe { oa_name_slice(oa_ptr) }.is_some_and(|(_, n)| is_svcctrl_start_event(n))
+			{
+				STATUS_ACCESS_DENIED
+			} else {
+				unsafe { raw_syscall(num, args, words) }
+			}
+		}
+
+		SYS_CLOSE => {
+			let h = unsafe { read_unaligned(args) };
+			if h == KSECDD_SYNTH_HANDLE {
+				STATUS_SUCCESS
+			} else {
+				unsafe { raw_syscall(num, args, words) }
+			}
+		}
+
+		SYS_DEVICE_IO_CONTROL_FILE => {
+			let h = unsafe { read_unaligned(args) };
+			let ioctl = unsafe { read_unaligned(args.add(5)) };
+			if h == KSECDD_SYNTH_HANDLE
+				&& (ioctl == IOCTL_KSEC_RNG || ioctl == IOCTL_KSEC_RNG_REKEY)
+			{
+				let iosb_ptr = unsafe { read_unaligned(args.add(4)) } as *mut IoStatusBlock;
+				let out_buf = unsafe { read_unaligned(args.add(8)) } as *mut u8;
+				let out_len = unsafe { read_unaligned(args.add(9)) } as usize;
+				if out_buf.is_null() {
+					0xC000_000Du32 as i32 // STATUS_INVALID_PARAMETER
+				} else {
+					let tsc = unsafe { (*thread).cpu.tsc };
+					unsafe {
+						fill_ksecdd_random(out_buf, out_len, tsc);
+						if !iosb_ptr.is_null() {
+							write_unaligned(iosb_ptr, IoStatusBlock {
+								status: STATUS_SUCCESS,
+								information: out_len,
+							});
+						}
+					}
+					STATUS_SUCCESS
+				}
+			} else {
+				unsafe { raw_syscall(num, args, words) }
+			}
+		}
+
+		SYS_OPEN_DIRECTORY_OBJECT | SYS_OPEN_SECTION => unsafe {
 			dispatch_with_syswow32_redirect(num, args, words, 2)
 		},
+
+		SYS_OPEN_FILE | SYS_CREATE_FILE => {
+			let st = unsafe { dispatch_with_syswow32_redirect(num, args, words, 2) };
+			if st < 0 {
+				let oa_ptr = unsafe { read_unaligned(args.add(2)) };
+				if let Some((_, name)) = unsafe { oa_name_slice(oa_ptr) }
+					&& is_ksecdd_path(name)
+				{
+					let handle_out = unsafe { read_unaligned(args) } as *mut u32;
+					let iosb_ptr = unsafe { read_unaligned(args.add(3)) } as *mut IoStatusBlock;
+					if !handle_out.is_null() {
+						unsafe {
+							write_unaligned(handle_out, KSECDD_SYNTH_HANDLE);
+							if !iosb_ptr.is_null() {
+								write_unaligned(iosb_ptr, IoStatusBlock {
+									status: STATUS_SUCCESS,
+									information: 1, // FILE_OPENED
+								});
+							}
+						}
+						STATUS_SUCCESS
+					} else {
+						st
+					}
+				} else {
+					st
+				}
+			} else {
+				st
+			}
+		}
 
 		SYS_MAP_VIEW_OF_SECTION => {
 			// Swap machine-type mismatch semantics between PPC (0x01F0) and
@@ -361,6 +546,24 @@ pub unsafe fn dispatch_int2e(thread: *mut WowPpcThread) -> SyscallAction {
 
 		SYS_QUERY_ATTRIBUTES_FILE | SYS_QUERY_FULL_ATTRIBUTES_FILE => unsafe {
 			dispatch_with_syswow32_redirect(num, args, words, 0)
+		},
+
+		SYS_QUERY_DIRECTORY_FILE => {
+			let event = unsafe { read_unaligned(args.add(1)) };
+			let apc = unsafe { read_unaligned(args.add(2)) };
+			if event == 0 && apc == 0 {
+				unsafe { dispatch_with_aligned_io_buf(num, args, words, 5, 6, true) }
+			} else {
+				unsafe { raw_syscall(num, args, words) }
+			}
+		}
+
+		SYS_QUERY_INFORMATION_FILE | SYS_QUERY_VOLUME_INFORMATION_FILE => unsafe {
+			dispatch_with_aligned_io_buf(num, args, words, 2, 3, true)
+		},
+
+		SYS_SET_INFORMATION_FILE | SYS_SET_VOLUME_INFORMATION_FILE => unsafe {
+			dispatch_with_aligned_io_buf(num, args, words, 2, 3, false)
 		},
 
 		SYS_FLUSH_INSTRUCTION_CACHE => {

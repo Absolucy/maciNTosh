@@ -4,6 +4,8 @@ use super::utf16::utf16;
 const SYSTEM32_UPPER: &[u16] = utf16!(r"\SYSTEM32\");
 const SYSWOW32: &[u16] = utf16!(r"\SysWOW32\");
 const KNOWNDLLS_UPPER: &[u16] = utf16!(r"\KNOWNDLLS");
+const KSECDD_UPPER: &[u16] = utf16!(r"\DEVICE\KSECDD");
+const SVCCTRL_START_EVENT_UPPER: &[u16] = utf16!("SVCCTRLSTARTEVENT_A3752DX");
 
 #[inline]
 fn ascii_upper(ch: u16) -> u16 {
@@ -26,6 +28,35 @@ pub fn is_known_dlls_path(path: &[u16]) -> bool {
 		}
 	}
 	path.len() == KNOWNDLLS_UPPER.len() || path[KNOWNDLLS_UPPER.len()] == b'\\' as u16
+}
+
+/// Returns true if `path` is `\Device\KsecDD` (case-insensitive).
+#[must_use]
+pub fn is_ksecdd_path(path: &[u16]) -> bool {
+	if path.len() != KSECDD_UPPER.len() {
+		return false;
+	}
+	path.iter()
+		.zip(KSECDD_UPPER.iter())
+		.all(|(&a, &b)| ascii_upper(a) == b)
+}
+
+/// Returns true if `path` names the Service Control Manager startup event
+/// (`SvcctrlStartEvent_A3752DX`, with or without an object directory prefix).
+#[must_use]
+pub fn is_svcctrl_start_event(path: &[u16]) -> bool {
+	let n = SVCCTRL_START_EVENT_UPPER.len();
+	if path.len() < n {
+		return false;
+	}
+	let start = path.len() - n;
+	if start > 0 && path[start - 1] != b'\\' as u16 {
+		return false;
+	}
+	path[start..]
+		.iter()
+		.zip(SVCCTRL_START_EVENT_UPPER.iter())
+		.all(|(&a, &b)| ascii_upper(a) == b)
 }
 
 /// Rewrites `\System32\` to `\SysWOW32\` inside `path`, copying into `out`.
@@ -60,7 +91,9 @@ pub fn redirect_system32_path(path: &[u16], out: &mut [u16]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-	use super::{is_known_dlls_path, redirect_system32_path};
+	use super::{
+		is_known_dlls_path, is_ksecdd_path, is_svcctrl_start_event, redirect_system32_path,
+	};
 
 	fn to_u16(s: &str) -> Vec<u16> {
 		s.encode_utf16().collect()
@@ -88,5 +121,30 @@ mod tests {
 
 		let untouched = to_u16(r"\??\C:\WINDOWS\SysWOW32\kernel32.dll");
 		assert!(redirect_system32_path(&untouched, &mut dst).is_none());
+	}
+
+	#[test]
+	fn detects_ksecdd_device_path() {
+		assert!(is_ksecdd_path(&to_u16(r"\Device\KsecDD")));
+		assert!(is_ksecdd_path(&to_u16(r"\device\ksecdd")));
+		assert!(!is_ksecdd_path(&to_u16(r"\Device\KsecDD2")));
+		assert!(!is_ksecdd_path(&to_u16(r"\Device\Null")));
+	}
+
+	#[test]
+	fn detects_svcctrl_start_event() {
+		assert!(is_svcctrl_start_event(&to_u16("SvcctrlStartEvent_A3752DX")));
+		assert!(is_svcctrl_start_event(&to_u16(
+			r"\BaseNamedObjects\svcctrlstartevent_a3752dx"
+		)));
+		assert!(is_svcctrl_start_event(&to_u16(
+			r"Global\SvcctrlStartEvent_A3752DX"
+		)));
+		assert!(!is_svcctrl_start_event(&to_u16(
+			"OtherSvcctrlStartEvent_A3752DX"
+		)));
+		assert!(!is_svcctrl_start_event(&to_u16(
+			"SvcctrlStartEvent_A3752DX2"
+		)));
 	}
 }
