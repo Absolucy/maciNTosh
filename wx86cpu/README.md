@@ -31,6 +31,15 @@ make -C wx86cpu
 
 This produces `wx86cpu/wx86cpu.dll` (`IMAGE_FILE_MACHINE_POWERPC`, 44 exports, importing only `KERNEL32.dll` and `wx86.dll`).
 
+Build the Windows XP PowerPC syscall-layer WOWPPC runtime (links only against XP PPC `ntdll.lib`, no `kernel32.dll` dependency):
+
+```sh
+make -C wx86cpu wowppc.dll
+cargo nextest run --manifest-path wx86cpu/Cargo.toml --features wowppc
+```
+
+This produces `wx86cpu/wowppc.dll` (`IMAGE_SUBSYSTEM_NATIVE`, 3 exports: `WowPpcLdrpInitialize`, `WowPpcPrepareForException`, `WowPpcUserCallback`). Paired with the WOWPPC hooks in `nt5-kernel-build` (`ntdll.dll`, `kernel32.dll`, `win32k.sys`/`user32.dll`) and retail XP SP3 x86 DLLs in `C:\WINDOWS\SysWOW32\`, it runs 32-bit x86 Windows XP console, multithreaded, SEH, and Win32 GUI apps directly on Windows XP PowerPC using the shared Tier 1 PowerPC JIT and Tier 0 interpreter.
+
 Pre-translate a 32-bit x86 `.exe` or `.dll` on Linux into a sidecar PowerPC `.aot.dll` (drop it next to the PE on NT 4.0 PowerPC):
 
 ```sh

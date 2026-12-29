@@ -5,8 +5,14 @@ pub mod aot;
 pub mod cpu;
 pub mod jit;
 pub mod nt4;
+#[cfg(feature = "wowppc")]
+pub mod wowppc;
 
-#[cfg(all(target_arch = "powerpc", target_os = "windows"))]
+#[cfg(all(
+	target_arch = "powerpc",
+	target_os = "windows",
+	not(feature = "wowppc")
+))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
 	unsafe {

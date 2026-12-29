@@ -4,7 +4,7 @@ LIBTOOL := $(LLVM_BIN)/llvm-lib
 PPC := powerpcle-pc-windows-msvc
 OUT_DLL := target/$(PPC)/release/wx86cpu.dll
 
-.PHONY: all test clean
+.PHONY: all wowppc test clean
 all: wx86cpu.dll
 
 build:
@@ -19,8 +19,17 @@ wx86cpu.dll: build/wx86.lib wx86cpu.def link.sh Cargo.toml $(wildcard src/*.rs s
 		-Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem
 	cp -f $(OUT_DLL) $@
 
+wowppc: wowppc.dll
+
+wowppc.dll: wowppc.def link_wowppc.sh Cargo.toml $(wildcard src/*.rs src/*/*.rs)
+	RUSTFLAGS="-Clinker=$(CURDIR)/link_wowppc.sh" \
+	cargo +nt-ppc rustc --lib --crate-type cdylib --features wowppc --target $(PPC) --release \
+		-Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem
+	cp -f $(OUT_DLL) $@
+
 test:
 	cargo nextest run
+	cargo nextest run --features wowppc
 
 clean:
-	rm -rf build target wx86cpu.dll
+	rm -rf build target wx86cpu.dll wowppc.dll

@@ -74,10 +74,17 @@ enum DecodedStep {
 /// Decodes and translates one x86 basic block at `entry_eip` into little-endian
 /// PowerPC machine code.
 pub fn compile_block<M: Memory>(mem: &M, entry_eip: u32, helpers: JitHelpers) -> CompileOutcome {
+	#[cfg(feature = "wowppc")]
+	if (entry_eip & 0xFFFF_F000) == 0x7FFE_0000 {
+		return CompileOutcome::InterpretOne;
+	}
+
 	let entry_page = entry_eip & !0xFFF;
 	let mut steps: Vec<DecodedStep> = Vec::with_capacity(16);
 	let mut cur_eip = entry_eip;
 	let mut stop_for_interpret = false;
+	#[cfg(feature = "wowppc")]
+	let mut edx_is_shared_gate = false;
 
 	while steps.len() < MAX_BLOCK_INSNS {
 		// Keep each block within a single 4 KiB page so invalidation and
@@ -129,6 +136,32 @@ pub fn compile_block<M: Memory>(mem: &M, entry_eip: u32, helpers: JitHelpers) ->
 			}
 			stop_for_interpret = true;
 			break;
+		}
+
+		#[cfg(feature = "wowppc")]
+		if touches_kuser_shared_data(&instr, edx_is_shared_gate) {
+			if steps.is_empty() {
+				return CompileOutcome::InterpretOne;
+			}
+			stop_for_interpret = true;
+			break;
+		}
+
+		#[cfg(feature = "wowppc")]
+		{
+			if instr.mnemonic() == Mnemonic::Mov
+				&& instr.op0_kind() == OpKind::Register
+				&& instr.op0_register() == Register::EDX
+			{
+				edx_is_shared_gate = instr.op1_kind() == OpKind::Immediate32
+					&& (instr.immediate32() & 0xFFFF_F000) == 0x7FFE_0000;
+			} else if instr.op0_kind() == OpKind::Register
+				&& matches!(
+					instr.op0_register(),
+					Register::EDX | Register::DX | Register::DL | Register::DH
+				) {
+				edx_is_shared_gate = false;
+			}
 		}
 
 		let is_term = is_terminator(&instr);
@@ -240,6 +273,30 @@ pub fn compile_block<M: Memory>(mem: &M, entry_eip: u32, helpers: JitHelpers) ->
 		faults: c.faults,
 		chain_slots: c.chain_slots,
 	})
+}
+
+#[cfg(feature = "wowppc")]
+fn touches_kuser_shared_data(instr: &Instruction, edx_is_shared_gate: bool) -> bool {
+	if instr.mnemonic() == Mnemonic::Lea {
+		return false;
+	}
+	let mut has_mem = false;
+	for idx in 0..instr.op_count() {
+		if instr.op_kind(idx) == OpKind::Memory {
+			has_mem = true;
+			break;
+		}
+	}
+	if !has_mem {
+		return false;
+	}
+	if instr.memory_base() == Register::None
+		&& instr.memory_index() == Register::None
+		&& (instr.memory_displacement32() & 0xFFFF_F000) == 0x7FFE_0000
+	{
+		return true;
+	}
+	edx_is_shared_gate && instr.memory_base() == Register::EDX
 }
 
 fn is_supported(instr: &Instruction) -> bool {

@@ -1,10 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-#[cfg(all(target_arch = "powerpc", target_os = "windows"))]
+#[cfg(all(
+	target_arch = "powerpc",
+	target_os = "windows",
+	not(feature = "wowppc")
+))]
 pub mod exports;
-#[cfg(all(target_arch = "powerpc", target_os = "windows"))]
+#[cfg(all(
+	target_arch = "powerpc",
+	target_os = "windows",
+	not(feature = "wowppc")
+))]
 pub mod imports;
-#[cfg(all(target_arch = "powerpc", target_os = "windows", feature = "profile"))]
+#[cfg(all(
+	target_arch = "powerpc",
+	target_os = "windows",
+	feature = "profile",
+	not(feature = "wowppc")
+))]
 pub mod profile;
 
 use core::ffi::c_void;

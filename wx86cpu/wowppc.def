@@ -1,0 +1,5 @@
+LIBRARY wowppc.dll
+EXPORTS
+    WowPpcLdrpInitialize
+    WowPpcPrepareForException
+    WowPpcUserCallback
