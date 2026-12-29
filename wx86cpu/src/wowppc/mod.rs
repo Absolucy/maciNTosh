@@ -7,8 +7,12 @@ pub mod path;
 pub mod syscall;
 pub mod utf16;
 
-use crate::nt4::ContextWx86;
-use core::ffi::c_void;
+use crate::{jit::ContextPpc, nt4::ContextWx86};
+use core::{
+	ffi::c_void,
+	mem::offset_of,
+	ptr::{read_unaligned, write_unaligned},
+};
 
 pub const TEB_STACK_BASE_OFFSET: usize = 0x0004;
 pub const TEB_STACK_LIMIT_OFFSET: usize = 0x0008;
@@ -33,6 +37,7 @@ pub const PEB_TLS_EXPANSION_BITMAP_OFFSET: usize = 0x0150;
 pub const PPC_CTX_GPR1_OFFSET: usize = 0x010C;
 pub const PPC_CTX_GPR3_OFFSET: usize = 0x0114;
 pub const PPC_CTX_GPR4_OFFSET: usize = 0x0118;
+pub const PPC_CTX_GPR5_OFFSET: usize = 0x011C;
 pub const PPC_CTX_MSR_OFFSET: usize = 0x0190;
 pub const PPC_CTX_IAR_OFFSET: usize = 0x0194;
 pub const PPC_CTX_FLAGS_OFFSET: usize = 0x01A0;
@@ -177,14 +182,178 @@ impl ExceptionRecord {
 	}
 }
 
+pub const PENDING_THREAD_MAGIC: u32 = 0x5750_5448; // "WPTH"
+
+/// Per-thread x86 startup state parked at the top of the new thread's native
+/// PPC stack and passed via `ContextPpc.gpr[4..=5]` so concurrent or
+/// out-of-order `NtCreateThread` calls never share a global slot.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PendingThread {
+	pub magic: u32,
+	pub x86_ctx: X86Context,
+	pub x86_teb: InitialTeb,
+}
+
+impl PendingThread {
+	pub const SLOT_BYTES: usize = (core::mem::size_of::<Self>() + 15) & !15;
+	pub const STACK_SLACK: usize = 0x40;
+
+	/// Writes `x86_ctx` and `x86_teb` into the top of `[stack_limit,
+	/// stack_top)` and returns `(pending_ptr, initial_ppc_sp)` with
+	/// `initial_ppc_sp` 16-byte aligned below the slot.
+	///
+	/// # Safety
+	/// `[stack_limit, stack_top)` must point to writable memory owned by the
+	/// current process.
+	pub unsafe fn write_to_stack(
+		stack_limit: usize,
+		stack_top: usize,
+		x86_ctx: X86Context,
+		x86_teb: InitialTeb,
+	) -> Option<(*mut Self, usize)> {
+		let avail = stack_top.checked_sub(stack_limit)?;
+		if avail < Self::SLOT_BYTES + Self::STACK_SLACK + 16 {
+			return None;
+		}
+		let slot_addr = (stack_top - Self::SLOT_BYTES) & !15;
+		let initial_sp = (slot_addr - Self::STACK_SLACK) & !15;
+		let ptr = slot_addr as *mut Self;
+		unsafe {
+			write_unaligned(ptr, Self {
+				magic: PENDING_THREAD_MAGIC,
+				x86_ctx,
+				x86_teb,
+			});
+		}
+		Some((ptr, initial_sp))
+	}
+
+	/// Reads and invalidates a `PendingThread` previously written by
+	/// `write_to_stack`.
+	///
+	/// # Safety
+	/// If non-null, `ptr` must point to readable and writable memory covering a
+	/// `PendingThread`.
+	pub unsafe fn take(ptr: *mut Self) -> Option<Self> {
+		if ptr.is_null() {
+			return None;
+		}
+		let pending = unsafe { read_unaligned(ptr) };
+		if pending.magic != PENDING_THREAD_MAGIC {
+			return None;
+		}
+		unsafe {
+			write_unaligned(ptr.cast::<u32>(), 0);
+		}
+		Some(pending)
+	}
+}
+
 const _: () = {
 	assert!(core::mem::size_of::<X86Context>() == 716);
 	assert!(core::mem::size_of::<ExceptionRecord>() == 80);
+	assert!(offset_of!(PendingThread, magic) == 0);
+	assert!(offset_of!(ContextPpc, gpr) + 4 == PPC_CTX_GPR1_OFFSET);
+	assert!(offset_of!(ContextPpc, gpr) + 12 == PPC_CTX_GPR3_OFFSET);
+	assert!(offset_of!(ContextPpc, gpr) + 16 == PPC_CTX_GPR4_OFFSET);
+	assert!(offset_of!(ContextPpc, gpr) + 20 == PPC_CTX_GPR5_OFFSET);
 	#[cfg(target_pointer_width = "32")]
 	assert!(core::mem::size_of::<UnicodeString>() == 8);
 	#[cfg(target_pointer_width = "32")]
 	assert!(core::mem::size_of::<ObjectAttributes>() == 24);
 };
+
+#[cfg(test)]
+mod tests {
+	use super::{InitialTeb, PENDING_THREAD_MAGIC, PendingThread, X86Context};
+	use core::ptr::null_mut;
+
+	#[test]
+	fn pending_threads_survive_concurrent_creation_and_out_of_order_start() {
+		let mut stack_a = vec![0u8; 4096];
+		let mut stack_b = vec![0u8; 4096];
+		let a_lim = stack_a.as_mut_ptr() as usize;
+		let a_top = a_lim + stack_a.len();
+		let b_lim = stack_b.as_mut_ptr() as usize;
+		let b_top = b_lim + stack_b.len();
+
+		let mut ctx_a = X86Context::zeroed();
+		ctx_a.core.eax = 0x1111_2222;
+		ctx_a.core.esp = 0x0020_F000;
+		let teb_a = InitialTeb {
+			old_stack_base: null_mut(),
+			old_stack_limit: null_mut(),
+			stack_base: 0x0021_0000 as *mut _,
+			stack_limit: 0x0020_0000 as *mut _,
+			stack_allocation_base: 0x0011_0000 as *mut _,
+		};
+
+		let mut ctx_b = X86Context::zeroed();
+		ctx_b.core.eax = 0x3333_4444;
+		ctx_b.core.esp = 0x0030_F000;
+		let teb_b = InitialTeb {
+			old_stack_base: null_mut(),
+			old_stack_limit: null_mut(),
+			stack_base: 0x0031_0000 as *mut _,
+			stack_limit: 0x0030_0000 as *mut _,
+			stack_allocation_base: 0x0021_0000 as *mut _,
+		};
+
+		let (ptr_a, sp_a) = unsafe { PendingThread::write_to_stack(a_lim, a_top, ctx_a, teb_a) }
+			.expect("stack A fits pending thread");
+		let (ptr_b, sp_b) = unsafe { PendingThread::write_to_stack(b_lim, b_top, ctx_b, teb_b) }
+			.expect("stack B fits pending thread");
+
+		assert_eq!(sp_a & 15, 0);
+		assert_eq!(sp_b & 15, 0);
+		assert!(sp_a + PendingThread::STACK_SLACK <= ptr_a as usize);
+		assert!(sp_b + PendingThread::STACK_SLACK <= ptr_b as usize);
+		assert!(ptr_a as usize + core::mem::size_of::<PendingThread>() <= a_top);
+		assert!(ptr_b as usize + core::mem::size_of::<PendingThread>() <= b_top);
+
+		// Thread B starts before Thread A (e.g. A created suspended).
+		let got_b = unsafe { PendingThread::take(ptr_b) }.expect("take B");
+		assert_eq!(got_b.magic, PENDING_THREAD_MAGIC);
+		assert_eq!(got_b.x86_ctx.core.eax, 0x3333_4444);
+		assert_eq!(got_b.x86_teb.stack_base as usize, 0x0031_0000);
+
+		let got_a = unsafe { PendingThread::take(ptr_a) }.expect("take A");
+		assert_eq!(got_a.magic, PENDING_THREAD_MAGIC);
+		assert_eq!(got_a.x86_ctx.core.eax, 0x1111_2222);
+		assert_eq!(got_a.x86_teb.stack_base as usize, 0x0021_0000);
+
+		// Slots are one-shot once consumed.
+		assert!(unsafe { PendingThread::take(ptr_a) }.is_none());
+		assert!(unsafe { PendingThread::take(ptr_b) }.is_none());
+	}
+
+	#[test]
+	fn pending_thread_rejects_tiny_stack_or_bad_magic() {
+		let mut tiny = [0u8; 64];
+		let lim = tiny.as_mut_ptr() as usize;
+		let teb = InitialTeb {
+			old_stack_base: null_mut(),
+			old_stack_limit: null_mut(),
+			stack_base: null_mut(),
+			stack_limit: null_mut(),
+			stack_allocation_base: null_mut(),
+		};
+		assert!(
+			unsafe {
+				PendingThread::write_to_stack(lim, lim + tiny.len(), X86Context::zeroed(), teb)
+			}
+			.is_none()
+		);
+
+		let mut zeroed = PendingThread {
+			magic: 0,
+			x86_ctx: X86Context::zeroed(),
+			x86_teb: teb,
+		};
+		assert!(unsafe { PendingThread::take(&mut zeroed) }.is_none());
+	}
+}
 
 #[cfg(all(target_arch = "powerpc", target_os = "windows"))]
 pub mod nt {

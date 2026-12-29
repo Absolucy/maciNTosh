@@ -4,11 +4,15 @@ use crate::{
 	cpu::{CpuState, REG_EAX, REG_EDX},
 	jit::ContextPpc,
 	wowppc::{
-		CURRENT_PROCESS, CURRENT_THREAD, ExceptionRecord, InitialTeb, ObjectAttributes,
+		CURRENT_PROCESS, CURRENT_THREAD, ExceptionRecord, InitialTeb, MEM_COMMIT, MEM_RELEASE,
+		MEM_RESERVE, ObjectAttributes, PAGE_READWRITE, PENDING_THREAD_MAGIC, PendingThread,
 		STATUS_NOT_IMPLEMENTED, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
 		STATUS_SUCCESS, UnicodeString, X86Context,
 		exports::{WowPpcThread, flush_jit_range, push_x86_exception_frame, set_gpsi},
-		nt::{DbgPrint, NtFlushInstructionCache, NtTerminateProcess, NtTestAlert, log_hex},
+		nt::{
+			DbgPrint, NtAllocateVirtualMemory, NtFlushInstructionCache, NtFreeVirtualMemory,
+			NtTerminateProcess, NtTestAlert, log_hex,
+		},
 		path::{is_known_dlls_path, redirect_system32_path},
 	},
 };
@@ -16,7 +20,7 @@ use core::{
 	arch::global_asm,
 	ffi::c_void,
 	ptr::{null_mut, read_unaligned, write_unaligned},
-	sync::atomic::{AtomicBool, AtomicU32, Ordering},
+	sync::atomic::{AtomicU32, Ordering},
 };
 
 // XP SP1 / SP3 NT syscall indices (verified 284/284 exact parity with XP PPC
@@ -169,41 +173,6 @@ pub fn cpu_to_x86_context(cpu: &CpuState, out: &mut X86Context) {
 /// Applies a 716-byte XP x86 `CONTEXT` to `CpuState`.
 pub fn x86_context_to_cpu(ctx: &X86Context, cpu: &mut CpuState) {
 	cpu.load_context(&ctx.core);
-}
-
-/// Stashed x86 thread startup data handed from `NtCreateThread` to thread 2+'s
-/// `WowPpcLdrpInitialize`.
-pub struct PendingThread {
-	pub x86_ctx: X86Context,
-	pub x86_teb: InitialTeb,
-}
-
-static PENDING_LOCK: AtomicBool = AtomicBool::new(false);
-static mut PENDING_THREAD: Option<PendingThread> = None;
-
-pub fn take_pending_thread() -> Option<PendingThread> {
-	while PENDING_LOCK
-		.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-		.is_err()
-	{
-		core::hint::spin_loop();
-	}
-	let res = unsafe { (*core::ptr::addr_of_mut!(PENDING_THREAD)).take() };
-	PENDING_LOCK.store(false, Ordering::Release);
-	res
-}
-
-fn stash_pending_thread(item: PendingThread) {
-	while PENDING_LOCK
-		.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-		.is_err()
-	{
-		core::hint::spin_loop();
-	}
-	unsafe {
-		*core::ptr::addr_of_mut!(PENDING_THREAD) = Some(item);
-	}
-	PENDING_LOCK.store(false, Ordering::Release);
 }
 
 /// Extracts UTF-16 slice from a guest `OBJECT_ATTRIBUTES` pointer.
@@ -495,13 +464,13 @@ pub unsafe fn dispatch_int2e(thread: *mut WowPpcThread) -> SyscallAction {
 				let mut native_stack: *mut c_void = null_mut();
 				let mut native_size: usize = 0x20000;
 				let st_alloc = unsafe {
-					crate::wowppc::nt::NtAllocateVirtualMemory(
+					NtAllocateVirtualMemory(
 						proc_h,
 						&mut native_stack,
 						0,
 						&mut native_size,
-						crate::wowppc::MEM_COMMIT | crate::wowppc::MEM_RESERVE,
-						crate::wowppc::PAGE_READWRITE,
+						MEM_COMMIT | MEM_RESERVE,
+						PAGE_READWRITE,
 					)
 				};
 				if st_alloc < 0 {
@@ -511,7 +480,24 @@ pub unsafe fn dispatch_int2e(thread: *mut WowPpcThread) -> SyscallAction {
 					// ContextPpc is 8-byte aligned (required by
 					// NtCreateThread's CONTEXT_ALIGN probe).
 					let mut ppc_ctx: ContextPpc = unsafe { core::mem::zeroed() };
-					ppc_ctx.gpr[1] = (native_top as u32).wrapping_sub(0x40);
+					if proc_h == CURRENT_PROCESS {
+						if let Some((pending_ptr, initial_sp)) = unsafe {
+							PendingThread::write_to_stack(
+								native_stack as usize,
+								native_top as usize,
+								x86_ctx,
+								x86_teb,
+							)
+						} {
+							ppc_ctx.gpr[1] = initial_sp as u32;
+							ppc_ctx.gpr[4] = pending_ptr as u32;
+							ppc_ctx.gpr[5] = PENDING_THREAD_MAGIC;
+						} else {
+							ppc_ctx.gpr[1] = (native_top as u32).wrapping_sub(0x40);
+						}
+					} else {
+						ppc_ctx.gpr[1] = (native_top as u32).wrapping_sub(0x40);
+					}
 					ppc_ctx.gpr[3] = x86_ctx.core.eax;
 					ppc_ctx.msr = 0x0001_F931;
 					ppc_ctx.iar = 0x0000_0004;
@@ -523,16 +509,26 @@ pub unsafe fn dispatch_int2e(thread: *mut WowPpcThread) -> SyscallAction {
 						stack_limit: native_stack,
 						stack_allocation_base: native_stack,
 					};
-					if proc_h == CURRENT_PROCESS {
-						stash_pending_thread(PendingThread { x86_ctx, x86_teb });
-					}
 					let mut local_args = [0u32; 8];
 					for i in 0..8 {
 						local_args[i] = unsafe { read_unaligned(args.add(i)) };
 					}
 					local_args[5] = (&ppc_ctx as *const ContextPpc) as u32;
 					local_args[6] = (&native_iteb as *const InitialTeb) as u32;
-					unsafe { raw_syscall(SYS_CREATE_THREAD, local_args.as_ptr(), 8) }
+					let st = unsafe { raw_syscall(SYS_CREATE_THREAD, local_args.as_ptr(), 8) };
+					if st < 0 {
+						let mut free_base = native_stack;
+						let mut free_size: usize = 0;
+						unsafe {
+							let _ = NtFreeVirtualMemory(
+								proc_h,
+								&mut free_base,
+								&mut free_size,
+								MEM_RELEASE,
+							);
+						}
+					}
+					st
 				}
 			}
 		}

@@ -26,7 +26,8 @@ use crate::{
 		PEB_FAST_PEB_UNLOCK_ROUTINE_OFFSET, PEB_IMAGE_BASE_OFFSET,
 		PEB_KERNEL_CALLBACK_TABLE_OFFSET, PEB_LDR_OFFSET, PEB_LOADER_LOCK_OFFSET,
 		PEB_NUMBER_OF_HEAPS_OFFSET, PEB_PROCESS_HEAP_OFFSET, PEB_TLS_BITMAP_BITS_OFFSET,
-		PEB_TLS_BITMAP_OFFSET, PEB_TLS_EXPANSION_BITMAP_OFFSET, PPC_CTX_GPR3_OFFSET, SEC_IMAGE,
+		PEB_TLS_BITMAP_OFFSET, PEB_TLS_EXPANSION_BITMAP_OFFSET, PENDING_THREAD_MAGIC,
+		PPC_CTX_GPR3_OFFSET, PPC_CTX_GPR4_OFFSET, PPC_CTX_GPR5_OFFSET, PendingThread, SEC_IMAGE,
 		SECTION_ALL_ACCESS, STATUS_ACCESS_VIOLATION, STATUS_BREAKPOINT, STATUS_ILLEGAL_INSTRUCTION,
 		STATUS_INTEGER_DIVIDE_BY_ZERO, STATUS_INTEGER_OVERFLOW, STATUS_SINGLE_STEP,
 		STATUS_UNSUCCESSFUL, SYNCHRONIZE, TEB_DEALLOCATION_STACK_OFFSET, TEB_PEB_OFFSET,
@@ -37,7 +38,7 @@ use crate::{
 			NtDelayExecution, NtMapViewOfSection, NtOpenFile, NtTerminateProcess, NtYieldExecution,
 			init_private_heap, log_ascii, log_hex, nt_current_teb,
 		},
-		syscall::{SyscallAction, cpu_to_x86_context, dispatch_int2e, take_pending_thread},
+		syscall::{SyscallAction, cpu_to_x86_context, dispatch_int2e},
 	},
 };
 use alloc::boxed::Box;
@@ -1234,6 +1235,18 @@ unsafe fn enter_x86_ldr_init(
 	}
 }
 
+unsafe fn take_pending_thread_from_ctx(ppc_ctx: *mut u8) -> Option<PendingThread> {
+	if ppc_ctx.is_null() {
+		return None;
+	}
+	let ptr = unsafe { read_unaligned(ppc_ctx.add(PPC_CTX_GPR4_OFFSET).cast::<u32>()) };
+	let magic = unsafe { read_unaligned(ppc_ctx.add(PPC_CTX_GPR5_OFFSET).cast::<u32>()) };
+	if magic != PENDING_THREAD_MAGIC || ptr == 0 {
+		return None;
+	}
+	unsafe { PendingThread::take(ptr as *mut PendingThread) }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn WowPpcLdrpInitialize(ppc_ctx: *mut u8) -> ! {
 	let teb = unsafe { nt_current_teb() };
@@ -1362,7 +1375,7 @@ pub unsafe extern "C" fn WowPpcLdrpInitialize(ppc_ctx: *mut u8) -> ! {
 		x86_ctx.core.seg_gs = 0;
 
 		unsafe { enter_x86_ldr_init(teb, &x86_ctx, stack_limit, stack_base, dealloc_base) }
-	} else if let Some(pending) = take_pending_thread() {
+	} else if let Some(pending) = unsafe { take_pending_thread_from_ctx(ppc_ctx) } {
 		let dealloc_base = pending.x86_teb.stack_allocation_base as u32;
 		let stack_limit = pending.x86_teb.stack_limit as u32;
 		let stack_base = pending.x86_teb.stack_base as u32;
