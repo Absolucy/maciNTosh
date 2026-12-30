@@ -58,6 +58,18 @@ fn helpers_are_shared_and_respect_the_firmware_line_limit() {
 }
 
 #[test]
+fn recovery_selects_the_console_before_booting() {
+	let code = compile(include_str!("../bootmenu/bootmenu.ofs"), Format::Chrp)
+		.expect("compile the PowerXP menu");
+	let (before, after) = code
+		.split_once(r#"" screen" output"#)
+		.expect("restore stdout");
+	let (_, branch) = before.rsplit_once("ofs-close").expect("close menu display");
+	assert!(branch.contains(r#"" hd:4,\flash""#));
+	assert!(after.contains("ofs-boot"));
+}
+
+#[test]
 fn numeric_literals_ignore_the_prompt_base() {
 	let code = forth("fn main() { 10; 0x10; 0b100; 4_294_967_295; }");
 	assert!(code.contains("d# 10 drop"));

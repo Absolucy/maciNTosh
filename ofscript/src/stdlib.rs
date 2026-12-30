@@ -210,6 +210,7 @@ pub(crate) fn builtin(name: &str) -> Option<Builtin> {
 		"set_nvram" => (&[Str, Str], Bool, "ofs-set-nvram", Some(SET_NVRAM)),
 		"reboot" => (&[], Unit, "ofs-reboot", Some(REBOOT)),
 		"shutdown" => (&[], Unit, "ofs-shutdown", Some(SHUTDOWN)),
+		"set_output" => (&[Str], Unit, "output", None),
 		"screen_open" => (&[], Bool, "ofs-open", Some(DISPLAY)),
 		"screen_close" => (&[], Unit, "ofs-close", Some(DISPLAY)),
 		"screen_width" => (&[], Cell, "ofs-width", Some(DISPLAY)),

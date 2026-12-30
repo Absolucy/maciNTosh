@@ -1527,6 +1527,8 @@ int _start(int argc, char** argv, tfpOpenFirmwareCall of) {
 		return -4;
 	}
 	BootPathIdx++;
+	// NetFlash names its dedicated launcher xp.elf. Preserve normal ARC startup otherwise.
+	if (!strcmp(&BootPath[BootPathIdx], "xp.elf")) s_MrpFlags |= MRF_POWERXP;
 
 	// Only a resolved USB ancestor permits initializing a fixed IDE disk.
 	// Ignore arguments (partition and filename) when resolving the node.

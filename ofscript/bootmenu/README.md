@@ -25,6 +25,22 @@ A graphical boot menu and built-in USB-to-drive installer written in OFScript (`
 | `B` | Reboot (`reset-all`) |
 | `X` | Shut down (`shut-down`) |
 
+## PowerXP NetFlash SSD
+
+The PowerXP harness builds this script as `hd:4,\xp-menu` on the recovery volume. This path selects a two-entry menu with a five-second countdown to Windows XP. Press **1** for XP, **2** for Ethernet Recovery or **O** for Open Firmware. The regular USB scanner and installer stay disabled in this mode. When launching Ethernet Recovery from graphics, the menu closes its drawing handle and selects `screen` as the firmware console. This prevents a blank white screen while Linux runs in the background. Serial boot keeps its existing console.
+
+Use the PowerXP harness's `netflash/build.sh` and its recovery USB stick for this layout. The generic boot menu installer below targets a separate partition. The NetFlash menu lives alongside the recovery loader, so replacing XP leaves the menu intact.
+
+NetFlash sets `boot-device` and `auto-boot?` after verifying a recovery installation or update. XP-only flashes leave them alone. If automatic configuration fails, test `boot hd:4,\xp-menu` in Open Firmware, then press **O**. Record the old value with `printenv boot-device` before setting the startup path.
+
+```forth
+setenv boot-device hd:4,\xp-menu
+setenv auto-boot? true
+reset-all
+```
+
+The XP option launches the Mac99 stage 1 named `xp.elf` on partition 4. This filename tells stage 2 to try the first disk's first MBR partition for the XP loader once, then fall back to the ARC menu if it returns. Use `boot hd:2,\System\BootX` for the original ARC path or `boot hd:4,\flash` for direct recovery. To bypass the menu permanently, restore the previous `boot-device` value.
+
 ## Build the USB Installer Stick
 
 Requires `parted`, `hfsutils` (`hformat`, `hmkdir`, `hcopy`, `hattrib`, `humount`), and the host Rust toolchain.

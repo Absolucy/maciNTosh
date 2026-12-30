@@ -6,6 +6,7 @@ enum { // MRF = "MacRISC Flag"
 	MRF_VIA_IS_CUDA = ARC_BIT(1),
 	MRF_NO_ADB = ARC_BIT(2),
 	MRF_USB_BOOT = ARC_BIT(3),
+	MRF_POWERXP = ARC_BIT(4),
 };
 
 typedef struct _HW_DESCRIPTION {

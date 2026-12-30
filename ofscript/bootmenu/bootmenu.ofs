@@ -23,6 +23,7 @@ const OFF_PATH: cell = 512;
 const OFF_LABEL: cell = 640;
 const OFF_PREFIX: cell = 768;
 const OFF_SUB: cell = 896;
+const OFF_POWERXP: cell = 1000;
 const OFF_ENTRIES: cell = 1024;
 
 const MAX_ENTRIES: cell = 14;
@@ -411,7 +412,17 @@ fn boot_cd() -> bool {
 	boot("cd:,\\\\:tbxi")
 }
 
+// The PowerXP SSD keeps both launchers next to the menu, outside the XP
+// image. Avoid scanning or opening the (potentially interrupted) XP volume.
+fn powerxp_menu(mem: cell) -> bool {
+	mem_read_u8(mem + OFF_POWERXP) != 0
+}
+
 fn scan_entries(mem: cell, can_install: bool) -> cell {
+	if powerxp_menu(mem) {
+		let xp = add_entry(mem, 0, KIND_NT, "Windows XP", "hd:4,\\xp.elf", "PowerPC");
+		return add_entry(mem, xp, KIND_DISK, "Ethernet Recovery", "hd:4,\\flash", "NetFlash");
+	}
 	let mut count = 0;
 	count = scan_hd(mem, count);
 	count = scan_all_usb(mem, count);
@@ -640,7 +651,7 @@ fn draw_menu_gfx(mem: cell, count: cell, sel: cell, status: &str, status_col: ce
 	rect(card_x + 1, card_y + 1, card_w - 2, header_h, COL_HEADER);
 	rect(card_x + 1, card_y + header_h, card_w - 2, 2, COL_ACCENT);
 
-	label("MACINTOSH BOOT MENU", card_x + 18, card_y + 10, 2, COL_TEXT, COL_HEADER);
+	label(if powerxp_menu(mem) { "POWERXP BOOT MENU" } else { "MACINTOSH BOOT MENU" }, card_x + 18, card_y + 10, 2, COL_TEXT, COL_HEADER);
 
 	let model = property("/", "model");
 	if len(model) > 0 {
@@ -667,7 +678,11 @@ fn draw_menu_gfx(mem: cell, count: cell, sel: cell, status: &str, status_col: ce
 	let hint_y = foot_y + 28;
 	rect(card_x + 1, hint_y, card_w - 2, 22, COL_CARD);
 	label(
-		"Up/Down: Select  Enter: Boot  R: Rescan USB  O: OF Prompt",
+		if powerxp_menu(mem) {
+			"1: Windows XP   2: Recovery   O: Open Firmware"
+		} else {
+			"Up/Down: Select  Enter: Boot  R: Rescan USB  O: OF Prompt"
+		},
 		card_x + 16,
 		hint_y + (22 - fh) / 2,
 		1,
@@ -701,7 +716,11 @@ fn draw_menu_text(mem: cell, count: cell, sel: cell, status: &str) {
 	if len(status) > 0 {
 		println("Status: ", status);
 	}
-	println("Keys: j/k or arrows, 1-9, Enter, R=Rescan USB, O=OF Prompt");
+	if powerxp_menu(mem) {
+		println("1: Windows XP   2: Recovery   O: Open Firmware");
+	} else {
+		println("Keys: j/k or arrows, 1-9, Enter, R=Rescan USB, O=OF Prompt");
+	}
 }
 
 // -- Input handling --
@@ -1101,9 +1120,14 @@ fn main() {
 		return;
 	}
 
+	// $boot changes /chosen/bootpath even when the selected loader returns.
+	let xp = ends_with(property("/chosen", "bootpath"), ":4,\\xp-menu");
+	mem_write_u8(mem + OFF_POWERXP, if xp { 1 } else { 0 });
 	let gfx = screen_open();
 	if gfx {
 		init_palette();
+	}
+	if gfx && !xp {
 		let sw = screen_width();
 		let sh = screen_height();
 		rect(0, 0, sw, sh, COL_BG);
@@ -1118,7 +1142,7 @@ fn main() {
 	}
 
 	let prefix_len = extract_boot_prefix(mem);
-	let can_install = has_installer_img(mem, prefix_len);
+	let can_install = !xp && has_installer_img(mem, prefix_len);
 	let mut count = scan_entries(mem, can_install);
 	let mut sel = 0;
 
@@ -1148,7 +1172,8 @@ fn main() {
 				"USB buses rescanned."
 			} else if status_mode == 2 {
 				status_col = COL_RED;
-				"Boot failed. Check device or press R to rescan USB."
+				if xp { "Boot failed. Choose another option." }
+				else { "Boot failed. Check device or press R to rescan USB." }
 			} else if can_install {
 				status_col = COL_ACCENT;
 				"Running from USB. Select Install to copy to hd:0."
@@ -1244,7 +1269,7 @@ fn main() {
 			}
 		} else if key == 13 || key == 10 || key == ' ' {
 			activate = true;
-		} else if lk == 'r' {
+		} else if lk == 'r' && !xp {
 			if gfx {
 				let sh = screen_height();
 				let card_w = layout_card_w();
@@ -1321,6 +1346,11 @@ fn main() {
 				let target = entry_path(mem, sel);
 				if gfx {
 					screen_close();
+					// Opening the display for drawing does not set /chosen/stdout.
+					// Linux needs a console when Apple OF auto-boots the menu.
+					if xp && target == "hd:4,\\flash" {
+						set_output("screen");
+					}
 				}
 				println("Booting ", target, " ...");
 				let _ok = boot(target);

@@ -273,7 +273,7 @@ void ArcInitRamDisk(ULONG ControllerKey, PVOID Pointer, ULONG Length) {
 	s_RamdiskLoaded = true;
 }
 
-static void ArcMain() {
+static void ArcMain(bool BootPowerXp) {
 	// Initialise the ARC firmware.
 	PSYSTEM_PARAMETER_BLOCK Spb = ARC_SYSTEM_TABLE();
 	size_t CurrentAddress = ARC_SYSTEM_TABLE_ADDRESS;
@@ -349,6 +349,18 @@ static void ArcMain() {
 	// Main loop.
 	ULONG DiskCount, CdromCount;
 	ArcDiskGetCounts(&DiskCount, &CdromCount);
+	// The NetFlash menu already selected XP. Never scan other media here.
+	// A missing loader or a returned program falls through to the normal menu.
+	if (BootPowerXp) {
+		char Path[ARC_ENV_MAXIMUM_VALUE_SIZE];
+		PCHAR Device = ArcEnvGetDevice("hd00p1:");
+		if (Device && TryLoaderPath(Api, Device, "\\xp\\osloader.exe", Path, sizeof(Path))) {
+			PCHAR Argv[] = { Path };
+			PCHAR Envp[] = { NULL };
+			Api->ExecuteRoutine(Path, 1, Argv, Envp);
+		}
+	}
+
 	ULONG DefaultChoice = 0;
 	bool Timeout = true;
 	while (1) {
@@ -929,7 +941,7 @@ void ARC_NORETURN FwMain(PHW_DESCRIPTION Desc) {
 	}
 
 	s_MacIoStart = Desc->MacIoStart;
-	ArcMain();
+	ArcMain((Desc->MrFlags & MRF_POWERXP) != 0);
 	// should never reach here
 	while (1) {}
 }

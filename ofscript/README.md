@@ -93,6 +93,7 @@ Only functions reachable from `main`, their storage and the required helper defi
 | `property_cell(path, name)` | Decode the first 32-bit cell. A missing or short property returns zero. |
 | `can_open(path)` | Try opening a device or file, close a successful handle and return a flag. |
 | `probe_usb()` | Request a USB rescan if the ROM provides `probe-usb`. Success means the command ran. |
+| `set_output(path)` | Select the Open Firmware console output device. Use `set_output("screen")` after closing a graphical menu to give Linux a display console during automatic startup. |
 | `boot(path)` | Pass a device specifier to Apple's `$boot`. A successful OS handoff normally never returns. Returns false if the word is absent or throws, true if it returns normally. |
 | `alloc_mem(len)`, `free_mem(addr, len)` | Allocate or free firmware scratch memory (`alloc-mem` / `free-mem`). |
 | `mem_read_u8(addr)`, `mem_write_u8(addr, val)`, `mem_read_u32(addr)`, `mem_write_u32(addr, val)`, `mem_copy(src, dst, len)`, `mem_fill(addr, len, val)` | Byte/32-bit memory access and block copy/fill. |
