@@ -61,6 +61,7 @@ static X86_USER_EXC_DISP: AtomicU32 = AtomicU32::new(0);
 static X86_USER_CB_DISP: AtomicU32 = AtomicU32::new(0);
 static X86_EXIT_TRAMPOLINE: AtomicU32 = AtomicU32::new(0);
 static X86_PFN_RET_TRAMPOLINE: AtomicU32 = AtomicU32::new(0);
+static X86_APC_RET_TRAMPOLINE: AtomicU32 = AtomicU32::new(0);
 
 static JIT_LOCK: MrswLock = MrswLock::new();
 static mut JIT_CACHE: Option<JitCache> = None;
@@ -724,6 +725,11 @@ struct WowPpcHost {
 
 impl BopHost for WowPpcHost {
 	fn dispatch_bop(&mut self, cpu: &mut CpuState, bop_addr: u32) {
+		let apc_ret = X86_APC_RET_TRAMPOLINE.load(Ordering::Acquire);
+		if apc_ret != 0 && bop_addr == apc_ret {
+			self.stop = true;
+			return;
+		}
 		let pfn_ret = X86_PFN_RET_TRAMPOLINE.load(Ordering::Acquire);
 		if pfn_ret != 0 && bop_addr == pfn_ret {
 			// Return-value hook for GetWindowLongA/W(GWL_WNDPROC) and
@@ -1234,7 +1240,7 @@ unsafe fn alloc_exit_trampoline() -> Result<u32, i32> {
 	if st < 0 {
 		return Err(st);
 	}
-	const CODE: [u8; 32] = [
+	const CODE: [u8; 40] = [
 		0xFF, 0xD0, // call eax
 		0x50, // push eax (ExitStatus)
 		0x6A, 0xFF, // push -1 (NtCurrentProcess)
@@ -1246,11 +1252,14 @@ unsafe fn alloc_exit_trampoline() -> Result<u32, i32> {
 		0x90, 0x90, 0x90, 0x90, // pad to +24
 		// +24: 8-byte BOP trampoline for translating PPC PFN return values.
 		0xC4, 0xC4, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+		// +32: 8-byte BOP trampoline for returning from WowPpcUserApc.
+		0xC4, 0xC4, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
 	];
 	unsafe {
 		core::ptr::copy_nonoverlapping(CODE.as_ptr(), base.cast::<u8>(), CODE.len());
 	}
 	X86_PFN_RET_TRAMPOLINE.store((base as u32) + 24, Ordering::Release);
+	X86_APC_RET_TRAMPOLINE.store((base as u32) + 32, Ordering::Release);
 	Ok(base as u32)
 }
 
@@ -1695,6 +1704,7 @@ pub unsafe extern "C" fn WowPpcUserCallback(
 	// Save outer x86 state before reusing the thread's CpuState for the
 	// callback.
 	let saved = unsafe { SavedX86State::capture(&(*thread_ptr).cpu) };
+	let saved_pfn_depth = unsafe { (*thread_ptr).pfn_ret_depth };
 
 	// Build x86 KiUserCallbackDispatcher stack frame:
 	//   [esp + 0]  = 0 (skipped by `add esp, 4`)
@@ -1723,6 +1733,7 @@ pub unsafe extern "C" fn WowPpcUserCallback(
 		// Restore outer x86 state BEFORE calling NtCallbackReturn, because
 		// NtCallbackReturn unwinds the kernel callback stack and never returns
 		// here.
+		(*thread_ptr).pfn_ret_depth = saved_pfn_depth;
 		saved.restore(&mut (*thread_ptr).cpu);
 	}
 
@@ -1730,5 +1741,52 @@ pub unsafe extern "C" fn WowPpcUserCallback(
 		unsafe { NtCallbackReturn(result as *mut c_void, result_len, status) }
 	} else {
 		STATUS_UNSUCCESSFUL
+	}
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn WowPpcUserApc(
+	normal_context: u32,
+	sys_arg1: u32,
+	sys_arg2: u32,
+	normal_routine: u32,
+) {
+	let apc_ret = X86_APC_RET_TRAMPOLINE.load(Ordering::Acquire);
+	if apc_ret == 0 || normal_routine == 0 {
+		return;
+	}
+	let teb = unsafe { nt_current_teb() };
+	let thread_ptr =
+		unsafe { read_unaligned(teb.add(TEB_VDM_OFFSET).cast::<u32>()) } as *mut WowPpcThread;
+	if thread_ptr.is_null() {
+		return;
+	}
+
+	let saved = unsafe { SavedX86State::capture(&(*thread_ptr).cpu) };
+	let saved_pfn_depth = unsafe { (*thread_ptr).pfn_ret_depth };
+
+	// Build x86 stdcall frame for NormalRoutine(NormalContext, SystemArgument1,
+	// SystemArgument2) returning to the APC exit BOP trampoline.
+	let apc_esp = saved.regs[REG_ESP].wrapping_sub(0x40) & !15;
+	unsafe {
+		write_unaligned(apc_esp as *mut u32, apc_ret);
+		write_unaligned((apc_esp + 4) as *mut u32, normal_context);
+		write_unaligned((apc_esp + 8) as *mut u32, sys_arg1);
+		write_unaligned((apc_esp + 12) as *mut u32, sys_arg2);
+		let cpu = &mut (*thread_ptr).cpu;
+		cpu.regs[REG_ESP] = apc_esp;
+		cpu.eip = normal_routine;
+		cpu.eflags &= !(0x0000_0400 | TF);
+	}
+
+	let mut host = WowPpcHost {
+		thread: thread_ptr,
+		stop: false,
+		cb_return: None,
+	};
+	unsafe {
+		run_sim_loop_guarded(thread_ptr, &mut host);
+		(*thread_ptr).pfn_ret_depth = saved_pfn_depth;
+		saved.restore(&mut (*thread_ptr).cpu);
 	}
 }
