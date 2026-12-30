@@ -84,15 +84,17 @@ to the 154,533-byte reference DMB with zero errors or warnings.
 
 With the same updated DLL, QEMU's 7400 model compiled in 8.25 s and
 initialized the server in 36.06 s. It also matched the reference DMB.
-Physical G3/G4 performance, frame rate and sustained tick rate remain
-unmeasured.
+These are QEMU startup timings. Physical G3/G4 performance remains unmeasured.
 
-In a separate XP test on the 750 model, Dream Seeker reached Guest login
-but stayed at “Connecting” when opening the local DMB with either runtime.
-The single-player and loopback tests below were on NT 4.0.
+### Dream Seeker on XP
 
-Rebuild the XP image with the new `wowppc.dll` or replace
-`C:\WINDOWS\system32\wowppc.dll` offline. XP needs no AOT sidecars.
+PowerXP's native `user32.dll` must be linked at its new base, `0x7C700000`. The old layout put a PowerPC callback descriptor at `0x77D6072C`, a branch target inside the XP SP1 x86 button procedure. Updating the Host controls sent that branch to the wrong routine. Dream Seeker stayed at "Connecting" before loading the map.
+
+Run `python3 -P win32gui/build_win32_gui.py` in `nt5-kernel-build` and rebuild the XP image, or replace `C:\WINDOWS\system32\user32.dll` offline with `out/user32.dll`. Keep the x86 copy in `SysWOW32`. Updating `wowppc.dll` alone cannot resolve this collision. XP uses no AOT sidecars.
+
+Verified in QEMU with the 750 model, the same timer-fixed BYOND 334 DLL and the late-2003 world. Open the local DMB, cancel key creation and choose Guest. The station rendered in single-user mode and responded to arrow keys.
+
+On a 512 MiB QEMU Mac99 with the 750 CPU model, the local world advanced 149 ticks in 60.30 seconds (2.47 ticks/s, target 10). It averaged 1.99 ticks/s from tick 51 to tick 156, after the cellular simulation started. A Direct USB boot with Explorer running gave 2.33 ticks/s for the full minute and 1.98 ticks/s after tick 50. A separate test alternated 12 left/right keypresses 3.5 seconds apart. All 12 moved the camera, with a median delay of 2.19 seconds to the first visible shift of a room landmark. QEMU screen capture can affect the timing. The tick counter measures simulation progress, not rendered frames or physical G3 speed.
 
 ### NT 4.0 setup
 
