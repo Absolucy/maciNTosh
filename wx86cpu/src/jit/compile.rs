@@ -83,8 +83,6 @@ pub fn compile_block<M: Memory>(mem: &M, entry_eip: u32, helpers: JitHelpers) ->
 	let mut steps: Vec<DecodedStep> = Vec::with_capacity(16);
 	let mut cur_eip = entry_eip;
 	let mut stop_for_interpret = false;
-	#[cfg(feature = "wowppc")]
-	let mut edx_is_shared_gate = false;
 
 	while steps.len() < MAX_BLOCK_INSNS {
 		// Keep each block within a single 4 KiB page so invalidation and
@@ -139,29 +137,12 @@ pub fn compile_block<M: Memory>(mem: &M, entry_eip: u32, helpers: JitHelpers) ->
 		}
 
 		#[cfg(feature = "wowppc")]
-		if touches_kuser_shared_data(&instr, edx_is_shared_gate) {
+		if touches_kuser_shared_data(&instr) {
 			if steps.is_empty() {
 				return CompileOutcome::InterpretOne;
 			}
 			stop_for_interpret = true;
 			break;
-		}
-
-		#[cfg(feature = "wowppc")]
-		{
-			if instr.mnemonic() == Mnemonic::Mov
-				&& instr.op0_kind() == OpKind::Register
-				&& instr.op0_register() == Register::EDX
-			{
-				edx_is_shared_gate = instr.op1_kind() == OpKind::Immediate32
-					&& (instr.immediate32() & 0xFFFF_F000) == 0x7FFE_0000;
-			} else if instr.op0_kind() == OpKind::Register
-				&& matches!(
-					instr.op0_register(),
-					Register::EDX | Register::DX | Register::DL | Register::DH
-				) {
-				edx_is_shared_gate = false;
-			}
 		}
 
 		let is_term = is_terminator(&instr);
@@ -276,27 +257,12 @@ pub fn compile_block<M: Memory>(mem: &M, entry_eip: u32, helpers: JitHelpers) ->
 }
 
 #[cfg(feature = "wowppc")]
-fn touches_kuser_shared_data(instr: &Instruction, edx_is_shared_gate: bool) -> bool {
-	if instr.mnemonic() == Mnemonic::Lea {
-		return false;
-	}
-	let mut has_mem = false;
-	for idx in 0..instr.op_count() {
-		if instr.op_kind(idx) == OpKind::Memory {
-			has_mem = true;
-			break;
-		}
-	}
-	if !has_mem {
-		return false;
-	}
-	if instr.memory_base() == Register::None
+fn touches_kuser_shared_data(instr: &Instruction) -> bool {
+	instr.mnemonic() != Mnemonic::Lea
+		&& instr.memory_base() == Register::None
 		&& instr.memory_index() == Register::None
 		&& (instr.memory_displacement32() & 0xFFFF_F000) == 0x7FFE_0000
-	{
-		return true;
-	}
-	edx_is_shared_gate && instr.memory_base() == Register::EDX
+		&& (0..instr.op_count()).any(|idx| instr.op_kind(idx) == OpKind::Memory)
 }
 
 fn is_supported(instr: &Instruction) -> bool {
@@ -1292,7 +1258,7 @@ impl BlockCompiler {
 		}
 	}
 
-	/// Fuses 32-bit `CMP` or `TEST` immediately followed by `Jcc` into native
+	/// Fuses `CMP` or `TEST` immediately followed by `Jcc` into native
 	/// PowerPC `cmpw`/`cmplw` + `bc` without calling `jit_materialize_flags`.
 	fn try_emit_fused_jcc(
 		&mut self,
@@ -1303,9 +1269,6 @@ impl BlockCompiler {
 	) -> bool {
 		let m = first.mnemonic();
 		let w = op_width(first, 0);
-		if w != Width::B32 {
-			return false;
-		}
 		// Only fuse condition codes that map cleanly to a single PPC CR0 bit.
 		let target_eip = jcc.near_branch32();
 		let fallthrough_eip = jcc.next_ip32();
@@ -1315,8 +1278,8 @@ impl BlockCompiler {
 				let (signed, bo, bi) = match cc {
 					0x2 => (false, BO_TRUE, CR0_LT),  // JB  (<u)
 					0x3 => (false, BO_FALSE, CR0_LT), // JAE (>=u)
-					0x4 => (true, BO_TRUE, CR0_EQ),   // JE  (==)
-					0x5 => (true, BO_FALSE, CR0_EQ),  // JNE (!=)
+					0x4 => (false, BO_TRUE, CR0_EQ),  // JE  (==)
+					0x5 => (false, BO_FALSE, CR0_EQ), // JNE (!=)
 					0x6 => (false, BO_FALSE, CR0_GT), // JBE (<=u)
 					0x7 => (false, BO_TRUE, CR0_GT),  // JA  (>u)
 					0xC => (true, BO_TRUE, CR0_LT),   // JL  (<s)
@@ -1328,10 +1291,20 @@ impl BlockCompiler {
 				self.emit_read_op(first, 0, R_S0, R_S4);
 				self.emit_read_op(first, 1, R_S1, R_S5);
 				if keep_flags {
+					let op = match w {
+						Width::B8 => LAZY_SUB8,
+						Width::B16 => LAZY_SUB16,
+						Width::B32 => LAZY_SUB32,
+					};
+					// materialize_sub masks the result to the guest width.
 					self.em.sub(R_S2, R_S0, R_S1);
-					self.set_lazy(LAZY_SUB32, R_S0, R_S1, R_S2);
+					self.set_lazy(op, R_S0, R_S1, R_S2);
 				}
+				// emit_read_op zero-extends narrow operands. Only signed
+				// ordering needs to propagate bit 7 or 15 into bit 31.
 				if signed {
+					self.emit_sext_width(R_S0, R_S0, w);
+					self.emit_sext_width(R_S1, R_S1, w);
 					self.em.cmpw(R_S0, R_S1);
 				} else {
 					self.em.cmplw(R_S0, R_S1);
@@ -1354,11 +1327,30 @@ impl BlockCompiler {
 					0xF => (BO_TRUE, CR0_GT),        // JG  (> 0)
 					_ => return false,
 				};
-				self.emit_read_op(first, 0, R_S0, R_S4);
-				self.emit_read_op(first, 1, R_S1, R_S5);
-				self.em.and_dot(R_S2, R_S0, R_S1);
+				let same_reg = first.op0_kind() == OpKind::Register
+					&& first.op1_kind() == OpKind::Register
+					&& first.op0_register() == first.op1_register();
+				let signed = bi != CR0_EQ && w != Width::B32;
+				if same_reg {
+					self.emit_read_op(first, 0, R_S2, R_S4);
+				} else {
+					self.emit_read_op(first, 0, R_S0, R_S4);
+					self.emit_read_op(first, 1, R_S1, R_S5);
+					self.em.and_dot(R_S2, R_S0, R_S1);
+				}
 				if keep_flags {
-					self.set_lazy_logic(LAZY_LOGIC32, R_S2);
+					let op = match w {
+						Width::B8 => LAZY_LOGIC8,
+						Width::B16 => LAZY_LOGIC16,
+						Width::B32 => LAZY_LOGIC32,
+					};
+					self.set_lazy_logic(op, R_S2);
+				}
+				if signed {
+					self.emit_sext_width(R_S2, R_S2, w);
+				}
+				if same_reg || signed {
+					self.em.cmpwi(R_S2, 0);
 				}
 				let taken = self.em.bc_placeholder(bo, bi);
 				self.emit_chain_exit(fallthrough_eip);

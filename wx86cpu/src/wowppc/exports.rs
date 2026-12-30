@@ -263,17 +263,6 @@ fn get_long_wndproc_index(eip: u32) -> Option<i32> {
 
 const NTDLL_X86_PATH: &[u16] = super::utf16::utf16!(r"\??\C:\WINDOWS\SysWOW32\ntdll.dll");
 
-// Virtualized x86 KiIntSystemCall gate at KUSER_SHARED_DATA + 0x300:
-//   [0x7FFE0300] = 0x7FFE0304
-//   0x7FFE0304:  lea edx, [esp + 8]; int 0x2e; ret
-const X86_SYSCALL_GATE: [u8; 12] = [
-	0x04, 0x03, 0xFE, 0x7F, // 0x7FFE0304 (LE)
-	0x8D, 0x54, 0x24, 0x08, // lea edx, [esp + 8]
-	0xCD, 0x2E, // int 0x2e
-	0xC3, // ret
-	0x90, // nop
-];
-
 #[repr(C)]
 pub struct PpcRecoveryFrame {
 	pub prev: *mut PpcRecoveryFrame,
@@ -541,28 +530,11 @@ pub unsafe fn flush_jit_range(base: u32, len: u32) {
 struct NativeMemory;
 
 #[inline(always)]
-fn xlat_addr(addr: u32) -> u32 {
-	// x86 KUSER_SHARED_DATA lives at 0x7FFE0000; PowerPC NT maps it at
-	// 0xFFFFE000.
-	if (addr & 0xFFFF_F000) == 0x7FFE_0000 {
-		0xFFFF_E000 | (addr & 0x0FFF)
-	} else {
-		addr
-	}
-}
-
-#[inline(always)]
 fn read_shared_byte(addr: u32) -> u8 {
+	// PPC maps KUSER_SHARED_DATA at 0xFFFFE000. Only the guest sees the x86
+	// machine type and executable syscall gate.
 	let off = (addr & 0x0FFF) as usize;
-	if (0x0300..0x030C).contains(&off) {
-		X86_SYSCALL_GATE[off - 0x0300]
-	} else if (0x002C..0x0030).contains(&off) {
-		// ImageNumberLow / ImageNumberHigh = IMAGE_FILE_MACHINE_I386 (0x014C)
-		const I386_PAIR: [u8; 4] = [0x4C, 0x01, 0x4C, 0x01];
-		I386_PAIR[off - 0x002C]
-	} else {
-		unsafe { *((0xFFFF_E000 | (addr & 0x0FFF)) as *const u8) }
-	}
+	super::x86_shared_byte(off).unwrap_or_else(|| unsafe { *((0xFFFF_E000 | off) as *const u8) })
 }
 
 impl Memory for NativeMemory {
@@ -614,18 +586,8 @@ impl Memory for NativeMemory {
 	}
 
 	#[inline(always)]
-	fn read_u64(&self, addr: u32) -> u64 {
-		unsafe { read_unaligned(xlat_addr(addr) as *const u64) }
-	}
-
-	#[inline(always)]
 	fn write_u64(&mut self, addr: u32, val: u64) {
 		unsafe { write_unaligned(addr as *mut u64, val) }
-	}
-
-	#[inline(always)]
-	fn read_u128(&self, addr: u32) -> u128 {
-		unsafe { read_unaligned(xlat_addr(addr) as *const u128) }
 	}
 
 	#[inline(always)]
@@ -1161,6 +1123,14 @@ unsafe fn map_x86_ntdll() -> Result<u32, i32> {
 	}
 	if st < 0 {
 		return Err(st);
+	}
+	// The kernel reports machine mismatch even for a displaced x86 image.
+	// LdrInitializeThunk needs absolute addresses before relocation.
+	let pe = base as u32 + unsafe { read_unaligned(base.byte_add(0x3C).cast::<u32>()) };
+	let preferred = unsafe { read_unaligned((pe + 24 + 28) as *const u32) };
+	if base as u32 != preferred {
+		const STATUS_CONFLICTING_ADDRESSES: i32 = 0xC000_0018u32 as i32;
+		return Err(STATUS_CONFLICTING_ADDRESSES);
 	}
 	Ok(base as u32)
 }

@@ -31,8 +31,7 @@ use core::{
 	sync::atomic::{AtomicU32, Ordering},
 };
 
-// XP SP1 / SP3 NT syscall indices (verified 284/284 exact parity with XP PPC
-// systable.s).
+// XP SP1 x86 NT syscall indices match all 284 entries in the PPC systable.s.
 pub const SYS_CALLBACK_RETURN: u32 = 0x0014;
 pub const SYS_CLOSE: u32 = 0x0019;
 pub const SYS_CONNECT_PORT: u32 = 0x001F;
@@ -52,7 +51,6 @@ pub const SYS_QUERY_ATTRIBUTES_FILE: u32 = 0x008B;
 pub const SYS_QUERY_DIRECTORY_FILE: u32 = 0x0091;
 pub const SYS_QUERY_FULL_ATTRIBUTES_FILE: u32 = 0x0095;
 pub const SYS_QUERY_INFORMATION_FILE: u32 = 0x0097;
-pub const SYS_QUERY_INFORMATION_PROCESS: u32 = 0x009A;
 pub const SYS_QUERY_SYSTEM_INFORMATION: u32 = 0x00AD;
 pub const SYS_QUERY_VOLUME_INFORMATION_FILE: u32 = 0x00B3;
 pub const SYS_RAISE_EXCEPTION: u32 = 0x00B5;
@@ -60,7 +58,6 @@ pub const SYS_REQUEST_WAIT_REPLY_PORT: u32 = 0x00C8;
 pub const SYS_SECURE_CONNECT_PORT: u32 = 0x00D2;
 pub const SYS_SET_CONTEXT_THREAD: u32 = 0x00D5;
 pub const SYS_SET_INFORMATION_FILE: u32 = 0x00E0;
-pub const SYS_SET_INFORMATION_PROCESS: u32 = 0x00E4;
 pub const SYS_SET_VOLUME_INFORMATION_FILE: u32 = 0x00F8;
 pub const SYS_UNMAP_VIEW_OF_SECTION: u32 = 0x010B;
 pub const SYS_USER_GET_CLASS_INFO: u32 = 0x1183;
@@ -746,42 +743,6 @@ pub unsafe fn dispatch_int2e(thread: *mut WowPpcThread) -> SyscallAction {
 			}
 		}
 
-		SYS_QUERY_INFORMATION_PROCESS => {
-			// XP SP2/SP3 ntdll & kernel32 query ProcessCookie (0x24) for
-			// RtlEncodePointer. XP SP1 ntoskrnl does not implement class 0x24,
-			// so synthesize a process cookie.
-			let class = unsafe { read_unaligned(args.add(1)) };
-			if class == 0x24 {
-				let buf = unsafe { read_unaligned(args.add(2)) };
-				let len = unsafe { read_unaligned(args.add(3)) };
-				let ret_len = unsafe { read_unaligned(args.add(4)) };
-				if buf != 0 && len >= 4 {
-					unsafe {
-						write_unaligned(buf as *mut u32, 0x574F_5733);
-						if ret_len != 0 {
-							write_unaligned(ret_len as *mut u32, 4);
-						}
-					}
-					STATUS_SUCCESS
-				} else {
-					0xC000_0004u32 as i32
-				}
-			} else {
-				unsafe { raw_syscall(num, args, words) }
-			}
-		}
-
-		SYS_SET_INFORMATION_PROCESS => {
-			let class = unsafe { read_unaligned(args.add(1)) };
-			if class == 0x22 {
-				// XP SP2/SP3 ProcessExecuteFlags (DEP): accept cleanly on XP
-				// SP1 PPC.
-				STATUS_SUCCESS
-			} else {
-				unsafe { raw_syscall(num, args, words) }
-			}
-		}
-
 		SYS_QUERY_SYSTEM_INFORMATION => {
 			let class = unsafe { read_unaligned(args) };
 			let buf = unsafe { read_unaligned(args.add(1)) };
@@ -819,11 +780,6 @@ pub unsafe fn dispatch_int2e(thread: *mut WowPpcThread) -> SyscallAction {
 			// NtRequestWaitReplyPort(PortHandle, RequestMessage, ReplyMessage)
 			let req_ptr = unsafe { read_unaligned(args.add(1)) };
 			let rep_ptr = unsafe { read_unaligned(args.add(2)) };
-			let req_len = if req_ptr != 0 {
-				unsafe { read_unaligned(req_ptr as *const u32) }
-			} else {
-				0
-			};
 			let api_num = if req_ptr != 0 {
 				unsafe { read_unaligned((req_ptr + 0x1C) as *const u32) }
 			} else {
@@ -835,17 +791,6 @@ pub unsafe fn dispatch_int2e(thread: *mut WowPpcThread) -> SyscallAction {
 			} else {
 				0
 			};
-			// XP SP2/SP3 changed BasepNlsGetUserInfo (0x0001001E) from a
-			// 16-byte to an 8-byte payload ({pData, DataLength}), so XP SP1
-			// basesrv rejects it with STATUS_INVALID_PARAMETER. Treat that
-			// SP3-only shape as success so the caller falls back to default
-			// US-English locale info cleanly.
-			if st >= 0 && api_num == 0x0001_001E && req_len == 0x0034_0018 && ret_val == 0xC000_000D
-			{
-				unsafe {
-					write_unaligned((rep_ptr + 0x20) as *mut u32, 0);
-				}
-			}
 			// Capture win32k's shared SERVERINFO (gpsi) from CsrpClientConnect
 			// for USERSRV_SERVERDLL_INDEX (3).
 			if st >= 0 && ret_val == 0 && api_num == 0 && rep_ptr != 0 {

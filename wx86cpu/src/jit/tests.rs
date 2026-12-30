@@ -1238,3 +1238,50 @@ fn jit_lock_atomics_and_memory_bt() {
 		mem.write_u32(0x2014, 0);
 	});
 }
+
+#[test]
+fn jit_narrow_test_and_cmp_loop() {
+	// BYOND 334 commonly branches on a byte return value and compares a
+	// word-sized field to AX. Run both patterns through patched chains.
+	let code: &[u8] = &[
+		0xBB, 0, 0x20, 0, 0, // mov ebx, 0x2000
+		0xB9, 0x2C, 1, 0, 0, // mov ecx, 300
+		0x84, 0xC0, // test al, al
+		0x74, 8, // je done
+		0x66, 0x39, 0x43, 4, // cmp word ptr [ebx+4], ax
+		0x72, 2, // jb done
+		0xB2, 1, // mov dl, 1
+		0xE2, 0xF2, // done: loop test
+	];
+	let setup = |cpu: &mut CpuState, mem: &mut TestMem| {
+		cpu.regs[REG_EAX] = 0xABCD_8001;
+		mem.write_u16(0x2004, 0x7FFF);
+	};
+	assert_matches_interp(code, setup);
+	let (_, _, _, count) = run_jit_vm(code, setup);
+	assert!(count < 40 * 300, "unexpected PPC instruction count {count}");
+}
+
+#[test]
+fn jit_narrow_cmp_test_preserve_flags_on_both_paths() {
+	for (op, branch) in [
+		(&[0x38, 0xC4][..], 0x7C),         // cmp ah, al / jl
+		(&[0x38, 0xC4], 0x76),             // cmp ah, al / jbe
+		(&[0x66, 0x83, 0xF8, 0xFF], 0x7D), // cmp ax, -1 / jge
+		(&[0x66, 0x83, 0xF8, 0xFF], 0x74), // cmp ax, -1 / je
+		(&[0x84, 0xE4], 0x78),             // test ah, ah / js
+		(&[0x66, 0xA9, 0x01, 0x80], 0x7F), // test ax, 0x8001 / jg
+		(&[0x66, 0xA9, 0x01, 0x80], 0x75), // test ax, 0x8001 / jne
+	] {
+		let mut code = op.to_vec();
+		code.extend_from_slice(&[
+			branch, 2, // skip mov
+			0xB2, 1, // mov dl, 1
+			0x0F, 0x90, 0xC1, // seto cl
+			0x0F, 0x92, 0xC5, // setb ch
+		]);
+		for ax in [0, 1, 0x7F80, 0x807F, 0x8000, 0xFFFF] {
+			assert_matches_interp(&code, |cpu, _| cpu.regs[REG_EAX] = 0xABCD_0000 | ax);
+		}
+	}
+}

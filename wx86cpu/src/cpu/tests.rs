@@ -36,6 +36,10 @@ impl TestMem {
 
 impl Memory for TestMem {
 	fn read_u8(&self, addr: u32) -> u8 {
+		#[cfg(feature = "wowppc")]
+		if (addr & 0xFFFF_F000) == 0x7FFE_0000 {
+			return crate::wowppc::x86_shared_byte((addr & 0xFFF) as usize).unwrap_or(0);
+		}
 		self.ram[addr as usize]
 	}
 
@@ -98,6 +102,24 @@ fn run_code(code: &[u8]) -> (CpuState, TestMem, MockHost) {
 	let mut host = MockHost::default();
 	cpu.run(&mut mem, &mut host);
 	(cpu, mem, host)
+}
+
+#[cfg(feature = "wowppc")]
+#[test]
+fn sp1_syscall_gate_passes_stack_arguments_and_returns() {
+	let (cpu, _, host) = run_code(&[
+		0x6A, 0x42, // push 0x42
+		0xE8, 0x02, 0, 0, 0, // call stub
+		0xEB, 0x0F, // skip stub
+		0xB8, 0x19, 0, 0, 0, // stub: mov eax, NtClose
+		0xBA, 0, 0x03, 0xFE, 0x7F, // mov edx, 0x7FFE0300
+		0xFF, 0xD2, // call edx
+		0xC2, 0x04, 0, // ret 4
+	]);
+	assert_eq!(host.interrupts, [(0x2E, 0x7FFE_0306)]);
+	assert_eq!(cpu.regs[REG_EAX], 0x19);
+	assert_eq!(cpu.regs[REG_EDX], STACK_TOP - 4);
+	assert_eq!(cpu.regs[REG_ESP], STACK_TOP);
 }
 
 #[test]

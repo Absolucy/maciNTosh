@@ -31,14 +31,22 @@ make -C wx86cpu
 
 This produces `wx86cpu/wx86cpu.dll` (`IMAGE_FILE_MACHINE_POWERPC`, 44 exports, importing only `KERNEL32.dll` and `wx86.dll`).
 
-Build the Windows XP PowerPC syscall-layer WOWPPC runtime (links only against XP PPC `ntdll.lib`, no `kernel32.dll` dependency):
+### WOWPPC for Windows XP SP1
+
+Build PowerXP's native `ntdll.lib` with `python3 -P usermode/build_usermode.py` in `nt5-kernel-build` first. Then run these commands from the maciNTosh root.
 
 ```sh
 make -C wx86cpu wowppc.dll
 cargo nextest run --manifest-path wx86cpu/Cargo.toml --features wowppc
 ```
 
-This produces `wx86cpu/wowppc.dll` (`IMAGE_SUBSYSTEM_NATIVE`, 3 exports: `WowPpcLdrpInitialize`, `WowPpcPrepareForException`, `WowPpcUserCallback`). Paired with the WOWPPC hooks in `nt5-kernel-build` (`ntdll.dll`, `kernel32.dll`, `win32k.sys`/`user32.dll`) and retail XP SP3 x86 DLLs in `C:\WINDOWS\SysWOW32\`, it runs 32-bit x86 Windows XP console, multithreaded, SEH, and Win32 GUI apps directly on Windows XP PowerPC using the shared Tier 1 PowerPC JIT and Tier 0 interpreter.
+The native `wowppc.dll` links only against `ntdll.dll` and exports `WowPpcLdrpInitialize`, `WowPpcPrepareForException`, `WowPpcUserCallback` and `WowPpcUserApc`. It runs x86 code through the PowerPC JIT and interpreter.
+
+Use the XP SP1 x86 CD (`en_windows_xp_sp1.iso`) for `C:\WINDOWS\SysWOW32`. The SP1 stubs call code at `0x7FFE0300` directly. WOWPPC supplies that code in the guest's shared page. The x86 loader needs `ntdll.dll` at `0x77F50000`, so PowerXP links its native copy at `0x7C900000`.
+
+When moving from the SP3 setup, rebuild the PowerXP kernel, user-mode loader, `win32k`, `win32gui` and this DLL together. Rebuild the disk or USB image to pick up the original SP1 window layouts and the x86 Winsock forwarder. To check GUI input, open Run in Explorer, launch `C:\WINDOWS\SysWOW32\notepad.exe` and type in the edit control.
+
+### NT 4.0 ahead-of-time translation
 
 Pre-translate a 32-bit x86 `.exe` or `.dll` on Linux into a sidecar PowerPC `.aot.dll` (drop it next to the PE on NT 4.0 PowerPC):
 
