@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+//! Compile-time knowledge of the existing r25..r28 lazy flag tuple. The
+//! tuple, not the volatile CR fields, is authoritative at faults and exits.
+
+use super::{BlockCompiler, BlockTarget, LazyState};
+use crate::{
+	cpu::alu::Width,
+	jit::{
+		LAZY_ADD8, LAZY_ADD16, LAZY_ADD32, LAZY_DEC8, LAZY_DEC16, LAZY_DEC32, LAZY_INC8,
+		LAZY_INC16, LAZY_LOGIC8, LAZY_LOGIC16, LAZY_LOGIC32, LAZY_SAR8, LAZY_SAR16, LAZY_SHL8,
+		LAZY_SHL16, LAZY_SHR8, LAZY_SHR16, LAZY_SUB8, LAZY_SUB16, LAZY_SUB32,
+		ppc::{
+			BO_FALSE, BO_TRUE, CR0_EQ, CR0_GT, CR0_LT, R_EFLAGS, R_LAZY_LHS, R_LAZY_OP, R_LAZY_RES,
+			R_LAZY_RHS, R_S5, R_S6,
+		},
+	},
+};
+
+// Alignment guards, branch chaining and the FPU use CR0. CR2..4 are
+// nonvolatile in the NT ABI. These three fields survive intervening guest
+// MOVs, stack operations and each other, but not native helper calls.
+const RESULT: u8 = 5;
+const SIGNED: u8 = 6;
+const UNSIGNED: u8 = 7;
+
+impl<T: BlockTarget> BlockCompiler<'_, T> {
+	/// Return the PPC branch option and condition bit, or fall back to
+	/// architectural EFLAGS for conditions such as parity and overflow.
+	pub(super) fn deferred_condition(&mut self, cc: u8) -> Option<(u8, u8)> {
+		let LazyState::Dirty { op, carry_in } = self.lazy else {
+			return None;
+		};
+		let logic = matches!(op, LAZY_LOGIC8 | LAZY_LOGIC16 | LAZY_LOGIC32);
+		let sub = !carry_in && matches!(op, LAZY_SUB8 | LAZY_SUB16 | LAZY_SUB32);
+		let add = !carry_in && matches!(op, LAZY_ADD8 | LAZY_ADD16 | LAZY_ADD32);
+		let (field, bit, when_set) = match cc & !1 {
+			0 | 2 if logic => {
+				// CF and OF are both known clear. Compare a register to itself
+				// to supply an always-set EQ bit without a helper.
+				self.em.cmpw(R_LAZY_RES, R_LAZY_RES);
+				return Some((if cc & 1 == 0 { BO_FALSE } else { BO_TRUE }, CR0_EQ));
+			}
+			2 if sub || add => (UNSIGNED, CR0_LT, true),
+			4 if sub => (UNSIGNED, CR0_EQ, true),
+			4 => (RESULT, CR0_EQ, true),
+			6 if sub => (UNSIGNED, CR0_GT, false),
+			6 if logic => (RESULT, CR0_EQ, true),
+			8 => (RESULT, CR0_LT, true),
+			12 if sub => (SIGNED, CR0_LT, true),
+			14 if sub => (SIGNED, CR0_GT, false),
+			12 if logic => (RESULT, CR0_LT, true),
+			14 if logic => (RESULT, CR0_GT, false),
+			_ => return None,
+		};
+
+		if self.live_cr & (1 << field) == 0 {
+			let width = match op {
+				LAZY_ADD8 | LAZY_SUB8 | LAZY_INC8 | LAZY_DEC8 | LAZY_LOGIC8 | LAZY_SHL8
+				| LAZY_SHR8 | LAZY_SAR8 => Width::B8,
+				LAZY_ADD16 | LAZY_SUB16 | LAZY_INC16 | LAZY_DEC16 | LAZY_LOGIC16 | LAZY_SHL16
+				| LAZY_SHR16 | LAZY_SAR16 => Width::B16,
+				_ => Width::B32,
+			};
+			match field {
+				RESULT => {
+					let res = self.signed_operand(R_LAZY_RES, R_S5, width);
+					self.em.compare_zero(RESULT, res);
+				}
+				SIGNED => {
+					let lhs = self.signed_operand(R_LAZY_LHS, R_S5, width);
+					let rhs = self.signed_operand(R_LAZY_RHS, R_S6, width);
+					self.em.compare(SIGNED, true, lhs, rhs);
+				}
+				// Plain ADD carries if the truncated result is below the
+				// original LHS. ADC and SBB need their incoming carry too.
+				UNSIGNED if add => self.em.compare(UNSIGNED, false, R_LAZY_RES, R_LAZY_LHS),
+				UNSIGNED => self.em.compare(UNSIGNED, false, R_LAZY_LHS, R_LAZY_RHS),
+				_ => unreachable!(),
+			}
+			self.live_cr |= 1 << field;
+		}
+		let on_set = when_set ^ (cc & 1 != 0);
+		Some((if on_set { BO_TRUE } else { BO_FALSE }, field * 4 + bit))
+	}
+
+	fn signed_operand(&mut self, reg: u8, tmp: u8, w: Width) -> u8 {
+		if w == Width::B32 {
+			return reg;
+		}
+		self.emit_sext_width(tmp, reg, w);
+		tmp
+	}
+
+	/// INC/DEC must preserve carry, and ADC/SBB consume it. Preserve the
+	/// previous lazy tuple until all memory accesses have succeeded.
+	pub(super) fn ensure_carry(&mut self) {
+		match self.lazy {
+			LazyState::Clean => {}
+			LazyState::Unknown => {
+				// Chained DEC/JNZ loops arrive with CF already in r23.
+				// On either skip path leave the incoming tuple intact until
+				// the new operation has committed (it might still fault).
+				self.em.cmpwi(R_LAZY_OP, 0);
+				let clean = self.em.beq_placeholder();
+				self.em.addi(R_S5, R_LAZY_OP, -(LAZY_INC8 as i16));
+				self.em.cmplwi(R_S5, (LAZY_DEC32 - LAZY_INC8) as u16);
+				let preserved = self.em.ble_placeholder();
+				self.emit_materialize_call();
+				self.em.patch_here(preserved);
+				self.em.patch_here(clean);
+			}
+			LazyState::Dirty {
+				op: LAZY_INC8..=LAZY_DEC32,
+				..
+			} => {}
+			LazyState::Dirty {
+				op: LAZY_LOGIC8..=LAZY_LOGIC32,
+				..
+			} => {
+				self.em.rlwinm(R_EFLAGS, R_EFLAGS, 0, 0, 30);
+			}
+			_ => {
+				if let Some((BO_TRUE, bit)) = self.deferred_condition(2) {
+					self.em.mfcr(R_S5);
+					self.em.rlwimi(R_EFLAGS, R_S5, (bit + 1) & 31, 31, 31);
+				} else {
+					self.materialize_flags_if_needed();
+				}
+			}
+		}
+	}
+}

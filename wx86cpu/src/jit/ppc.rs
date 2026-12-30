@@ -245,6 +245,22 @@ impl PpcEmitter {
 		self.subf(rt, rhs, lhs);
 	}
 
+	pub fn addc(&mut self, rt: u8, ra: u8, rb: u8) {
+		self.emit(Self::xo_form(31, rt, ra, rb, false, 10, false));
+	}
+
+	pub fn adde(&mut self, rt: u8, ra: u8, rb: u8) {
+		self.emit(Self::xo_form(31, rt, ra, rb, false, 138, false));
+	}
+
+	pub fn subfc(&mut self, rt: u8, ra: u8, rb: u8) {
+		self.emit(Self::xo_form(31, rt, ra, rb, false, 8, false));
+	}
+
+	pub fn subfe(&mut self, rt: u8, ra: u8, rb: u8) {
+		self.emit(Self::xo_form(31, rt, ra, rb, false, 136, false));
+	}
+
 	pub fn neg(&mut self, rt: u8, ra: u8) {
 		self.emit(Self::xo_form(31, rt, ra, 0, false, 104, false));
 	}
@@ -426,6 +442,25 @@ impl PpcEmitter {
 		self.emit(Self::x_form(31, 0, ra, rb, 32, false));
 	}
 
+	/// BF selects a condition register field. Keep the guard and cache
+	/// dispatch comparisons in CR0 separate from deferred x86 conditions.
+	pub fn compare(&mut self, bf: u8, signed: bool, ra: u8, rb: u8) {
+		debug_assert!(bf < 8);
+		self.emit(Self::x_form(
+			31,
+			bf << 2,
+			ra,
+			rb,
+			if signed { 0 } else { 32 },
+			false,
+		));
+	}
+
+	pub fn compare_zero(&mut self, bf: u8, ra: u8) {
+		debug_assert!(bf < 8);
+		self.emit(Self::d_form(11, bf << 2, ra, 0));
+	}
+
 	// --- Loads and stores ---
 
 	pub fn lbz(&mut self, rt: u8, ra: u8, d: i16) {
@@ -585,6 +620,10 @@ impl PpcEmitter {
 	pub fn b_to(&mut self, target_idx: usize) {
 		let rel = ((target_idx as isize - self.code.len() as isize) * 4) as i32;
 		self.emit(Self::encode_b(rel));
+	}
+
+	pub fn bdnz_to(&mut self, target_idx: usize) {
+		self.bc_to(16, 0, target_idx);
 	}
 
 	pub fn bc_to(&mut self, bo: u8, bi: u8, target_idx: usize) {

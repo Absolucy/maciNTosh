@@ -2,6 +2,9 @@
 
 extern crate alloc;
 
+mod conditions;
+mod scalar;
+
 use crate::{
 	cpu::{
 		Memory, REG_EAX, REG_EBP, REG_EBX, REG_ECX, REG_EDI, REG_EDX, REG_ESI, REG_ESP,
@@ -17,10 +20,10 @@ use crate::{
 		LAZY_SHL32, LAZY_SHR8, LAZY_SHR16, LAZY_SHR32, LAZY_SUB8, LAZY_SUB16, LAZY_SUB32,
 		OFF_MXCSR, OFF_SCRATCH_F64, OFF_XMM, WOWPPC_DISPATCH_BITS,
 		ppc::{
-			BO_FALSE, BO_TRUE, BranchFixup, CR0_EQ, CR0_GT, CR0_LT, PpcEmitter, R_BUDGET, R_CPU,
-			R_DISPATCH, R_EAX, R_EBP, R_EBX, R_ECX, R_EDI, R_EDX, R_EFLAGS, R_ESI, R_ESP, R_EXIT,
-			R_FSBASE, R_LAZY_LHS, R_LAZY_OP, R_LAZY_RES, R_LAZY_RHS, R_S0, R_S1, R_S2, R_S3, R_S4,
-			R_S5, R_S6, R_S7, R_S8, R_S9, x86_gpr,
+			BO_FALSE, BranchFixup, CR0_EQ, PpcEmitter, R_BUDGET, R_CPU, R_DISPATCH, R_EAX, R_EBP,
+			R_EBX, R_ECX, R_EDI, R_EDX, R_EFLAGS, R_ESI, R_ESP, R_EXIT, R_FSBASE, R_LAZY_LHS,
+			R_LAZY_OP, R_LAZY_RES, R_LAZY_RHS, R_S0, R_S1, R_S2, R_S3, R_S4, R_S5, R_S6, R_S7,
+			R_S8, R_S9, x86_gpr,
 		},
 	},
 	nt4::BOP_UNSIMULATE,
@@ -62,7 +65,7 @@ pub enum CompileOutcome {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LazyState {
 	Clean,
-	Dirty,
+	Dirty { op: u32, carry_in: bool },
 	Unknown,
 }
 
@@ -239,6 +242,7 @@ pub(crate) fn compile_for<T: BlockTarget>(
 		faults: Vec::new(),
 		chain_slots: Vec::new(),
 		lazy: LazyState::Unknown,
+		live_cr: 0,
 		esp_aligned: false,
 	};
 
@@ -266,21 +270,19 @@ pub(crate) fn compile_for<T: BlockTarget>(
 				break;
 			}
 			DecodedStep::Insn(ref insn) => {
-				// Lookahead fusion: `CMP/TEST` immediately followed by `Jcc`
-				// when flags after `Jcc` don't need materialization, or we
-				// still record lazy flags if needed while using CR0 for the
-				// branch.
-				if i + 1 < steps.len()
-					&& let DecodedStep::Insn(ref next_insn) = steps[i + 1]
-					&& let Some(cc) = jcc_code(next_insn.mnemonic())
-					&& c.try_emit_fused_jcc(
-						insn,
-						next_insn,
-						cc,
-						flags_needed[i + 1] != 0 || (flags_needed[i] & !jcc_read_mask(cc)) != 0,
-					) {
-					terminated = true;
-					break;
+				if insn.mnemonic() == Mnemonic::Mov
+					&& let Some(extra) =
+						c.try_copy_mask(insn, &steps[i + 1..], &flags_needed[i + 1..])
+				{
+					i += extra + 1;
+					continue;
+				}
+				if let Some(DecodedStep::Insn(high)) = steps.get(i + 1)
+					&& matches!(high.mnemonic(), Mnemonic::Adc | Mnemonic::Sbb)
+					&& c.try_carry_pair(insn, high, flags_needed[i + 1])
+				{
+					i += 2;
+					continue;
 				}
 				terminated = c.emit_insn(insn, flags_needed[i]);
 				i += 1;
@@ -934,6 +936,7 @@ struct BlockCompiler<'a, T> {
 	faults: Vec<FaultEntry>,
 	chain_slots: Vec<ChainSlotDesc>,
 	lazy: LazyState,
+	live_cr: u8,
 	esp_aligned: bool,
 }
 
@@ -957,7 +960,7 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 				self.emit_materialize_call();
 				self.em.patch_here(skip);
 			}
-			LazyState::Dirty => {
+			LazyState::Dirty { .. } => {
 				self.emit_materialize_call();
 			}
 		}
@@ -978,6 +981,7 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		}
 		self.em.mtctr(R_S8);
 		self.em.bctrl();
+		self.live_cr = 0;
 		// Restore LR to the trampoline so NT4 PPC leaf-function SEH unwind
 		// always finds jit_enter_ppc's .pdata entry on any later fault.
 		self.em.mtlr(R_EXIT);
@@ -989,14 +993,23 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		self.em.mr(R_LAZY_LHS, lhs);
 		self.em.mr(R_LAZY_RHS, rhs);
 		self.em.mr(R_LAZY_RES, res);
-		self.em.li(R_LAZY_OP, op as i16);
-		self.lazy = LazyState::Dirty;
+		self.set_lazy_op(op);
 	}
 
 	fn set_lazy_logic(&mut self, op: u32, res: u8) {
 		self.em.mr(R_LAZY_RES, res);
-		self.em.li(R_LAZY_OP, op as i16);
-		self.lazy = LazyState::Dirty;
+		self.set_lazy_op(op);
+	}
+
+	fn set_lazy_op(&mut self, op: u32) {
+		self.live_cr = 0;
+		if !matches!(self.lazy, LazyState::Dirty {op: previous, ..} if op == previous) {
+			self.em.li(R_LAZY_OP, op as i16);
+		}
+		self.lazy = LazyState::Dirty {
+			op,
+			carry_in: false,
+		};
 	}
 
 	fn emit_guest_address(&mut self, dst: u8, addr: u32) {
@@ -1130,6 +1143,53 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		}
 	}
 
+	/// Copy directly between pinned x86 GPRs. A 16-bit extension still
+	/// needs a temporary to preserve the upper half, even for MOVSX AX,AH.
+	fn try_register_move(&mut self, instr: &Instruction) -> bool {
+		if instr.op0_kind() != OpKind::Register || instr.op1_kind() != OpKind::Register {
+			return false;
+		}
+		let dst = instr.op0_register();
+		let src = instr.op1_register();
+		let (Some(rd), Some(rs)) = (reg_base_idx(dst), reg_base_idx(src)) else {
+			return false;
+		};
+		let (rd, rs) = (x86_gpr(rd), x86_gpr(rs));
+		let dst_width = reg_width(dst);
+		let src_width = reg_width(src);
+		if dst_width == src_width {
+			if dst == src {
+				return true;
+			}
+			if dst_width == Width::B8 {
+				// Rotate into place. PPC mask bit 0 is the most significant.
+				let from = 8 * u8::from(is_high_byte(src));
+				let to = 8 * u8::from(is_high_byte(dst));
+				self.em
+					.rlwimi(rd, rs, (32 + to - from) & 31, 24 - to, 31 - to);
+			} else {
+				self.emit_write_reg(dst, rs);
+			}
+			return true;
+		}
+
+		let out = if dst_width == Width::B32 { rd } else { R_S0 };
+		if instr.mnemonic() == Mnemonic::Movsx {
+			if is_high_byte(src) {
+				self.emit_read_reg(src, out);
+				self.em.extsb(out, out);
+			} else {
+				self.emit_sext_width(out, rs, src_width);
+			}
+		} else {
+			self.emit_read_reg(src, out);
+		}
+		if dst_width == Width::B16 {
+			self.em.rlwimi(rd, out, 0, 16, 31);
+		}
+		true
+	}
+
 	/// Computes raw effective address (without segment base) into `dst`.
 	/// Clobbers `tmp` (must differ from `dst`).
 	fn emit_effective_addr(&mut self, instr: &Instruction, dst: u8, tmp: u8) {
@@ -1138,45 +1198,43 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		let scale = instr.memory_index_scale();
 		let disp = instr.memory_displacement32();
 
-		let mut has_val = false;
-		if base != Register::None {
-			self.emit_read_reg(base, dst);
-			has_val = true;
-		}
-		if index != Register::None {
-			let target = if has_val { tmp } else { dst };
-			self.emit_read_reg(index, target);
-			match scale {
-				1 => {}
-				2 => self.em.slwi(target, target, 1),
-				4 => self.em.slwi(target, target, 2),
-				8 => self.em.slwi(target, target, 3),
-				_ => {}
+		// Keep input GPRs in place. The caller supplies scratch registers
+		// so computing a scaled index never destroys a guest operand.
+		let base_reg = reg_base_idx(base).map(x86_gpr);
+		let index_reg = reg_base_idx(index).map(x86_gpr);
+		let addr = match (base_reg, index_reg) {
+			(Some(a), Some(b)) => {
+				if scale == 1 {
+					self.em.add(dst, a, b);
+				} else {
+					self.em.slwi(tmp, b, scale.trailing_zeros() as u8);
+					self.em.add(dst, a, tmp);
+				}
+				Some(dst)
 			}
-			if has_val {
-				self.em.add(dst, dst, tmp);
+			(Some(a), None) => Some(a),
+			(None, Some(b)) if scale == 1 => Some(b),
+			(None, Some(b)) => {
+				self.em.slwi(dst, b, scale.trailing_zeros() as u8);
+				Some(dst)
 			}
-			has_val = true;
-		}
-		if self.target.relocated(instr.ip32(), OpKind::Memory) {
-			if has_val {
-				// NT maps images on 64 KiB boundaries. Only the high half
-				// changes, even when the signed low half needs a carry.
+			(None, None) => None,
+		};
+		match (addr, self.target.relocated(instr.ip32(), OpKind::Memory)) {
+			(Some(reg), true) => {
+				// The low half is signed. Only the high half changes for
+				// NT's 64 KiB-aligned image relocations.
 				self.target.rebase(self.em.len());
 				self.em
-					.addis(dst, dst, (disp.wrapping_add(0x8000) >> 16) as i16);
+					.addis(dst, reg, (disp.wrapping_add(0x8000) >> 16) as i16);
 				if disp as i16 != 0 {
 					self.em.addi(dst, dst, disp as i16);
 				}
-			} else {
-				self.emit_guest_address(dst, disp);
 			}
-		} else if !has_val {
-			self.em.li32(dst, disp);
-		} else if disp != 0 {
-			self.em.add_imm32(dst, dst, disp);
+			(Some(reg), false) => self.em.add_imm32(dst, reg, disp),
+			(None, true) => self.emit_guest_address(dst, disp),
+			(None, false) => self.em.li32(dst, disp),
 		}
-
 		if instr.memory_displ_size() == 2
 			|| matches!(
 				base,
@@ -1341,9 +1399,10 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		}
 	}
 
-	/// Evaluates x86 condition code `cc` (`0..=15`) from materialized
-	/// `R_EFLAGS` and emits a branch taken when the condition is **true**.
 	fn emit_branch_cc_true(&mut self, cc: u8) -> BranchFixup {
+		if let Some((bo, bit)) = self.deferred_condition(cc) {
+			return self.em.bc_placeholder(bo, bit);
+		}
 		self.materialize_flags_if_needed();
 		match cc & 0xF {
 			0x0 => {
@@ -1425,115 +1484,20 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		}
 	}
 
-	/// Fuses `CMP` or `TEST` immediately followed by `Jcc` into native
-	/// PowerPC `cmpw`/`cmplw` + `bc` without calling `jit_materialize_flags`.
-	fn try_emit_fused_jcc(
-		&mut self,
-		first: &Instruction,
-		jcc: &Instruction,
-		cc: u8,
-		keep_flags: bool,
-	) -> bool {
-		let m = first.mnemonic();
-		let w = op_width(first, 0);
-		// Only fuse condition codes that map cleanly to a single PPC CR0 bit.
-		let target_eip = jcc.near_branch32();
-		let fallthrough_eip = jcc.next_ip32();
-
-		match m {
-			Mnemonic::Cmp => {
-				let (signed, bo, bi) = match cc {
-					0x2 => (false, BO_TRUE, CR0_LT),  // JB  (<u)
-					0x3 => (false, BO_FALSE, CR0_LT), // JAE (>=u)
-					0x4 => (false, BO_TRUE, CR0_EQ),  // JE  (==)
-					0x5 => (false, BO_FALSE, CR0_EQ), // JNE (!=)
-					0x6 => (false, BO_FALSE, CR0_GT), // JBE (<=u)
-					0x7 => (false, BO_TRUE, CR0_GT),  // JA  (>u)
-					0xC => (true, BO_TRUE, CR0_LT),   // JL  (<s)
-					0xD => (true, BO_FALSE, CR0_LT),  // JGE (>=s)
-					0xE => (true, BO_FALSE, CR0_GT),  // JLE (<=s)
-					0xF => (true, BO_TRUE, CR0_GT),   // JG  (>s)
-					_ => return false,
-				};
-				self.emit_read_op(first, 0, R_S0, R_S4);
-				self.emit_read_op(first, 1, R_S1, R_S5);
-				if keep_flags {
-					let op = match w {
-						Width::B8 => LAZY_SUB8,
-						Width::B16 => LAZY_SUB16,
-						Width::B32 => LAZY_SUB32,
-					};
-					// materialize_sub masks the result to the guest width.
-					self.em.sub(R_S2, R_S0, R_S1);
-					self.set_lazy(op, R_S0, R_S1, R_S2);
-				}
-				// emit_read_op zero-extends narrow operands. Only signed
-				// ordering needs to propagate bit 7 or 15 into bit 31.
-				if signed {
-					self.emit_sext_width(R_S0, R_S0, w);
-					self.emit_sext_width(R_S1, R_S1, w);
-					self.em.cmpw(R_S0, R_S1);
-				} else {
-					self.em.cmplw(R_S0, R_S1);
-				}
-				let taken = self.em.bc_placeholder(bo, bi);
-				self.emit_chain_exit(fallthrough_eip);
-				self.em.patch_here(taken);
-				self.emit_chain_exit(target_eip);
-				true
-			}
-			Mnemonic::Test => {
-				// TEST clears OF and CF, so signed comparisons simplify to CR0
-				// against 0.
-				let (bo, bi) = match cc {
-					0x4 => (BO_TRUE, CR0_EQ),        // JE  (== 0)
-					0x5 => (BO_FALSE, CR0_EQ),       // JNE (!= 0)
-					0x8 | 0xC => (BO_TRUE, CR0_LT),  // JS / JL  (< 0)
-					0x9 | 0xD => (BO_FALSE, CR0_LT), // JNS / JGE (>= 0)
-					0xE => (BO_FALSE, CR0_GT),       // JLE (<= 0)
-					0xF => (BO_TRUE, CR0_GT),        // JG  (> 0)
-					_ => return false,
-				};
-				let same_reg = first.op0_kind() == OpKind::Register
-					&& first.op1_kind() == OpKind::Register
-					&& first.op0_register() == first.op1_register();
-				let signed = bi != CR0_EQ && w != Width::B32;
-				if same_reg {
-					self.emit_read_op(first, 0, R_S2, R_S4);
-				} else {
-					self.emit_read_op(first, 0, R_S0, R_S4);
-					self.emit_read_op(first, 1, R_S1, R_S5);
-					self.em.and_dot(R_S2, R_S0, R_S1);
-				}
-				if keep_flags {
-					let op = match w {
-						Width::B8 => LAZY_LOGIC8,
-						Width::B16 => LAZY_LOGIC16,
-						Width::B32 => LAZY_LOGIC32,
-					};
-					self.set_lazy_logic(op, R_S2);
-				}
-				if signed {
-					self.emit_sext_width(R_S2, R_S2, w);
-				}
-				if same_reg || signed {
-					self.em.cmpwi(R_S2, 0);
-				}
-				let taken = self.em.bc_placeholder(bo, bi);
-				self.emit_chain_exit(fallthrough_eip);
-				self.em.patch_here(taken);
-				self.emit_chain_exit(target_eip);
-				true
-			}
-			_ => false,
-		}
+	fn store_conditional(&mut self, ip: u32, src: u8, retry: usize) {
+		// A read-only page can let LWARX succeed but fault on STWCX.
+		// The guest flags still describe the preceding instruction.
+		self.record_fault(ip);
+		self.em.stwcx_dot(src, 0, R_S7);
+		self.em.bc_to(BO_FALSE, CR0_EQ, retry);
+		self.em.isync();
 	}
 
 	fn emit_atomic32(&mut self, instr: &Instruction, need_flags: u32) {
 		let m = instr.mnemonic();
 		let ip = instr.ip32();
 		if need_flags != 0 && matches!(m, Mnemonic::Inc | Mnemonic::Dec) {
-			self.materialize_flags_if_needed();
+			self.ensure_carry();
 		}
 		self.emit_linear_addr(instr, R_S7, R_S6);
 		// Hardware `lwarx`/`stwcx.` requires 4-byte alignment; fall back to
@@ -1567,17 +1531,12 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 
 		self.em.sync();
 		let retry = self.em.len();
-		self.faults.push(FaultEntry {
-			ppc_pc: self.em.byte_offset(),
-			x86_eip: ip,
-		});
+		self.record_fault(ip);
 		self.em.lwarx(R_S0, 0, R_S7);
 		match m {
 			Mnemonic::Inc => {
 				self.em.addi(R_S2, R_S0, 1);
-				self.em.stwcx_dot(R_S2, 0, R_S7);
-				self.em.bc_to(BO_FALSE, CR0_EQ, retry);
-				self.em.isync();
+				self.store_conditional(ip, R_S2, retry);
 				if need_flags != 0 {
 					self.em.li(R_S1, 1);
 					self.set_lazy(LAZY_INC32, R_S0, R_S1, R_S2);
@@ -1585,9 +1544,7 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			}
 			Mnemonic::Dec => {
 				self.em.addi(R_S2, R_S0, -1);
-				self.em.stwcx_dot(R_S2, 0, R_S7);
-				self.em.bc_to(BO_FALSE, CR0_EQ, retry);
-				self.em.isync();
+				self.store_conditional(ip, R_S2, retry);
 				if need_flags != 0 {
 					self.em.li(R_S1, 1);
 					self.set_lazy(LAZY_DEC32, R_S0, R_S1, R_S2);
@@ -1595,44 +1552,34 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			}
 			Mnemonic::Add => {
 				self.em.add(R_S2, R_S0, R_S1);
-				self.em.stwcx_dot(R_S2, 0, R_S7);
-				self.em.bc_to(BO_FALSE, CR0_EQ, retry);
-				self.em.isync();
+				self.store_conditional(ip, R_S2, retry);
 				if need_flags != 0 {
 					self.set_lazy(LAZY_ADD32, R_S0, R_S1, R_S2);
 				}
 			}
 			Mnemonic::Sub => {
 				self.em.sub(R_S2, R_S0, R_S1);
-				self.em.stwcx_dot(R_S2, 0, R_S7);
-				self.em.bc_to(BO_FALSE, CR0_EQ, retry);
-				self.em.isync();
+				self.store_conditional(ip, R_S2, retry);
 				if need_flags != 0 {
 					self.set_lazy(LAZY_SUB32, R_S0, R_S1, R_S2);
 				}
 			}
 			Mnemonic::Xadd => {
 				self.em.add(R_S2, R_S0, R_S1);
-				self.em.stwcx_dot(R_S2, 0, R_S7);
-				self.em.bc_to(BO_FALSE, CR0_EQ, retry);
-				self.em.isync();
+				self.store_conditional(ip, R_S2, retry);
 				self.emit_write_reg(instr.op1_register(), R_S0);
 				if need_flags != 0 {
 					self.set_lazy(LAZY_ADD32, R_S0, R_S1, R_S2);
 				}
 			}
 			Mnemonic::Xchg => {
-				self.em.stwcx_dot(R_S1, 0, R_S7);
-				self.em.bc_to(BO_FALSE, CR0_EQ, retry);
-				self.em.isync();
+				self.store_conditional(ip, R_S1, retry);
 				self.emit_write_reg(xchg_reg, R_S0);
 			}
 			Mnemonic::Cmpxchg => {
 				self.em.cmpw(R_S0, R_S3);
 				let mismatch = self.em.bne_placeholder();
-				self.em.stwcx_dot(R_S1, 0, R_S7);
-				self.em.bc_to(BO_FALSE, CR0_EQ, retry);
-				self.em.isync();
+				self.store_conditional(ip, R_S1, retry);
 				let done = self.em.b_placeholder();
 				self.em.patch_here(mismatch);
 				self.em.mr(R_EAX, R_S0);
@@ -1672,7 +1619,10 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 
 		// strlen starts with ECX = -1. Bound work without rejecting large
 		// counts or reading past the terminator.
+		// No calls or indirect transfers inside the loop. CTR tracks the
+		// budget while ECX still commits after each successful element.
 		self.em.li(R_S4, 4096);
+		self.em.mtctr(R_S4);
 		if m == Mnemonic::Scasb {
 			self.em.andi_dot(R_S0, R_EAX, 0xFF);
 		}
@@ -1708,8 +1658,7 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 				self.em.bne_placeholder()
 			}
 		});
-		self.em.addic_dot(R_S4, R_S4, -1);
-		self.em.bc_to(BO_FALSE, CR0_EQ, start);
+		self.em.bdnz_to(start);
 		self.emit_exit(ip, EXIT_BUDGET, 0);
 
 		self.em.patch_here(exhausted);
@@ -1859,6 +1808,7 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			self.em.li32_fixed(R_S8, 1);
 			self.em.mtctr(R_S8);
 			self.em.bctrl();
+			self.live_cr = 0;
 			self.em.mtlr(R_EXIT);
 			if op == FNSTSW_AX {
 				self.emit_write_reg(Register::AX, R_S0);
@@ -1915,24 +1865,17 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		match m {
 			Mnemonic::Nop | Mnemonic::Pause => false,
 
+			Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsx if self.try_register_move(instr) => {
+				false
+			}
 			Mnemonic::Mov => {
-				if T::OFFLINE
-					&& instr.op0_kind() == OpKind::Register
-					&& instr.op1_kind() == OpKind::Register
-					&& reg_width(instr.op0_register()) == Width::B32
-					&& let Some(dst) = reg_base_idx(instr.op0_register())
-				{
-					self.emit_read_reg(instr.op1_register(), x86_gpr(dst));
-					return false;
-				}
 				self.emit_read_op(instr, 1, R_S0, R_S4);
 				self.emit_write_op(instr, 0, R_S0, R_S4, R_S5);
 				false
 			}
 			Mnemonic::Movzx => {
 				self.emit_read_op(instr, 1, R_S0, R_S4);
-				let src_w = op_width(instr, 1);
-				self.emit_mask_width(R_S0, R_S0, src_w);
+				// Narrow loads already produce a zero-extended word.
 				self.emit_write_op(instr, 0, R_S0, R_S4, R_S5);
 				false
 			}
@@ -1985,10 +1928,17 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			}
 
 			// --- Binary ALU ---
+			Mnemonic::And | Mnemonic::Or | Mnemonic::Xor | Mnemonic::Test
+				if self.try_word_logic(instr, need_flags) =>
+			{
+				false
+			}
+			Mnemonic::Add | Mnemonic::Sub if self.try_word_arithmetic(instr, need_flags) => false,
+			Mnemonic::Inc | Mnemonic::Dec if self.try_word_inc_dec(instr, need_flags) => false,
 			Mnemonic::Add | Mnemonic::Adc | Mnemonic::Sub | Mnemonic::Sbb => {
 				let with_carry = matches!(m, Mnemonic::Adc | Mnemonic::Sbb);
 				if with_carry {
-					self.materialize_flags_if_needed();
+					self.ensure_carry();
 				}
 				let is_sub = matches!(m, Mnemonic::Sub | Mnemonic::Sbb);
 				let w = op_width(instr, 0);
@@ -2033,24 +1983,36 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 						(true, Width::B32) => LAZY_SUB32,
 					};
 					self.set_lazy(op, R_S0, R_S1, R_S2);
+					self.lazy = LazyState::Dirty {
+						op,
+						carry_in: with_carry,
+					};
 				}
 				false
 			}
 			Mnemonic::Cmp => {
+				// An operand fetch can fault. Commit r25..r28 only after
+				// that load, even when the next instruction consumes ZF.
 				let w = op_width(instr, 0);
-				self.emit_read_op(instr, 0, R_S0, R_S4);
-				self.emit_read_op(instr, 1, R_S1, R_S5);
-				self.emit_mask_width(R_S0, R_S0, w);
-				self.emit_mask_width(R_S1, R_S1, w);
+				for (idx, tmp) in [(0, R_S0), (1, R_S1)] {
+					if instr.op_kind(idx) == OpKind::Memory {
+						self.emit_read_op(instr, idx, tmp, R_S4);
+					}
+				}
 				if need_flags != 0 {
-					self.em.sub(R_S2, R_S0, R_S1);
-					self.emit_mask_width(R_S2, R_S2, w);
-					let op = match w {
+					for (idx, tmp, dst) in [(0, R_S0, R_LAZY_LHS), (1, R_S1, R_LAZY_RHS)] {
+						if instr.op_kind(idx) == OpKind::Memory {
+							self.em.mr(dst, tmp);
+						} else {
+							self.emit_read_op(instr, idx, dst, R_S4);
+						}
+					}
+					self.em.sub(R_LAZY_RES, R_LAZY_LHS, R_LAZY_RHS);
+					self.set_lazy_op(match w {
 						Width::B8 => LAZY_SUB8,
 						Width::B16 => LAZY_SUB16,
 						Width::B32 => LAZY_SUB32,
-					};
-					self.set_lazy(op, R_S0, R_S1, R_S2);
+					});
 				}
 				false
 			}
@@ -2058,9 +2020,7 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 				let is_dec = m == Mnemonic::Dec;
 				let w = op_width(instr, 0);
 				if need_flags != 0 {
-					// Preserve CF from any pending lazy op before overwriting
-					// R_LAZY_*.
-					self.materialize_flags_if_needed();
+					self.ensure_carry();
 				}
 				let is_mem = instr.op0_kind() == OpKind::Memory;
 				if is_mem {
@@ -2171,17 +2131,25 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			}
 			Mnemonic::Test => {
 				let w = op_width(instr, 0);
-				self.emit_read_op(instr, 0, R_S0, R_S4);
-				self.emit_read_op(instr, 1, R_S1, R_S5);
+				if instr.op0_kind() == OpKind::Register
+					&& instr.op0_register() == instr.op1_register()
+				{
+					if need_flags != 0 {
+						self.emit_read_reg(instr.op0_register(), R_LAZY_RES);
+					}
+				} else {
+					self.emit_read_op(instr, 0, R_S0, R_S4);
+					self.emit_read_op(instr, 1, R_S1, R_S5);
+					if need_flags != 0 {
+						self.em.and(R_LAZY_RES, R_S0, R_S1);
+					}
+				}
 				if need_flags != 0 {
-					self.em.and(R_S2, R_S0, R_S1);
-					self.emit_mask_width(R_S2, R_S2, w);
-					let op = match w {
+					self.set_lazy_op(match w {
 						Width::B8 => LAZY_LOGIC8,
 						Width::B16 => LAZY_LOGIC16,
 						Width::B32 => LAZY_LOGIC32,
-					};
-					self.set_lazy_logic(op, R_S2);
+					});
 				}
 				false
 			}
@@ -2404,8 +2372,9 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 					self.em.andi_dot(R_S0, R_S0, 31);
 					self.emit_load_mem(ip, R_S7, Width::B32, R_S1);
 					if need_flags != 0 {
-						self.em.srw(R_S2, R_S1, R_S0);
-						self.em.rlwimi(R_EFLAGS, R_S2, 0, 31, 31);
+						// Do not expose the new CF until a possible store
+						// succeeds.
+						self.em.srw(R_S3, R_S1, R_S0);
 					}
 					if m != Mnemonic::Bt {
 						self.em.li(R_S2, 1);
@@ -2417,6 +2386,9 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 							_ => unreachable!(),
 						}
 						self.emit_store_mem(ip, R_S7, Width::B32, R_S1);
+					}
+					if need_flags != 0 {
+						self.em.rlwimi(R_EFLAGS, R_S3, 0, 31, 31);
 					}
 				} else {
 					let dst = x86_gpr(reg_base_idx(instr.op0_register()).unwrap_or(0));
@@ -2474,8 +2446,7 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			// --- Flag manipulation ---
 			Mnemonic::Clc => {
 				self.materialize_flags_if_needed();
-				self.em.li32(R_S0, !CF);
-				self.em.and(R_EFLAGS, R_EFLAGS, R_S0);
+				self.em.rlwinm(R_EFLAGS, R_EFLAGS, 0, 0, 30);
 				false
 			}
 			Mnemonic::Stc => {
@@ -2489,8 +2460,7 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 				false
 			}
 			Mnemonic::Cld => {
-				self.em.li32(R_S0, !DF);
-				self.em.and(R_EFLAGS, R_EFLAGS, R_S0);
+				self.em.rlwinm(R_EFLAGS, R_EFLAGS, 0, 22, 20);
 				false
 			}
 			Mnemonic::Std => {
@@ -2537,8 +2507,7 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			}
 			Mnemonic::Pushfd => {
 				self.materialize_flags_if_needed();
-				self.em.li32(R_S0, !0x0003_0000);
-				self.em.and(R_S0, R_EFLAGS, R_S0);
+				self.em.rlwinm(R_S0, R_EFLAGS, 0, 16, 13);
 				self.em.ori(R_S0, R_S0, RESERVED1 as u16);
 				self.emit_push32(ip, R_S0);
 				false
@@ -2610,26 +2579,32 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			// --- Conditional set & move ---
 			_ if setcc_code(m).is_some() => {
 				let cc = setcc_code(m).unwrap();
-				let is_true = self.emit_branch_cc_true(cc);
-				self.em.li(R_S0, 0);
-				let done = self.em.b_placeholder();
-				self.em.patch_here(is_true);
-				self.em.li(R_S0, 1);
-				self.em.patch_here(done);
+				if let Some((bo, bit)) = self.deferred_condition(cc) {
+					self.em.mfcr(R_S0);
+					self.em.rlwinm(R_S0, R_S0, (bit + 1) & 31, 31, 31);
+					if bo == BO_FALSE {
+						self.em.xori(R_S0, R_S0, 1);
+					}
+				} else {
+					let is_true = self.emit_branch_cc_true(cc);
+					self.em.li(R_S0, 0);
+					let done = self.em.b_placeholder();
+					self.em.patch_here(is_true);
+					self.em.li(R_S0, 1);
+					self.em.patch_here(done);
+				}
 				self.emit_write_op(instr, 0, R_S0, R_S4, R_S5);
 				false
 			}
 			_ if cmovcc_code(m).is_some() => {
 				let cc = cmovcc_code(m).unwrap();
-				// Materialize lazy flags BEFORE reading op1 into R_S0 so the
-				// helper call cannot clobber R_S0.
-				self.materialize_flags_if_needed();
-				// x86 CMOVcc always reads its memory operand (can fault even if
-				// false).
+				// CMOV always fetches its source. Any helper must run
+				// before the load, while CR5..7 survive the CR0 guards.
+				if self.deferred_condition(cc).is_none() {
+					self.materialize_flags_if_needed();
+				}
 				self.emit_read_op(instr, 1, R_S0, R_S4);
-				let is_true = self.emit_branch_cc_true(cc);
-				let done = self.em.b_placeholder();
-				self.em.patch_here(is_true);
+				let done = self.emit_branch_cc_true(cc ^ 1);
 				self.emit_write_reg(instr.op0_register(), R_S0);
 				self.em.patch_here(done);
 				false

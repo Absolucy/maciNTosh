@@ -2,6 +2,7 @@ LLVM_BIN ?= /opt/llvm-ppc-nt/bin
 export LLVM_BIN
 LIBTOOL := $(LLVM_BIN)/llvm-lib
 PPC := powerpcle-pc-windows-msvc
+RUST_SOURCES := $(wildcard src/*.rs src/*/*.rs src/jit/compile/*.rs)
 OUT_DLL := target/$(PPC)/release/wx86cpu.dll
 
 .PHONY: all wowppc test clean
@@ -13,7 +14,7 @@ build:
 build/wx86.lib: wx86.def | build
 	$(LIBTOOL) /machine:ppc /def:$< /out:$@
 
-wx86cpu.dll: build/wx86.lib wx86cpu.def link.sh Cargo.toml $(wildcard src/*.rs src/*/*.rs)
+wx86cpu.dll: build/wx86.lib wx86cpu.def link.sh Cargo.toml $(RUST_SOURCES)
 	RUSTFLAGS="-Clinker=$(CURDIR)/link.sh" \
 	cargo +nt-ppc rustc --lib --crate-type cdylib --target $(PPC) --release \
 		-Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem
@@ -21,7 +22,7 @@ wx86cpu.dll: build/wx86.lib wx86cpu.def link.sh Cargo.toml $(wildcard src/*.rs s
 
 wowppc: wowppc.dll
 
-wowppc.dll: wowppc.def link_wowppc.sh Cargo.toml $(wildcard src/*.rs src/*/*.rs)
+wowppc.dll: wowppc.def link_wowppc.sh Cargo.toml $(RUST_SOURCES)
 	RUSTFLAGS="-Clinker=$(CURDIR)/link_wowppc.sh" \
 	cargo +nt-ppc rustc --lib --crate-type cdylib --features wowppc --target $(PPC) --release \
 		-Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem

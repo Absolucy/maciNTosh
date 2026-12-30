@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+mod lazy;
+mod scalar;
+mod transfers;
+
 use crate::{
 	cpu::{BopHost, CpuState, Memory, REG_EAX, REG_ESP, StepOutcome, flags::TF},
 	jit::{
@@ -103,6 +107,8 @@ struct PpcVm {
 	cr: u32,
 	lr: u32,
 	ctr: u32,
+	carry: bool,
+	read_only: Option<u32>,
 	pc: u32,
 	insns_executed: u64,
 }
@@ -114,25 +120,17 @@ enum VmStop {
 
 impl PpcVm {
 	fn set_cr0_signed(&mut self, a: i32, b: i32) {
-		let bits = if a < b {
-			0b1000
-		} else if a > b {
-			0b0100
-		} else {
-			0b0010
-		};
-		self.cr = (self.cr & 0x0FFF_FFFF) | (bits << 28);
+		self.set_cr(0, a.cmp(&b));
 	}
 
-	fn set_cr0_unsigned(&mut self, a: u32, b: u32) {
-		let bits = if a < b {
-			0b1000
-		} else if a > b {
-			0b0100
-		} else {
-			0b0010
+	fn set_cr(&mut self, field: usize, order: core::cmp::Ordering) {
+		let bits = match order {
+			core::cmp::Ordering::Less => 0b1000,
+			core::cmp::Ordering::Greater => 0b0100,
+			core::cmp::Ordering::Equal => 0b0010,
 		};
-		self.cr = (self.cr & 0x0FFF_FFFF) | (bits << 28);
+		let shift = (7 - field) * 4;
+		self.cr = (self.cr & !(0xf << shift)) | (bits << shift);
 	}
 
 	fn set_cr_fp(&mut self, bf: u8, a: f64, b: f64) {
@@ -230,6 +228,9 @@ impl PpcVm {
 		addr: u32,
 		val: u32,
 	) -> bool {
+		if self.read_only == Some(addr) {
+			return false;
+		}
 		if (VM_CPU_VA..VM_CPU_VA + 0x1000).contains(&addr) {
 			let off = (addr - VM_CPU_VA) as i16;
 			write_cpu_u32(cpu, off, val);
@@ -335,19 +336,21 @@ impl PpcVm {
 			match op {
 				8 => {
 					// subfic
+					self.carry = simm as u32 >= self.gpr[ra];
 					self.gpr[rt] = (simm as u32).wrapping_sub(self.gpr[ra]);
 				}
 				10 => {
 					// cmplwi
-					self.set_cr0_unsigned(self.gpr[ra], uimm);
+					self.set_cr(rt >> 2, self.gpr[ra].cmp(&uimm));
 				}
 				11 => {
 					// cmpwi
-					self.set_cr0_signed(self.gpr[ra] as i32, simm);
+					self.set_cr(rt >> 2, (self.gpr[ra] as i32).cmp(&simm));
 				}
 				13 => {
 					// addic.
-					let v = self.gpr[ra].wrapping_add(simm as u32);
+					let (v, ca) = self.gpr[ra].overflowing_add(simm as u32);
+					self.carry = ca;
 					self.gpr[rt] = v;
 					self.set_cr0_signed(v as i32, 0);
 				}
@@ -366,7 +369,11 @@ impl PpcVm {
 					let bd = ((insn & 0xFFFC) as u16) as i16 as i32;
 					let cr_bit = (self.cr >> (31 - bi)) & 1;
 					let cond_ok = ((bo >> 4) & 1) != 0 || cr_bit == ((bo >> 3) & 1);
-					if cond_ok {
+					if bo & 4 == 0 {
+						self.ctr = self.ctr.wrapping_sub(1);
+					}
+					let count_ok = bo & 4 != 0 || (self.ctr == 0) == (bo & 2 != 0);
+					if cond_ok && count_ok {
 						self.pc = cur_pc.wrapping_add(bd as u32);
 					}
 				}
@@ -457,10 +464,20 @@ impl PpcVm {
 					let xo = (insn >> 1) & 0x3FF;
 					let rc = (insn & 1) != 0;
 					match xo {
-						0 => self.set_cr0_signed(self.gpr[ra] as i32, self.gpr[rb] as i32),
+						0 => {
+							self.set_cr(rt >> 2, (self.gpr[ra] as i32).cmp(&(self.gpr[rb] as i32)))
+						}
 						11 => {
 							let p = u64::from(self.gpr[ra]) * u64::from(self.gpr[rb]);
 							self.gpr[rt] = (p >> 32) as u32;
+						}
+						8 | 10 | 136 | 138 => {
+							let sub = xo == 8 || xo == 136;
+							let a = if sub { !self.gpr[ra] } else { self.gpr[ra] };
+							let ca = if xo >= 128 { self.carry } else { sub };
+							let sum = u64::from(a) + u64::from(self.gpr[rb]) + u64::from(ca);
+							self.gpr[rt] = sum as u32;
+							self.carry = sum >> 32 != 0;
 						}
 						19 => self.gpr[rt] = self.cr,
 						20 => {
@@ -483,7 +500,7 @@ impl PpcVm {
 								self.set_cr0_signed(self.gpr[ra] as i32, 0);
 							}
 						}
-						32 => self.set_cr0_unsigned(self.gpr[ra], self.gpr[rb]),
+						32 => self.set_cr(rt >> 2, self.gpr[ra].cmp(&self.gpr[rb])),
 						40 => self.gpr[rt] = self.gpr[rb].wrapping_sub(self.gpr[ra]),
 						60 => self.gpr[ra] = self.gpr[rt] & !self.gpr[rb],
 						75 => {
@@ -1302,19 +1319,44 @@ fn jit_stack_argument_run_shares_one_guard() {
 }
 
 fn offline_block(mem: &mut TestMem, code: &[u8]) -> CompiledBlockBuf {
-	struct Offline;
+	struct Offline(Vec<usize>);
 	impl BlockTarget for Offline {
 		const WOWPPC: bool = true;
 		const OFFLINE: bool = true;
+
+		fn helper(&mut self, pos: usize) {
+			self.0.push(pos);
+		}
 	}
 	mem.load(CODE_BASE, code);
 	mem.load(CODE_BASE + code.len() as u32, &[0xCC]);
-	let CompileOutcome::Block(block) =
-		compile_for(mem, CODE_BASE, JitHelpers::default(), &mut Offline)
+	let mut target = Offline(Vec::new());
+	let CompileOutcome::Block(mut block) =
+		compile_for(mem, CODE_BASE, JitHelpers::default(), &mut target)
 	else {
 		panic!("expected a precompiled block");
 	};
+	for pos in target.0 {
+		let addr = match block.code[pos + 1] as u16 {
+			0 => VM_HELPER_MAT_FLAGS_VA,
+			1 => VM_X87_VA,
+			_ => panic!("unknown helper"),
+		};
+		block.code[pos] |= addr >> 16;
+		block.code[pos + 1] = (block.code[pos + 1] & !0xffff) | (addr & 0xffff);
+	}
 	block
+}
+
+fn compile_both(code: &[u8]) -> [CompiledBlockBuf; 2] {
+	let mut mem = TestMem::new();
+	let offline = offline_block(&mut mem, code);
+	let CompileOutcome::Block(live) = compile_block(&mem, CODE_BASE, JitHelpers {
+		materialize_flags_code: VM_HELPER_MAT_FLAGS_VA,
+	}) else {
+		panic!("expected native block");
+	};
+	[live, offline]
 }
 
 #[test]
