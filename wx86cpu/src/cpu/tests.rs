@@ -122,6 +122,38 @@ fn sp1_syscall_gate_passes_stack_arguments_and_returns() {
 	assert_eq!(cpu.regs[REG_ESP], STACK_TOP);
 }
 
+#[cfg(feature = "wowppc")]
+#[test]
+fn sp1_fast_gate_matches_interpreted_gate_and_honors_redirection() {
+	use crate::wowppc::dispatch::step_gate;
+
+	let mut mem = TestMem::new();
+	mem.write_u32(STACK_TOP, CODE_BASE);
+	let mut fast = CpuState::new(STACK_TOP, TEB_ADDR);
+	let mut slow = CpuState::new(STACK_TOP, TEB_ADDR);
+	fast.eip = 0x7FFE_0300;
+	slow.eip = fast.eip;
+	let mut host = MockHost::default();
+	let mut reference = MockHost::default();
+	for count in [2, 1] {
+		assert!(step_gate(&mut fast, &mem, &mut host));
+		for _ in 0..count {
+			slow.step(&mut mem, &mut reference);
+		}
+		assert_eq!(fast.eip, slow.eip);
+		assert_eq!(fast.regs, slow.regs);
+		assert_eq!(fast.eflags, slow.eflags);
+		assert_eq!(fast.tsc, slow.tsc);
+		assert_eq!(host.interrupts, reference.interrupts);
+	}
+	fast.eip = 0x7FFE_0300;
+	assert!(step_gate(&mut fast, &mem, &mut host));
+	fast.eip = CODE_BASE;
+	let esp = fast.regs[REG_ESP];
+	assert!(!step_gate(&mut fast, &mem, &mut host));
+	assert_eq!(fast.regs[REG_ESP], esp);
+}
+
 #[test]
 fn nt4_struct_sizes_match_binary_abi() {
 	assert_eq!(core::mem::size_of::<FloatingSaveArea>(), 112);

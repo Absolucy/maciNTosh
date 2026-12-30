@@ -1,6 +1,6 @@
 # wx86cpu
 
-The Rust x86 interpreter and PowerPC JIT are shared by NT 4.0 Wx86 and PowerXP's WOWPPC. Both support G3 and G4 without AltiVec.
+The Rust x86 interpreter, PowerPC JIT and offline compiler are shared by NT 4.0 Wx86 and PowerXP's WOWPPC. Both support G3 and G4 without AltiVec.
 
 ## Overview
 
@@ -10,7 +10,8 @@ The Rust x86 interpreter and PowerPC JIT are shared by NT 4.0 Wx86 and PowerXP's
 - **Integer ISA (Stage 1):** Full 32-bit x86 integer instruction set including Pentium/P6 instructions (`CMOVcc`, `CPUID`, `RDTSC`, `CMPXCHG`, `CMPXCHG8B`, `XADD`, `BSWAP`, `SHLD`/`SHRD`, `BT`/`BTS`/`BTR`/`BTC`, `BSF`/`BSR`), `FS:` TEB translation, `LOCK` 32-bit atomic RMW via PowerPC `lwarx`/`stwcx.`, and `REP`/`REPE`/`REPNE` string operations.
 - **80-bit x87, MMX, SSE, SSE2 (Stage 2):** Exact 80-bit extended-precision x87 FPU backed by pure-Rust [`rustc_apfloat`](https://crates.io/crates/rustc_apfloat) (`X87DoubleExtended`, exact 80-bit integer `FSQRT`, `FPREM`/`FPREM1`, `FSCALE`, `FXTRACT`, `FRNDINT`, `FCMOVcc`, `FCOMI*`, `FBLD`/`FBSTP`, `FSAVE`/`FRSTOR`/`FXSAVE`/`FXRSTOR`, `FloatingSaveArea` sync, plus [`libm`](https://crates.io/crates/libm) transcendentals) and full MMX (aliased onto x87 physical registers + `EMMS`), SSE, and SSE2 (`xmm0..xmm7`, `MXCSR` rounding control). `CPUID` leaf 1 advertises `FPU`, `TSC`, `CX8`, `CMOV`, `CLFSH`, `MMX`, `FXSR`, `SSE`, and `SSE2`.
 - **Little-endian PowerPC JIT (Stage 3a):** Runtime basic-block dynamic binary translator targeting base 32-bit PowerPC (`MPC604`/`G3`/`G4`, no 64-bit, `fsqrt`, `isel`, or `popcntb`) into an RWX code cache (4 MiB on NT 4.0, up to 8 MiB on XP) synchronized with a multi-reader single-writer spinlock (`MrswLock`, falling back to `Sleep(1)` after 16 yields to avoid NT4 single-CPU priority-inversion livelock) and explicit `dcbst`/`sync`/`icbi`/`sync`/`isync` cache maintenance. Pins x86 GPRs in `r14..r21`, `CpuState*` in `r22`, `EFLAGS` in `r23`, `FS:` base in `r24`, lazy flags in `r25..r28`, block budget in `r29`, the shared block index in `r30`, and the `.pdata`-unwound trampoline landing pad in `r31`/`LR`. Includes backward dead-flag liveness, 8/16/32-bit `CMP`/`TEST`+`Jcc` fusion, patchable direct block chaining, guarded 32-bit register `DIV`/`IDIV`, forward repeated byte scans and comparisons, byte and dword copies and fills, aligned fast-path + byte-by-byte unaligned memory accesses (avoiding NT4 `KiEmulateReference` traps and QEMU LE-munge issues), hardware `lwarx`/`stwcx.` 32-bit `LOCK` atomics (`INC`/`DEC`/`ADD`/`SUB`/`XADD`/`CMPXCHG`/`XCHG`), memory-operand `BT`/`BTS`/`BTR`/`BTC`, `GetDirectCallInfo` BOP fast-path, and hardware PowerPC FPU acceleration for scalar SSE/SSE2 (`*ss`/`*sd`, bailing to Tier 0 when non-default `MXCSR` rounding/FTZ/DAZ bits are set). Unimplemented opcodes and exact 80-bit x87 fall back cleanly to the Stage 2 Tier 0 interpreter.
-- **LLVM-backed AOT compiler and runtime loader (Stage 3b):** Offline `wx86-aot` CLI parses 32-bit x86 PE `.exe`/`.dll` images with `pelite`, discovers functions and resume points statically (entry point, exports, TLS callbacks, `.reloc` code pointers, `.rdata` vtable/prologue targets, `imm32` callbacks, and jump/function-pointer tables), lifts core integer, control-flow, 32-bit `LOCK` atomics (`atomicrmw`/`cmpxchg`), fast 32-bit hardware `DIV`/`IDIV`, forward `REP MOVSB`/`MOVSD`/`STOSB`/`STOSD`/`REPNE SCASB`, VC6 `FS:[0]` SEH frames (with `--skip-seh` available as an opt-out), and scalar SSE/SSE2 code into sharded LLVM IR with outlined cold unaligned memory slow paths, and compiles a zero-import, relocatable native NT 4.0 PowerPC sidecar `<module>.aot.dll` via `/opt/llvm-ppc-nt/bin/clang -O2 -mno-altivec` + `lld-link` (auto-assigning non-colliding 32 MiB-aligned `/base` slots in `0x20000000..=0x5A000000`, overrideable via `--base`). Relocatable DLLs (`AOT_VERSION = 2`) key their entry table by RVA and apply runtime `base_delta` to `IMAGE_REL_BASED_HIGHLOW` operands so colliding `0x10000000` DLLs work cleanly when rebased by NT 4.0. At runtime, `wx86cpu.dll` caches probed address ranges (avoiding repeat `VirtualQuery` syscalls), loads `<module>.aot.dll` via `LoadLibraryA`, verifies its PE fingerprint (`image_base`, `size_of_image`, `time_date_stamp`, `entry_point_rva`, and IAT + `HIGHLOW`-reloc-excluded executable section hash), and dispatches a 3-tier execution ladder (Tier 2 AOT with per-thread 256-entry L1 lookup cache and 64-call cross-DLL chaining -> Tier 1 JIT -> Tier 0 interpreter) with mid-function resume after external Win32 calls, loop budgets, and Tier 0 fallbacks.
+- **PowerXP block AOT.** `wx86-aot --wowppc` compiles x86 instructions into PowerPC basic blocks offline. The runtime installs these on demand in the same code cache as live JIT blocks. See [PowerXP ahead-of-time translation](#powerxp-ahead-of-time-translation).
+- **LLVM function AOT (NT 4.0 default, optional on XP).** Offline `wx86-aot` CLI parses 32-bit x86 PE `.exe`/`.dll` images with `pelite`, discovers functions and resume points statically (entry point, exports, TLS callbacks, `.reloc` code pointers, `.rdata` vtable/prologue targets, `imm32` callbacks, and jump/function-pointer tables), lifts core integer, control-flow, 32-bit `LOCK` atomics (`atomicrmw`/`cmpxchg`), fast 32-bit hardware `DIV`/`IDIV`, forward `REP MOVSB`/`MOVSD`/`STOSB`/`STOSD`/`REPNE SCASB`, VC6 `FS:[0]` SEH frames (with `--skip-seh` available as an opt-out), and scalar SSE/SSE2 code into sharded LLVM IR with outlined cold unaligned memory slow paths, and compiles a zero-import, relocatable native PowerPC sidecar `<module>.aot.dll` via `/opt/llvm-ppc-nt/bin/clang -O2 -mno-altivec` + `lld-link` (choosing hash-based 32 MiB-aligned `/base` slots in `0x20000000..=0x5A000000`, overrideable via `--base`). Relocatable DLLs (`AOT_VERSION = 2`) key their entry table by RVA and apply runtime `base_delta` to `IMAGE_REL_BASED_HIGHLOW` operands so colliding `0x10000000` DLLs work cleanly when rebased by NT 4.0. At runtime, `wx86cpu.dll` caches probed address ranges (avoiding repeat `VirtualQuery` syscalls), loads `<module>.aot.dll` via `LoadLibraryA`, verifies its PE fingerprint (`image_base`, `size_of_image`, `time_date_stamp`, `entry_point_rva`, and IAT + `HIGHLOW`-reloc-excluded executable section hash), and dispatches a 3-tier execution ladder (Tier 2 AOT with per-thread 256-entry L1 lookup cache and 64-call cross-DLL chaining -> Tier 1 JIT -> Tier 0 interpreter) with mid-function resume after external Win32 calls, loop budgets, and Tier 0 fallbacks.
 - **SEH & multithreading:** Translated JIT blocks record a sorted `(ppc_pc, x86_eip)` fault table and keep `LR` pointing into the `.pdata`-covered trampoline (`jit_enter_ppc_raw`) so hardware Access Violations unwind through NT4 PPC leaf-function SEH into `CpuResetToConsistentState`, which reconstructs exact x86 registers, lazy `EFLAGS`, and faulting `EIP` from `ExceptionPointers->ContextRecord` before releasing the JIT reader lock. Block budgets return periodically to poll `suspend_req`, so `CpuSuspendThread`/`CpuTerminateThread` and `GetThreadContext`/`SetThreadContext` always observe a consistent instruction boundary.
 
 ## Building and testing
@@ -40,11 +41,34 @@ make -C wx86cpu wowppc.dll
 cargo nextest run --manifest-path wx86cpu/Cargo.toml --features wowppc
 ```
 
-The native `wowppc.dll` links only against `ntdll.dll` and exports `WowPpcLdrpInitialize`, `WowPpcPrepareForException`, `WowPpcUserCallback` and `WowPpcUserApc`. It runs x86 code through the PowerPC JIT and interpreter.
+The native `wowppc.dll` links only against `ntdll.dll` and exports `WowPpcLdrpInitialize`, `WowPpcPrepareForException`, `WowPpcUserCallback` and `WowPpcUserApc`. It runs matching ahead-of-time (AOT) translations first, then uses the PowerPC JIT and interpreter for uncovered code.
 
 Use the XP SP1 x86 CD (`en_windows_xp_sp1.iso`) for `C:\WINDOWS\SysWOW32`. The SP1 stubs call code at `0x7FFE0300` directly. WOWPPC supplies that code in the guest's shared page. The x86 loader needs `ntdll.dll` at `0x77F50000`, so PowerXP links its native copy at `0x7C900000`.
 
 When moving from the SP3 setup, rebuild the PowerXP kernel, user-mode loader, `win32k`, `win32gui` and this DLL together. Rebuild the disk or USB image to pick up the original SP1 window layouts and the x86 Winsock forwarder. To check GUI input, open Run in Explorer, launch `C:\WINDOWS\SysWOW32\notepad.exe` and type in the edit control.
+
+### PowerXP ahead-of-time translation
+
+Build the Linux compiler from the maciNTosh root. Pass `--wowppc` for **each XP input**. The default target is NT 4.0 Wx86.
+
+```sh
+cargo build --manifest-path wx86cpu/Cargo.toml --release --bin wx86-aot
+aot=wx86cpu/target/release/wx86-aot
+"$aot" --wowppc --mcpu 750 path/to/app.exe
+"$aot" --wowppc --mcpu 750 path/to/helper.dll
+```
+
+Install the rebuilt `wowppc.dll` in `C:\WINDOWS\system32` and put `app.exe.aot.dll` and `helper.dll.aot.dll` beside the corresponding x86 files. Block sidecars use the same instruction set on G3 and G4. For system DLLs, compile the exact retail XP SP1 x86 files and install the translations in `C:\WINDOWS\SysWOW32`. PowerXP's `--syswow32-dir` image option includes adjacent sidecars. Its default CD cache stages only the original file list.
+
+**Rebuild older XP translations to get the new backend.** The runtime still accepts v2 LLVM function sidecars. To generate one for comparison, pass `--wowppc --llvm-functions`. The LLVM tuning and sharding options apply to function code generation.
+
+The default XP sidecar stores PowerPC code, guest relocation fixups, fault locations and branch targets in independently compressed LZ4 chunks. On first use WOWPPC opens the sidecar for the actual mapped file, including redirected SysWOW32 paths. It maps the archive as read-only data and checks the guest PE fingerprint. A cache miss unpacks the relevant chunk, fixes up addresses and installs the requested block. Up to 16 chunks of 32 KiB each are cached per module. The JIT compiles uncovered blocks and the interpreter handles unsupported instructions.
+
+The generated code keeps x86 registers live across calls to JIT blocks and uses their fault recovery path. Common VC6 float tests (`FLD m32`, `FCOMP m32`, `FNSTSW AX`) use the existing 80-bit state through a native helper. WOWPPC handles the SP1 syscall gate at `0x7FFE0300` outside the translation lock.
+
+Only install sidecars you trust. The fingerprint checks the guest build and the sidecar supplies native code. Missing, stale or unsupported sidecars fall back to normal emulation. To disable a translation, remove or rename its sidecar and restart the application.
+
+The original LLVM function backend was tested on QEMU 750 and 7400 with an EXE, two DLLs, worker threads, shared data, instruction cache flushes, guest and native rebasing, DLL address reuse and missing, stale and wrong-target sidecars. With the block backend on the 750, retail x86 Notepad accepted keyboard input with both Notepad and the SP1 x86 ntdll sidecars active.
 
 ### NT 4.0 ahead-of-time translation
 
@@ -61,6 +85,29 @@ wx86cpu/target/release/wx86-aot --skip-seh path/to/app.exe   # route FS:[0] SEH 
 
 ### PowerXP performance
 
+To reproduce the block translation, run the following command on the timer-fixed BYOND 334 DLL. Install the new `wowppc.dll` and the resulting `byond.dll.aot.dll` together. The `--base` value sets the PE preference for comparison with the original sidecar. The block loader can map its data anywhere.
+
+```sh
+wx86cpu/target/release/wx86-aot --wowppc --mcpu 750 --base 0x2a000000 path/to/byond.dll
+```
+
+The original LLVM function sidecar was 23.0 MiB. During a separate instrumented run, the compiler workload returned from JIT code into BYOND 1.74 million times. Server initialization did so 7.38 million times. Each boundary could spill guest registers, materialize flags and go through the dispatcher. Indirect calls to imported functions also searched the 44,327-entry local table.
+
+The block sidecar is 5.29 MiB and contains 81,852 precompiled blocks. They share the JIT's register assignment, branch linking and fault tables. On a separate instrumented boot, opening and mapping this archive as a read-only file took 10 ms versus 3.92 s as an executable image. The guest copy and fingerprint check took about 50 ms. The read-only mapping defers some I/O until a block is requested.
+
+Each column below is a separate untraced PowerXP SP1 Direct USB boot on QEMU 750 with 512 MiB and networking off. One VM ran at a time. The AOT runs used only the timer-fixed `byond.dll` sidecar. The same x86 harness compiled the late-2003 `cellautomata.dme` with zero errors and warnings on all four runs, produced the same 154,533-byte reference DMB and called `InitServer` successfully.
+
+| Direct USB, guest GetTickCount | Earlier JIT | Earlier AOT | Current JIT | Current AOT |
+| --- | ---: | ---: | ---: | ---: |
+| Load BYOND and dependencies | 8.60 s | 17.54 s | 7.63 s | 7.98 s |
+| Compile the world | 16.16 s | 18.10 s | 13.48 s | 14.10 s |
+| Initialize the server | 39.81 s | 60.32 s | 37.34 s | 32.25 s |
+| Sum of the three phases | 64.57 s | 95.96 s | 58.45 s | 54.33 s |
+
+The totals sum the three guest timers. They exclude OS startup and offline translation. These are single runs and small timing differences can vary. Physical G3 and G4 performance remains unmeasured.
+
+#### Earlier JIT comparison
+
 On XP SP1 the JIT also translates the x86 system DLLs. It requests 8 MiB
 of code space per process and retries with 4 MiB if the allocation fails.
 The block index has 65,536 slots on XP and 32,768 on NT 4.0. Indirect
@@ -69,7 +116,7 @@ targets can keep the guest registers live. Consecutive stack operations
 can share an alignment check. The interpreter handles misaligned stacks
 and batches up to eight adjacent x87 operations with the same 80-bit state.
 
-The following timings are from two clean PowerXP SP1 boots with
+The following JIT-only timings are from two clean PowerXP SP1 boots with
 `qemu-system-ppc-nt -cpu 750`, 512 MiB RAM and networking disabled.
 An x86 harness called the same timer-fixed BYOND 334 DLL in both runs.
 It compiled the late-2003 `cellautomata.dme` and called `InitServer` on
@@ -90,7 +137,7 @@ These are QEMU startup timings. Physical G3/G4 performance remains unmeasured.
 
 PowerXP's native `user32.dll` must be linked at its new base, `0x7C700000`. The old layout put a PowerPC callback descriptor at `0x77D6072C`, a branch target inside the XP SP1 x86 button procedure. Updating the Host controls sent that branch to the wrong routine. Dream Seeker stayed at "Connecting" before loading the map.
 
-Run `python3 -P win32gui/build_win32_gui.py` in `nt5-kernel-build` and rebuild the XP image, or replace `C:\WINDOWS\system32\user32.dll` offline with `out/user32.dll`. Keep the x86 copy in `SysWOW32`. Updating `wowppc.dll` alone cannot resolve this collision. XP uses no AOT sidecars.
+Run `python3 -P win32gui/build_win32_gui.py` in `nt5-kernel-build` and rebuild the XP image, or replace `C:\WINDOWS\system32\user32.dll` offline with `out/user32.dll`. Keep the x86 copy in `SysWOW32`. Updating `wowppc.dll` alone cannot resolve this collision. These gameplay measurements used the JIT and interpreter with no sidecars.
 
 Verified in QEMU with the 750 model, the same timer-fixed BYOND 334 DLL and the late-2003 world. Open the local DMB, cancel key creation and choose Guest. The station rendered in single-user mode and responded to arrow keys.
 
@@ -150,8 +197,8 @@ movement. Performance on the physical G4 remains unmeasured.
 
 ## Current limits (Stage 3b)
 
-- Self-modifying code invalidation relies on `CpuFlushInstructionCache` (no page write-protection trapping for unannounced self-modifying writes yet; `CpuFlushInstructionCache` invalidates both overlapping JIT blocks and loaded `.aot.dll` modules).
-- `wx86-aot` lifts VC6 C++ `FS:[0]` SEH frames by default (flushing `CpuState` on every `FS:` write and before every `BOP` call such as `RaiseException` / `_CxxThrowException`). An unexpected raw hardware fault (such as a null-pointer Access Violation caught by `__except`) inside an LLVM AOT function unwinds safely through `.pdata` and releases `JIT_LOCK`, but reports the last synced `CpuState` rather than exact mid-loop register values; pass `--skip-seh` for binaries that intentionally recover from raw hardware faults via `__try`/`__except` so those functions stay on Tier 1 JIT.
+- Self-modifying code needs an explicit instruction cache flush. NT 4.0 `CpuFlushInstructionCache` and XP guest `NtFlushInstructionCache` invalidate overlapping JIT blocks and sidecars. WOWPPC also drops translations on view unmap and virtual memory release.
+- The LLVM function backend lifts VC6 C++ `FS:[0]` SEH frames by default (flushing `CpuState` on every `FS:` write and before every `BOP` call such as `RaiseException` / `_CxxThrowException`). An unexpected raw hardware fault (such as a null-pointer Access Violation caught by `__except`) inside an LLVM AOT function releases the translation lock and reports the last synced `CpuState`. Mid-loop register values may be stale. Pass `--skip-seh` for binaries that intentionally recover from raw hardware faults via `__try`/`__except` so those functions stay on Tier 1 JIT.
 - Packed SIMD (`*ps`/`*pd`/integer vector ops) runs on the Tier 0 interpreter. `wx86-aot` intentionally passes `-mno-altivec` even with `--mcpu 7400` because LLVM auto-vectorization emits unswizzled `lvx`/`stvx` instructions that ignore PowerPC `MSR[LE]=1` address swizzling on NT 4.0; explicit swizzle-aware G4 AltiVec (`VMX`) SIMD acceleration is deferred for later.
 - x87 transcendentals (`FSIN`/`FCOS`/`FSINCOS`/`FPTAN`/`FPATAN`/`F2XM1`/`FYL2X`/`FYL2XP1`) evaluate via `libm` `f64` (53-bit precision) while all arithmetic, `FSQRT`, `FPREM`/`FPREM1`, `FSCALE`, `FXTRACT`, `FRNDINT`, and conversions run at full 80-bit `rustc_apfloat` precision on Tier 0.
 - NT 4.0 PowerPC's stock 1996 `COMCTL32.dll` (4.70 RTM/SP2) crashes when apps pass `TVI_ROOT` (`0xFFFF0000`) to `TVM_GETNEXTITEM(TVGN_CHILD)` (for example VC6/MFC `CTreeCtrl::GetChildItem(TVI_ROOT)` in BYOND 334 Dream Maker); patch `C:\WINNT\System32\COMCTL32.dll` with `python3 nt4/patch_comctl32.py`.

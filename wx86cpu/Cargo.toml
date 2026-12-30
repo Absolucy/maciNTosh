@@ -25,6 +25,7 @@ iced-x86 = { version = "1.22", default-features = false, features = [
 	"no_d3now",
 ] }
 libm = { version = "0.2", default-features = false }
+lz4_flex = { version = "1.0.1", default-features = false, features = ["alloc"] }
 pelite = { version = "0.10", default-features = false }
 rustc_apfloat = "0.2"
 

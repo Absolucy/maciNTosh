@@ -11,7 +11,7 @@ use crate::{
 		STATUS_NOT_IMPLEMENTED, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
 		STATUS_SUCCESS, UnicodeString, X86Context,
 		exports::{
-			WowPpcThread, flush_jit_range, push_x86_exception_frame, set_gpsi,
+			WowPpcThread, flush_translations, push_x86_exception_frame, set_gpsi,
 			translate_ppc_user_pfn, translate_x86_user_pfn,
 		},
 		nt::{
@@ -579,7 +579,7 @@ pub unsafe fn dispatch_int2e(thread: *mut WowPpcThread) -> SyscallAction {
 			let len = unsafe { read_unaligned(args.add(2)) };
 			if proc_h == CURRENT_PROCESS {
 				unsafe {
-					flush_jit_range(base, len);
+					flush_translations(base, len);
 				}
 			}
 			unsafe { NtFlushInstructionCache(proc_h, base as *const c_void, len as usize) }
@@ -589,21 +589,11 @@ pub unsafe fn dispatch_int2e(thread: *mut WowPpcThread) -> SyscallAction {
 			let proc_h = unsafe { read_unaligned(args) } as *mut c_void;
 			let base_ptr = unsafe { read_unaligned(args.add(1)) } as *const u32;
 			let size_ptr = unsafe { read_unaligned(args.add(2)) } as *const u32;
-			let base = if !base_ptr.is_null() {
-				unsafe { read_unaligned(base_ptr) }
-			} else {
-				0
-			};
-			let size = if !size_ptr.is_null() {
-				unsafe { read_unaligned(size_ptr) }
-			} else {
-				0
-			};
 			let st = unsafe { raw_syscall(num, args, words) };
-			if st >= 0 && proc_h == CURRENT_PROCESS && base != 0 {
-				unsafe {
-					flush_jit_range(base, if size == 0 { 0x1000 } else { size });
-				}
+			if st >= 0 && proc_h == CURRENT_PROCESS && !base_ptr.is_null() && !size_ptr.is_null() {
+				// The kernel returns the page-rounded range, including the
+				// entire allocation for MEM_RELEASE with a zero input size.
+				unsafe { flush_translations(read_unaligned(base_ptr), read_unaligned(size_ptr)) };
 			}
 			st
 		}
@@ -611,11 +601,15 @@ pub unsafe fn dispatch_int2e(thread: *mut WowPpcThread) -> SyscallAction {
 		SYS_UNMAP_VIEW_OF_SECTION => {
 			let proc_h = unsafe { read_unaligned(args) } as *mut c_void;
 			let base = unsafe { read_unaligned(args.add(1)) };
+			let view = if proc_h == CURRENT_PROCESS && base != 0 {
+				super::image::allocation(base)
+			} else {
+				None
+			};
 			let st = unsafe { raw_syscall(num, args, words) };
 			if st >= 0 && proc_h == CURRENT_PROCESS && base != 0 {
-				unsafe {
-					flush_jit_range(base, 0x0040_0000);
-				}
+				let range = view.unwrap_or(0..u32::MAX);
+				unsafe { flush_translations(range.start, range.end - range.start) };
 			}
 			st
 		}

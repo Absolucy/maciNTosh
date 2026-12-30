@@ -3,14 +3,17 @@
 use crate::{
 	aot::{
 		AOT_EXIT_BOP, AOT_EXIT_BUDGET, AOT_EXIT_INTERPRET, AOT_EXIT_RETURN, AOT_FLAG_RELOCATABLE,
-		AOT_MAGIC, AOT_MAX_CALL_DEPTH, AOT_VERSION, AotEntry, AotHeader, AotRegistry,
-		PeFingerprint,
+		AOT_FLAG_WOWPPC, AOT_MAGIC, AOT_MAX_CALL_DEPTH, AOT_VERSION, AotEntry, AotHeader,
+		AotRegistry, PeFingerprint,
 		cfg::{DiscoveredProgram, discover_program, discover_raw_function},
 		fingerprint_mapped_pe,
 		lift::{LiftOutput, TargetMode, lift_program},
 		pe::PeImage,
 	},
-	cpu::{BopHost, CpuState, Memory, REG_EAX, REG_ECX, StepOutcome},
+	cpu::{
+		BopHost, CpuState, Memory, REG_EAX, REG_EBX, REG_ECX, REG_EDX, REG_ESI, REG_ESP,
+		StepOutcome, flags::TF,
+	},
 	nt4::BOP_UNSIMULATE,
 };
 use core::ffi::{CStr, c_char, c_int, c_void};
@@ -62,6 +65,10 @@ impl TestMem {
 
 impl Memory for TestMem {
 	fn read_u8(&self, addr: u32) -> u8 {
+		#[cfg(feature = "wowppc")]
+		if (addr & 0xFFFF_F000) == 0x7FFE_0000 {
+			return crate::wowppc::x86_shared_byte((addr & 0xFFF) as usize).unwrap_or(0);
+		}
 		self.ram[addr as usize]
 	}
 	fn read_u16(&self, addr: u32) -> u16 {
@@ -164,7 +171,14 @@ fn compile_and_load_host_aot(ir: &str) -> LoadedHostAot {
 }
 
 fn lift_host_code(code: &[u8], func_entries: &[u32]) -> (PeFingerprint, LiftOutput) {
-	// Discover functions & lift to LLVM IR for Host64Test.
+	lift_raw_code(code, func_entries, TargetMode::Host64Test)
+}
+
+fn lift_raw_code(
+	code: &[u8],
+	func_entries: &[u32],
+	mode: TargetMode,
+) -> (PeFingerprint, LiftOutput) {
 	let entry_set: BTreeSet<u32> = func_entries.iter().copied().collect();
 	let mut functions = BTreeMap::new();
 	for &fe in func_entries {
@@ -187,7 +201,7 @@ fn lift_host_code(code: &[u8], func_entries: &[u32]) -> (PeFingerprint, LiftOutp
 		entry_point_rva: 0,
 		code_hash: 0xDEAD_BEEF_CAFE_BABE,
 	};
-	let lifted = lift_program(&prog, fp, TargetMode::Host64Test);
+	let lifted = lift_program(&prog, fp, mode);
 	(fp, lifted)
 }
 
@@ -279,6 +293,71 @@ fn assert_aot_lockstep(
 	assert_eq!(aot_host, ref_host, "BOP/interrupt host mismatch");
 	assert_eq!(aot_mem.ram, ref_mem.ram, "RAM mismatch");
 	(aot_cpu, aot_calls, tier0_steps)
+}
+
+#[test]
+fn aot_wowppc_shared_data_and_single_step() {
+	// Run the WOWPPC IR directly on the host. All guest reads, including
+	// POPFD's stack operand, point into the simulated x86 shared page.
+	extern "C" fn read_shared(addr: u32, bytes: u32) -> u64 {
+		match (addr, bytes) {
+			(0x7FFE_002C, 4) => 0x014C_014C,
+			(0x7FFE_0300, 2) => 0x548D,
+			(0x7FFE_02F0, 1) => 0x81,
+			(0x7FFE_0014, 8) => 0x1234_5678_90AB_CDEF,
+			(0x7FFE_0080, 4) => 0x302,
+			_ => 0,
+		}
+	}
+	#[rustfmt::skip]
+	let code = [
+		0x8B, 0x41, 0x2C,                         // mov eax, [ecx+0x2c]
+		0x0F, 0xB7, 0x15, 0x00, 0x03, 0xFE, 0x7F, // movzx edx, word [0x7ffe0300]
+		0x0F, 0xB6, 0x99, 0xF0, 0x02, 0, 0,       // movzx ebx, byte [ecx+0x2f0]
+		0xF2, 0x0F, 0x10, 0x41, 0x14,             // movsd xmm0, [ecx+0x14]
+		0x8D, 0x71, 0x30,                         // lea esi, [ecx+0x30]
+		0x9D,                                     // popfd
+		0x40,                                     // inc eax
+		0xCC,                                     // int3
+	];
+	let (fp, lifted) = lift_raw_code(&code, &[CODE_BASE], TargetMode::WowPpc);
+	let loaded = compile_and_load_host_aot(&lifted.ir);
+	assert!(fp.matches_target(loaded.header, CODE_BASE, AOT_FLAG_WOWPPC));
+	assert!(!fp.matches_header(loaded.header, CODE_BASE));
+	let mut reg = AotRegistry::new();
+	assert!(reg.register(loaded.handle, CODE_BASE, loaded.header));
+	let (func, delta) = reg.lookup(CODE_BASE).expect("entry");
+	let mut cpu = CpuState::new(0x7FFE_0080, TEB_ADDR);
+	cpu.eip = CODE_BASE;
+	cpu.regs[REG_ECX] = 0x7FFE_0000;
+	let reason = unsafe { func(&mut cpu, read_shared as *mut u8, AOT_MAX_CALL_DEPTH, delta) };
+	assert_eq!(reason, AOT_EXIT_BUDGET);
+	assert_ne!(cpu.eflags & TF, 0);
+	assert_eq!(cpu.eip, CODE_BASE + code.len() as u32 - 2);
+	assert_eq!(cpu.regs[REG_ESP], 0x7FFE_0084);
+	assert_eq!(cpu.regs[REG_EAX], 0x014C_014C);
+	assert_eq!(cpu.regs[REG_EDX], 0x548D);
+	assert_eq!(cpu.regs[REG_EBX], 0x81);
+	assert_eq!(cpu.xmm[0], 0x1234_5678_90AB_CDEF);
+	assert_eq!(cpu.regs[REG_ESI], 0x7FFE_0030);
+}
+
+#[cfg(feature = "wowppc")]
+#[test]
+fn aot_lockstep_xp_sp1_syscall_gate() {
+	#[rustfmt::skip]
+	let code = [
+		0xBA, 0, 3, 0xFE, 0x7F, // mov edx, 0x7FFE0300
+		0xFF, 0xD2,              // call edx
+		0x40,                    // inc eax
+		0xC4, 0xC4, BOP_UNSIMULATE, 0, 0, 0, 0, 0,
+	];
+	let (cpu, calls, steps) = assert_aot_lockstep(&code, &[CODE_BASE], |_| {}, |_| {});
+	assert_eq!(cpu.regs[REG_EDX], STACK_TOP + 4);
+	assert_eq!(cpu.regs[REG_ESP], STACK_TOP);
+	assert_eq!(cpu.regs[REG_EAX], 1);
+	assert_eq!(calls, 2); // entry and resume after the external call
+	assert_eq!(steps, 3); // lea edx, [esp+8] / int 2e / ret
 }
 
 #[test]
@@ -974,9 +1053,22 @@ int __stdcall entry(void) {
 
 	let prog = discover_program(&pe, false);
 	assert!(!prog.functions.is_empty());
-	let lifted = lift_program(&prog, pe.fingerprint, TargetMode::Ppc32Nt);
-
-	fs::write(&ll_path, &lifted.ir).unwrap();
+	#[cfg(feature = "wowppc")]
+	let (ir, count, subsystem) = {
+		let mut output = super::blocks::encode::emit(&pe, &prog);
+		(
+			output.modules.remove(0),
+			output.entry_count,
+			"/subsystem:native,5.01",
+		)
+	};
+	#[cfg(not(feature = "wowppc"))]
+	let (ir, count, subsystem) = {
+		let output = lift_program(&prog, pe.fingerprint, TargetMode::Ppc32Nt);
+		(output.ir, output.entry_count, "/subsystem:windows,4.00")
+	};
+	assert!(count > 0);
+	fs::write(&ll_path, ir).unwrap();
 	let clang_out = Command::new(llvm_bin.join("clang"))
 		.args([
 			"-target",
@@ -1007,7 +1099,7 @@ int __stdcall entry(void) {
 			"/noentry",
 			"/noimplib",
 			"/nodefaultlib",
-			"/subsystem:windows,4.00",
+			subsystem,
 		])
 		.arg(format!("/out:{}", dll_path.display()))
 		.arg(&obj_path)
@@ -1029,6 +1121,38 @@ int __stdcall entry(void) {
 		dll_pe.get_proc_address("Wx86AotHeader").is_ok(),
 		".aot.dll must export Wx86AotHeader"
 	);
+
+	#[cfg(feature = "wowppc")]
+	{
+		let opt = dll_pe.optional_header();
+		let hdr = crate::wowppc::sidecar::file_header(&dll_raw).expect("valid block archive");
+		let flags = AOT_FLAG_WOWPPC | super::AOT_FLAG_BLOCKS;
+		assert!(mapped_fp.matches_target(&hdr, pe.image_base, flags));
+		assert!(!mapped_fp.matches_target(&hdr, pe.image_base, AOT_FLAG_WOWPPC));
+		assert_eq!(hdr.entry_count as usize, count);
+		let offset = hdr.entries as usize - dll_raw.as_ptr() as usize;
+		let n = u32::from_le_bytes(*dll_raw[offset..].first_chunk().unwrap()) as usize;
+		let blob = &dll_raw[offset + 4..offset + 4 + n];
+		let table = unsafe { super::blocks::BlockTable::new(blob) }.unwrap();
+		let mut registry = AotRegistry::new();
+		let handle = opt.ImageBase as *mut c_void;
+		assert!(!registry.register(handle, pe.image_base, &hdr));
+		assert!(registry.register_image(handle, pe.image_base, &hdr, Some(table)));
+		let entry = pe.entry_point.unwrap();
+		assert!(registry.has_blocks(entry));
+		assert!(!registry.has_functions());
+		assert!(registry.lookup(entry).is_none());
+		let helpers = super::blocks::BlockHelpers {
+			materialize_flags: 0x1234_5678,
+			x87: 0x1234_9000,
+		};
+		let block = registry.block(entry, helpers).expect("entry block");
+		assert_eq!(block.entry_eip, entry);
+		assert_eq!(registry.invalidate_range(entry, 1), [handle]);
+		assert!(!registry.has_blocks(entry));
+		assert!(registry.block(entry, helpers).is_none());
+		assert!(!mapped_fp.matches_header(&hdr, pe.image_base));
+	}
 
 	for p in [&c_path, &exe_path, &ll_path, &obj_path, &dll_path] {
 		let _ = fs::remove_file(p);

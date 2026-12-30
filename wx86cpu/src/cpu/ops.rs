@@ -929,7 +929,13 @@ impl CpuState {
 	}
 
 	#[inline]
-	fn raise_trap<H: BopHost>(&mut self, host: &mut H, vector: u32, has_param: bool, param: u32) {
+	pub(crate) fn raise_trap<H: BopHost>(
+		&mut self,
+		host: &mut H,
+		vector: u32,
+		has_param: bool,
+		param: u32,
+	) {
 		self.leave_running(host);
 		host.raise_interrupt(self, vector, has_param, param);
 		self.enter_running(host);

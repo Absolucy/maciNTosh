@@ -7,7 +7,7 @@ use crate::{
 		EXIT_INTERPRET, EXIT_UNSIMULATE, JitExit, JitHelpers, OFF_EFLAGS, OFF_FS_BASE, OFF_MXCSR,
 		OFF_REGS, OFF_SCRATCH_F64, OFF_XMM,
 		cache::JitCache,
-		compile::{CompileOutcome, compile_block},
+		compile::{BlockTarget, CompileOutcome, CompiledBlockBuf, compile_block, compile_for},
 		materialize_flags,
 		ppc::{
 			R_BUDGET, R_CPU, R_DISPATCH, R_EFLAGS, R_EXIT, R_FSBASE, R_LAZY_LHS, R_LAZY_OP,
@@ -27,6 +27,7 @@ const VM_CPU_VA: u32 = 0x7800_0000;
 const VM_DISPATCH_VA: u32 = 0x7900_0000;
 const VM_EXIT_VA: u32 = 0x7A00_0000;
 const VM_HELPER_MAT_FLAGS_VA: u32 = 0x7B00_0000;
+const VM_X87_VA: u32 = 0x7C00_0000;
 
 struct TestMem {
 	ram: Vec<u8>,
@@ -285,14 +286,25 @@ impl PpcVm {
 					payload: self.gpr[5],
 				});
 			}
-			if self.pc == VM_HELPER_MAT_FLAGS_VA {
-				self.gpr[3] = materialize_flags(
-					self.gpr[3],
-					self.gpr[4],
-					self.gpr[5],
-					self.gpr[6],
-					self.gpr[7],
-				);
+			if self.pc == VM_HELPER_MAT_FLAGS_VA || self.pc == VM_X87_VA {
+				self.gpr[3] = if self.pc == VM_X87_VA {
+					assert_eq!(self.gpr[3], VM_CPU_VA);
+					crate::cpu::fpu::block_x87(
+						cpu,
+						self.gpr[4],
+						self.gpr[5],
+						self.gpr[6],
+						self.gpr[7],
+					)
+				} else {
+					materialize_flags(
+						self.gpr[3],
+						self.gpr[4],
+						self.gpr[5],
+						self.gpr[6],
+						self.gpr[7],
+					)
+				};
 				// Clobber volatile NT4 PPC ABI registers so tests catch any
 				// live scratch register accidentally held across a helper call.
 				self.gpr[0] = 0xDEAD_0000;
@@ -1289,6 +1301,195 @@ fn jit_stack_argument_run_shares_one_guard() {
 	assert!(block.code.len() <= 32);
 }
 
+fn offline_block(mem: &mut TestMem, code: &[u8]) -> CompiledBlockBuf {
+	struct Offline;
+	impl BlockTarget for Offline {
+		const WOWPPC: bool = true;
+		const OFFLINE: bool = true;
+	}
+	mem.load(CODE_BASE, code);
+	mem.load(CODE_BASE + code.len() as u32, &[0xCC]);
+	let CompileOutcome::Block(block) =
+		compile_for(mem, CODE_BASE, JitHelpers::default(), &mut Offline)
+	else {
+		panic!("expected a precompiled block");
+	};
+	block
+}
+
+#[test]
+fn offline_stack_arguments_share_one_guard() {
+	let mut mem = TestMem::new();
+	// BYOND forwards successive arguments using the same displacement as
+	// each PUSH moves ESP. Keep the register copy and both forms of PUSH.
+	let code = [
+		0x8B, 0x54, 0x24, 16, // mov edx,[esp+16]
+		0x89, 0xD1, // mov ecx,edx
+		0x51, // push ecx
+		0x8B, 0x54, 0x24, 16,   // mov edx,[esp+16]
+		0x52, // push edx
+		0xFF, 0x74, 0x24, 16, // push [esp+16]
+		0x89, 0x64, 0x24, 0xFC, // mov [esp-4],esp
+	];
+	let block = offline_block(&mut mem, &code);
+	let CompileOutcome::Block(live) = compile_block(&mem, CODE_BASE, JitHelpers::default()) else {
+		panic!("expected a live block");
+	};
+	assert!(block.code.len() < live.code.len() / 2);
+	assert_eq!(block.code.iter().filter(|&&op| op >> 26 == 28).count(), 1); // andi.
+	assert_eq!(block.faults.len(), 7);
+	for i in 1..=4 {
+		mem.write_u32(STACK_TOP + i * 4, i);
+	}
+	let mut vm = PpcVm::default();
+	let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+	let VmStop::Exit(exit) = vm.run(VM_CODE_VA, &mut cpu, &mut mem, &block.code, &[]) else {
+		panic!("unexpected stack fault");
+	};
+	assert_eq!(exit.next_eip, CODE_BASE + code.len() as u32);
+	assert_eq!(cpu.regs[REG_ESP], STACK_TOP - 12);
+	assert_eq!(mem.read_u32(STACK_TOP - 4), 4);
+	assert_eq!(mem.read_u32(STACK_TOP - 8), 3);
+	assert_eq!(mem.read_u32(STACK_TOP - 12), 2);
+	assert_eq!(mem.read_u32(STACK_TOP - 16), STACK_TOP - 12);
+}
+
+#[test]
+fn offline_stack_offsets_wrap_and_keep_irregular_operands() {
+	for (op, esp, addr) in [
+		(&[0x8B, 0x44, 0x24, 4][..], u32::MAX - 3, 0), // [esp+4] wraps
+		(&[0x8B, 0x44, 0x24, 1], STACK_TOP, STACK_TOP + 1), // unaligned [esp+1]
+		(&[0x8B, 0x84, 0x24, 0, 0x80, 0, 0], 0xFFFF_8000, 0), // +32768
+		(&[0x8B, 0x04, 0x8C], STACK_TOP, STACK_TOP + 12), // [esp+ecx*4]
+		(&[0x64, 0x8B, 0x04, 0x24], 4, TEB_ADDR + 4),  // fs:[esp]
+	] {
+		let mut mem = TestMem::new();
+		let block = offline_block(&mut mem, op);
+		mem.write_u32(addr, 0xCAFEBABE);
+		let mut cpu = CpuState::new(esp, TEB_ADDR);
+		cpu.regs[crate::cpu::REG_ECX] = 3;
+		let mut vm = PpcVm::default();
+		let VmStop::Exit(exit) = vm.run(VM_CODE_VA, &mut cpu, &mut mem, &block.code, &[]) else {
+			panic!("unexpected stack fault");
+		};
+		assert_eq!(exit.next_eip, CODE_BASE + op.len() as u32);
+		assert_eq!(cpu.regs[REG_EAX], 0xCAFE_BABE);
+	}
+}
+
+#[test]
+fn offline_relocated_globals_use_signed_displacements() {
+	use iced_x86::OpKind;
+
+	#[derive(Default)]
+	struct Globals(Vec<usize>);
+	impl BlockTarget for Globals {
+		const WOWPPC: bool = true;
+		const OFFLINE: bool = true;
+
+		fn relocated(&self, _: u32, kind: OpKind) -> bool {
+			kind == OpKind::Memory
+		}
+		fn rebase(&mut self, word: usize) {
+			self.0.push(word);
+		}
+	}
+
+	let mut mem = TestMem::new();
+	mem.load(CODE_BASE, &[
+		0xA1, 0xFC, 0xFF, 0, 0x10, // mov eax,[0x1000fffc]
+		0xA3, 4, 0, 0, 0x10, // mov [0x10000004],eax
+		0xCC,
+	]);
+	let mut target = Globals::default();
+	let CompileOutcome::Block(mut block) =
+		compile_for(&mem, CODE_BASE, JitHelpers::default(), &mut target)
+	else {
+		panic!("expected a precompiled block");
+	};
+	assert_eq!(target.0[..2], [0, 2]);
+	assert_eq!(block.faults.len(), 2);
+	// Rebase from 0x10000000 to 0x10000.
+	for i in target.0.into_iter().take(2) {
+		let hi = &mut block.code[i];
+		*hi = (*hi & !0xFFFF) | u32::from((*hi as u16).wrapping_sub(0x0FFF));
+	}
+	mem.ram.resize(0x20000, 0);
+	mem.write_u32(0x1FFFC, 123);
+	let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+	let mut vm = PpcVm::default();
+	let VmStop::Exit(_) = vm.run(VM_CODE_VA, &mut cpu, &mut mem, &block.code, &[]) else {
+		panic!("unexpected fault");
+	};
+	assert_eq!(cpu.regs[REG_EAX], 123);
+	assert_eq!(mem.read_u32(0x10004), 123);
+}
+
+#[test]
+fn offline_stack_moves_invalidate_alignment_on_esp_or_sp_writes() {
+	for transfer in [
+		&[0x8B, 0x64, 0x24, 4][..], // mov esp,[esp+4]
+		&[0x66, 0xBC, 1, 0x30],     // mov sp,0x3001
+		&[0x89, 0xC4],              // mov esp,eax
+	] {
+		let mut code = vec![0x50]; // push eax
+		code.extend_from_slice(transfer);
+		code.push(0x50); // push eax at the new stack pointer
+		let mut mem = TestMem::new();
+		let block = offline_block(&mut mem, &code);
+		mem.write_u32(STACK_TOP, 0x3001);
+		let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+		cpu.regs[REG_EAX] = 0x3001;
+		let mut vm = PpcVm::default();
+		let VmStop::Exit(exit) = vm.run(VM_CODE_VA, &mut cpu, &mut mem, &block.code, &[]) else {
+			panic!("unexpected stack fault");
+		};
+		assert_eq!(exit.reason, EXIT_INTERPRET);
+		assert_eq!(exit.next_eip, CODE_BASE + code.len() as u32 - 1);
+		assert_eq!(cpu.regs[REG_ESP], 0x3001);
+		assert_eq!(mem.read_u32(0x2FFD), 0);
+	}
+}
+
+#[test]
+fn offline_stack_faults_preserve_registers_and_ip() {
+	const ESP: u32 = 0x000F_0004;
+	for op in [
+		&[0x8B, 0x04, 0x24][..],   // mov eax,[esp]
+		&[0x89, 0x04, 0x24],       // mov [esp],eax
+		&[0xFF, 0x34, 0x24],       // push [esp] faults reading the source
+		&[0xFF, 0x74, 0x24, 0xF8], // push [esp-8] faults on the store
+	] {
+		let mut mem = TestMem::new();
+		mem.ram.resize(0x000F_0000, 0);
+		let block = offline_block(&mut mem, op);
+		let mut vm = PpcVm::default();
+		for offset in 1..=3 {
+			let mut cpu = CpuState::new(ESP + offset, TEB_ADDR);
+			let VmStop::Exit(exit) = vm.run(VM_CODE_VA, &mut cpu, &mut mem, &block.code, &[])
+			else {
+				panic!("unaligned operand accessed before guard");
+			};
+			assert_eq!(exit.reason, EXIT_INTERPRET);
+			assert_eq!(exit.next_eip, CODE_BASE);
+			assert_eq!(cpu.regs[REG_ESP], ESP + offset);
+		}
+		let mut cpu = CpuState::new(ESP, TEB_ADDR);
+		cpu.regs[REG_EAX] = 123;
+		let VmStop::Fault { iar } = vm.run(VM_CODE_VA, &mut cpu, &mut mem, &block.code, &[]) else {
+			panic!("expected a fault");
+		};
+		assert_eq!(vm.gpr[x86_gpr(REG_ESP) as usize], ESP);
+		assert_eq!(vm.gpr[x86_gpr(REG_EAX) as usize], 123);
+		assert!(
+			block
+				.faults
+				.iter()
+				.any(|f| f.ppc_pc == iar - VM_CODE_VA && f.x86_eip == CODE_BASE)
+		);
+	}
+}
+
 #[test]
 fn jit_stack_ops_match_at_each_alignment() {
 	let code: &[u8] = &[
@@ -1596,4 +1797,107 @@ fn jit_rep_copy_fault_keeps_first_uncommitted_element() {
 	assert_eq!(vm.gpr[x86_gpr(REG_ECX) as usize], 2);
 	assert_eq!(vm.gpr[x86_gpr(REG_ESI) as usize], 0x2002);
 	assert_eq!(vm.gpr[x86_gpr(REG_EDI) as usize], 0x000F_0000);
+}
+
+#[test]
+fn packed_x87_compare_matches_interpreter_and_retains_fault_state() {
+	use crate::aot::{
+		blocks::{BlockHelpers, BlockTable, encode::pack},
+		compile_blocks::OfflineBlock,
+	};
+
+	#[derive(Default)]
+	struct Target(Vec<u16>);
+	impl BlockTarget for Target {
+		const WOWPPC: bool = true;
+		const OFFLINE: bool = true;
+		fn helper(&mut self, word: usize) {
+			self.0.push(word as u16);
+		}
+	}
+	let mut mem = TestMem::new();
+	mem.load(CODE_BASE, &[
+		0xD9, 0x44, 0x24, 4, // fld dword [esp+4]
+		0xD8, 0x19, // fcomp dword [ecx]
+		0xDF, 0xE0, // fnstsw ax
+		0xCC,
+	]);
+	let mut target = Target::default();
+	let CompileOutcome::Block(block) =
+		compile_for(&mem, CODE_BASE, JitHelpers::default(), &mut target)
+	else {
+		panic!("expected native x87 block")
+	};
+	assert_eq!(block.end_eip, CODE_BASE + 8);
+	assert_eq!(target.0.len(), 3);
+	let (bytes, count) = pack(
+		&[OfflineBlock {
+			block,
+			helpers: target.0,
+			rebases: vec![],
+		}],
+		0,
+	);
+	assert_eq!(count, 1);
+	let mut table = unsafe { BlockTable::new(&bytes) }.unwrap();
+	let helpers = BlockHelpers {
+		materialize_flags: VM_HELPER_MAT_FLAGS_VA,
+		x87: VM_X87_VA,
+	};
+	let block = table
+		.lookup(CODE_BASE, 0, MEM_SIZE as u32, 0, helpers)
+		.unwrap();
+	for &(a, b) in &[
+		(0.0, -0.0),
+		(1.25, -1.0),
+		(-3.0, 4.0),
+		(f32::INFINITY, 0.0),
+		(f32::from_bits(1), f32::NAN),
+		(f32::from_bits(0x7F80_0001), 0.0),
+	] {
+		mem.write_u32(STACK_TOP + 4, a.to_bits());
+		mem.write_u32(0x3001, b.to_bits());
+		let mut reference = CpuState::new(STACK_TOP, TEB_ADDR);
+		let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+		for c in [&mut reference, &mut cpu] {
+			c.regs[1] = 0x3001;
+			c.regs[REG_EAX] = 0xA5A5_0000;
+			c.eip = CODE_BASE;
+		}
+		for _ in 0..3 {
+			reference.step(&mut mem, &mut MockHost::default());
+		}
+		let VmStop::Exit(exit) =
+			PpcVm::default().run(VM_CODE_VA, &mut cpu, &mut mem, &block.code, &[])
+		else {
+			panic!("unexpected fault")
+		};
+		assert_eq!(exit.next_eip, reference.eip);
+		assert_eq!(cpu.regs, reference.regs);
+		assert_eq!(cpu.get_eflags(), reference.get_eflags());
+		assert_eq!(cpu.fpu.status_word(), reference.fpu.status_word());
+		assert_eq!(cpu.fpu.regs, reference.fpu.regs);
+		assert_eq!(cpu.fpu.tags, reference.fpu.tags);
+		assert_eq!(cpu.fpu.fip, reference.fpu.fip);
+		assert_eq!(cpu.fpu.fdp, reference.fpu.fdp);
+		assert_eq!(cpu.tsc, reference.tsc);
+	}
+	let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+	cpu.regs[1] = 0x000F_0000;
+	let VmStop::Fault { iar } =
+		PpcVm::default().run(VM_CODE_VA, &mut cpu, &mut mem, &block.code, &[])
+	else {
+		panic!("expected fault on FCOMP")
+	};
+	assert_eq!(
+		block
+			.faults
+			.iter()
+			.find(|f| VM_CODE_VA + f.ppc_pc == iar)
+			.unwrap()
+			.x86_eip,
+		CODE_BASE + 4
+	);
+	assert_eq!(cpu.fpu.fip, CODE_BASE);
+	assert!(!cpu.fpu.is_empty(0));
 }

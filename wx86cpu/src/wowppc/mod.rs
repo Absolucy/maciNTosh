@@ -1,34 +1,26 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+#[cfg(any(test, all(target_arch = "powerpc", target_os = "windows")))]
+pub(crate) mod dispatch;
 #[cfg(all(target_arch = "powerpc", target_os = "windows"))]
 pub mod exports;
+#[cfg(all(target_arch = "powerpc", target_os = "windows"))]
+mod image;
 pub mod path;
+#[cfg(any(test, all(target_arch = "powerpc", target_os = "windows")))]
+pub(crate) mod sidecar;
 #[cfg(all(target_arch = "powerpc", target_os = "windows"))]
 pub mod syscall;
 pub mod utf16;
 
+#[cfg(any(test, all(target_arch = "powerpc", target_os = "windows")))]
+pub(crate) use crate::jit::x86_shared_byte;
 use crate::{jit::ContextPpc, nt4::ContextWx86};
 use core::{
 	ffi::c_void,
 	mem::offset_of,
 	ptr::{read_unaligned, write_unaligned},
 };
-
-// XP SP1 stubs call 0x7FFE0300 directly. Skip the return addresses from
-// both the application and the syscall stub to find the first argument.
-#[inline]
-pub(crate) fn x86_shared_byte(offset: usize) -> Option<u8> {
-	const GATE: [u8; 7] = [
-		0x8D, 0x54, 0x24, 0x08, // lea edx, [esp + 8]
-		0xCD, 0x2E, // int 0x2e
-		0xC3, // ret
-	];
-	match offset {
-		0x2C..=0x2F => Some([0x4C, 0x01, 0x4C, 0x01][offset - 0x2C]), // ImageNumberLow/High = I386
-		0x300.. => GATE.get(offset - 0x300).copied(),
-		_ => None,
-	}
-}
 
 pub const TEB_STACK_BASE_OFFSET: usize = 0x0004;
 pub const TEB_STACK_LIMIT_OFFSET: usize = 0x0008;
@@ -578,6 +570,29 @@ pub mod nt {
 			inherit_disposition: u32,
 			allocation_type: u32,
 			protect: u32,
+		) -> i32;
+		pub fn NtUnmapViewOfSection(process: *mut c_void, address: *mut c_void) -> i32;
+		pub fn NtQueryVirtualMemory(
+			process: *mut c_void,
+			address: *const c_void,
+			class: u32,
+			info: *mut c_void,
+			length: usize,
+			return_length: *mut usize,
+		) -> i32;
+		pub fn NtReadVirtualMemory(
+			process: *mut c_void,
+			address: *const c_void,
+			buffer: *mut u8,
+			length: usize,
+			bytes_read: *mut usize,
+		) -> i32;
+		pub fn NtProtectVirtualMemory(
+			process: *mut c_void,
+			address: *mut *mut c_void,
+			size: *mut usize,
+			protection: u32,
+			old_protection: *mut u32,
 		) -> i32;
 		pub fn NtClose(handle: *mut c_void) -> i32;
 		pub fn NtTerminateProcess(process: *mut c_void, exit_status: i32) -> i32;

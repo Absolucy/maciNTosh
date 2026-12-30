@@ -7,6 +7,7 @@ use crate::{
 		Memory, REG_EAX, REG_EBP, REG_EBX, REG_ECX, REG_EDI, REG_EDX, REG_ESI, REG_ESP,
 		alu::Width,
 		flags::{AF, ARITH_MASK, CF, DF, OF, PF, RESERVED1, SF, USER_WRITABLE_MASK, ZF},
+		fpu::{FCOMP32, FLD32, FNSTSW_AX},
 	},
 	jit::{
 		DISPATCH_TABLE_BITS, EXIT_BOP, EXIT_BUDGET, EXIT_CHAIN, EXIT_DISPATCH, EXIT_INTERPRET,
@@ -14,7 +15,7 @@ use crate::{
 		LAZY_DEC16, LAZY_DEC32, LAZY_INC8, LAZY_INC16, LAZY_INC32, LAZY_LOGIC8, LAZY_LOGIC16,
 		LAZY_LOGIC32, LAZY_NONE, LAZY_SAR8, LAZY_SAR16, LAZY_SAR32, LAZY_SHL8, LAZY_SHL16,
 		LAZY_SHL32, LAZY_SHR8, LAZY_SHR16, LAZY_SHR32, LAZY_SUB8, LAZY_SUB16, LAZY_SUB32,
-		OFF_MXCSR, OFF_SCRATCH_F64, OFF_XMM,
+		OFF_MXCSR, OFF_SCRATCH_F64, OFF_XMM, WOWPPC_DISPATCH_BITS,
 		ppc::{
 			BO_FALSE, BO_TRUE, BranchFixup, CR0_EQ, CR0_GT, CR0_LT, PpcEmitter, R_BUDGET, R_CPU,
 			R_DISPATCH, R_EAX, R_EBP, R_EBX, R_ECX, R_EDI, R_EDX, R_EFLAGS, R_ESI, R_ESP, R_EXIT,
@@ -74,14 +75,47 @@ enum DecodedStep {
 /// Decodes and translates one x86 basic block at `entry_eip` into little-endian
 /// PowerPC machine code.
 pub fn compile_block<M: Memory>(mem: &M, entry_eip: u32, helpers: JitHelpers) -> CompileOutcome {
-	#[cfg(feature = "wowppc")]
-	if (entry_eip & 0xFFFF_F000) == 0x7FFE_0000 {
+	compile_for(
+		mem,
+		entry_eip,
+		helpers,
+		&mut Live::<{ cfg!(feature = "wowppc") }>,
+	)
+}
+
+/// The offline compiler records instructions that need patching at install.
+/// The live JIT has the actual addresses already, so its hooks compile away.
+pub(crate) trait BlockTarget {
+	const WOWPPC: bool;
+	const OFFLINE: bool = false;
+
+	fn decoded(&mut self, _decoder: &Decoder<'_>, _instr: &Instruction) {}
+	fn relocated(&self, _ip: u32, _kind: OpKind) -> bool {
+		false
+	}
+	fn rebase(&mut self, _word: usize) {}
+	fn helper(&mut self, _word: usize) {}
+}
+
+pub(crate) struct Live<const XP: bool>;
+
+impl<const XP: bool> BlockTarget for Live<XP> {
+	const WOWPPC: bool = XP;
+}
+
+pub(crate) fn compile_for<T: BlockTarget>(
+	mem: &impl Memory,
+	entry_eip: u32,
+	helpers: JitHelpers,
+	target: &mut T,
+) -> CompileOutcome {
+	if T::WOWPPC && (entry_eip & 0xFFFF_F000) == 0x7FFE_0000 {
 		return CompileOutcome::InterpretOne;
 	}
 
 	// Don't allocate a block or decode twice on a pure x87 fallback.
 	let first_byte = mem.read_u8(entry_eip);
-	if matches!(first_byte, 0x9B | 0xD8..=0xDF) {
+	if !T::OFFLINE && matches!(first_byte, 0x9B | 0xD8..=0xDF) {
 		return CompileOutcome::InterpretOne;
 	}
 
@@ -138,7 +172,9 @@ pub fn compile_block<M: Memory>(mem: &M, entry_eip: u32, helpers: JitHelpers) ->
 			decoder.decode_out(&mut instr);
 		}
 
-		if instr.is_invalid() || !is_supported(&instr) {
+		if instr.is_invalid()
+			|| !(is_supported(&instr) || T::OFFLINE && x87_helper(&instr).is_some())
+		{
 			if steps.is_empty() {
 				return CompileOutcome::InterpretOne;
 			}
@@ -146,8 +182,11 @@ pub fn compile_block<M: Memory>(mem: &M, entry_eip: u32, helpers: JitHelpers) ->
 			break;
 		}
 
-		#[cfg(feature = "wowppc")]
-		if !translate_shared_data(&mut instr) {
+		#[cfg(any(
+			feature = "wowppc",
+			not(all(target_arch = "powerpc", target_os = "windows"))
+		))]
+		if T::WOWPPC && !translate_shared_data(&mut instr) {
 			if steps.is_empty() {
 				return CompileOutcome::InterpretOne;
 			}
@@ -155,6 +194,7 @@ pub fn compile_block<M: Memory>(mem: &M, entry_eip: u32, helpers: JitHelpers) ->
 			break;
 		}
 
+		target.decoded(&decoder, &instr);
 		let is_term = is_terminator(&instr);
 		cur_eip = instr.next_ip32();
 		steps.push(DecodedStep::Insn(instr));
@@ -194,6 +234,7 @@ pub fn compile_block<M: Memory>(mem: &M, entry_eip: u32, helpers: JitHelpers) ->
 
 	let mut c = BlockCompiler {
 		em: PpcEmitter::new(),
+		target,
 		helpers,
 		faults: Vec::new(),
 		chain_slots: Vec::new(),
@@ -267,7 +308,10 @@ pub fn compile_block<M: Memory>(mem: &M, entry_eip: u32, helpers: JitHelpers) ->
 	})
 }
 
-#[cfg(feature = "wowppc")]
+#[cfg(any(
+	feature = "wowppc",
+	not(all(target_arch = "powerpc", target_os = "windows"))
+))]
 pub(super) fn translate_shared_data(instr: &mut Instruction) -> bool {
 	let addr = instr.memory_displacement32();
 	if (addr & 0xFFFF_F000) != 0x7FFE_0000
@@ -292,11 +336,32 @@ pub(super) fn translate_shared_data(instr: &mut Instruction) -> bool {
 	}
 	let offset = (addr & 0xFFF) as usize;
 	let end = offset + mem_width(instr.memory_size()).bits() as usize / 8;
-	if end > 0x1000 || (offset..end).any(|i| crate::wowppc::x86_shared_byte(i).is_some()) {
+	if end > 0x1000 || (offset..end).any(|i| crate::jit::x86_shared_byte(i).is_some()) {
 		return false;
 	}
 	instr.set_memory_displacement32(0xFFFF_E000 | offset as u32);
 	true
+}
+
+/// VC6 frequently tests a float with FLD, FCOMP, FNSTSW AX. Keep the
+/// guest registers pinned through the exact x87 operations.
+fn x87_helper(instr: &Instruction) -> Option<u32> {
+	if instr.has_lock_prefix() || instr.has_rep_prefix() || instr.has_repne_prefix() {
+		return None;
+	}
+	match instr.mnemonic() {
+		Mnemonic::Fld | Mnemonic::Fcomp
+			if instr.op0_kind() == OpKind::Memory && instr.memory_size() == MemorySize::Float32 =>
+		{
+			Some(if instr.mnemonic() == Mnemonic::Fld {
+				FLD32
+			} else {
+				FCOMP32
+			})
+		}
+		Mnemonic::Fnstsw if instr.op0_register() == Register::AX => Some(FNSTSW_AX),
+		_ => None,
+	}
 }
 
 fn is_supported(instr: &Instruction) -> bool {
@@ -862,8 +927,9 @@ fn cmovcc_code(m: Mnemonic) -> Option<u8> {
 	})
 }
 
-struct BlockCompiler {
+struct BlockCompiler<'a, T> {
 	em: PpcEmitter,
+	target: &'a mut T,
 	helpers: JitHelpers,
 	faults: Vec<FaultEntry>,
 	chain_slots: Vec<ChainSlotDesc>,
@@ -871,7 +937,7 @@ struct BlockCompiler {
 	esp_aligned: bool,
 }
 
-impl BlockCompiler {
+impl<T: BlockTarget> BlockCompiler<'_, T> {
 	#[inline]
 	fn record_fault(&mut self, x86_eip: u32) {
 		self.faults.push(FaultEntry {
@@ -904,7 +970,12 @@ impl BlockCompiler {
 		self.em.mr(R_S2, R_LAZY_LHS);
 		self.em.mr(R_S3, R_LAZY_RHS);
 		self.em.mr(R_S4, R_LAZY_RES);
-		self.em.li32(R_S8, self.helpers.materialize_flags_code);
+		if T::OFFLINE {
+			self.target.helper(self.em.len());
+			self.em.li32_fixed(R_S8, 0);
+		} else {
+			self.em.li32(R_S8, self.helpers.materialize_flags_code);
+		}
 		self.em.mtctr(R_S8);
 		self.em.bctrl();
 		// Restore LR to the trampoline so NT4 PPC leaf-function SEH unwind
@@ -928,10 +999,23 @@ impl BlockCompiler {
 		self.lazy = LazyState::Dirty;
 	}
 
+	fn emit_guest_address(&mut self, dst: u8, addr: u32) {
+		if T::OFFLINE {
+			self.target.rebase(self.em.len());
+			self.em.li32_fixed(dst, addr);
+		} else {
+			self.em.li32(dst, addr);
+		}
+	}
+
 	fn emit_exit(&mut self, next_eip: u32, reason: u32, payload: u32) {
-		self.em.li32(R_S0, next_eip);
+		self.emit_guest_address(R_S0, next_eip);
 		self.em.li32(R_S1, reason);
-		self.em.li32(R_S2, payload);
+		if reason == EXIT_BOP {
+			self.emit_guest_address(R_S2, payload);
+		} else {
+			self.em.li32(R_S2, payload);
+		}
 		self.em.mtctr(R_EXIT);
 		self.em.bctr();
 	}
@@ -948,6 +1032,7 @@ impl BlockCompiler {
 		self.em.nop();
 		self.em.nop();
 		// +3..+4: target x86 EIP
+		self.target.rebase(self.em.len());
 		self.em.li32_fixed(R_S0, target_eip);
 		// +5: patched to `li r4, EXIT_BUDGET`
 		self.em.li(R_S1, EXIT_CHAIN as i16);
@@ -966,10 +1051,15 @@ impl BlockCompiler {
 		self.em.addic_dot(R_BUDGET, R_BUDGET, -1);
 		let miss_budget = self.em.ble_placeholder();
 		// dispatch_index(eip) * size_of::<DispatchEntry>()
-		const MB: u8 = 32 - DISPATCH_TABLE_BITS as u8 - 3;
+		let bits = if T::WOWPPC {
+			WOWPPC_DISPATCH_BITS
+		} else {
+			DISPATCH_TABLE_BITS
+		};
+		let mb = 32 - bits as u8 - 3;
 		self.em.srwi(R_S1, R_S0, 12);
 		self.em.xor(R_S1, R_S0, R_S1);
-		self.em.rlwinm(R_S1, R_S1, 3, MB, 28);
+		self.em.rlwinm(R_S1, R_S1, 3, mb, 28);
 		let probe = self.em.len();
 		self.em.add(R_S2, R_DISPATCH, R_S1);
 		self.em.lwz(R_S3, R_S2, 4);
@@ -983,7 +1073,7 @@ impl BlockCompiler {
 
 		self.em.patch_here(collision);
 		self.em.addi(R_S1, R_S1, 8);
-		self.em.rlwinm(R_S1, R_S1, 0, MB, 28);
+		self.em.rlwinm(R_S1, R_S1, 0, mb, 28);
 		self.em.b_to(probe);
 
 		self.em.patch_here(miss_budget);
@@ -1068,7 +1158,20 @@ impl BlockCompiler {
 			}
 			has_val = true;
 		}
-		if !has_val {
+		if self.target.relocated(instr.ip32(), OpKind::Memory) {
+			if has_val {
+				// NT maps images on 64 KiB boundaries. Only the high half
+				// changes, even when the signed low half needs a carry.
+				self.target.rebase(self.em.len());
+				self.em
+					.addis(dst, dst, (disp.wrapping_add(0x8000) >> 16) as i16);
+				if disp as i16 != 0 {
+					self.em.addi(dst, dst, disp as i16);
+				}
+			} else {
+				self.emit_guest_address(dst, disp);
+			}
+		} else if !has_val {
 			self.em.li32(dst, disp);
 		} else if disp != 0 {
 			self.em.add_imm32(dst, dst, disp);
@@ -1199,6 +1302,9 @@ impl BlockCompiler {
 			OpKind::Immediate8 => self.em.li32(dst, u32::from(instr.immediate8())),
 			OpKind::Immediate8_2nd => self.em.li32(dst, u32::from(instr.immediate8_2nd())),
 			OpKind::Immediate16 => self.em.li32(dst, u32::from(instr.immediate16())),
+			OpKind::Immediate32 if self.target.relocated(instr.ip32(), OpKind::Immediate32) => {
+				self.emit_guest_address(dst, instr.immediate32());
+			}
 			OpKind::Immediate32 => self.em.li32(dst, instr.immediate32()),
 			OpKind::Immediate8to16 => self.em.li32(dst, instr.immediate8to16() as u16 as u32),
 			OpKind::Immediate8to32 => self.em.li32(dst, instr.immediate8to32() as u32),
@@ -1675,6 +1781,63 @@ impl BlockCompiler {
 		self.em.addi(R_ESP, R_ESP, -4);
 	}
 
+	/// Fold aligned stack arguments and relocated globals into PPC D-form
+	/// loads and stores. A faulting load leaves its destination untouched.
+	fn try_direct_transfer(&mut self, instr: &Instruction) -> bool {
+		let ip = instr.ip32();
+		let disp = instr.memory_displacement32();
+		if instr.memory_index() != Register::None
+			|| instr.memory_segment() == Register::FS
+			|| !matches!(instr.memory_size(), MemorySize::UInt32 | MemorySize::Int32)
+			|| disp & 3 != 0
+		{
+			return false;
+		}
+
+		let base = match (
+			instr.memory_base(),
+			self.target.relocated(ip, OpKind::Memory),
+		) {
+			(Register::ESP, false) if i16::try_from(disp as i32).is_ok() => {
+				// Share the guard when copying arguments onto the outgoing
+				// stack.
+				if !self.esp_aligned {
+					self.guard_stack_alignment(ip, R_ESP);
+					self.esp_aligned = true;
+				}
+				R_ESP
+			}
+			(Register::None, true) if instr.mnemonic() == Mnemonic::Mov => {
+				// The loader changes only the high half. Account for the signed
+				// displacement in lwz/stw even when the low half is >= 0x8000.
+				self.target.rebase(self.em.len());
+				self.em.lis(R_S4, (disp.wrapping_add(0x8000) >> 16) as i16);
+				R_S4
+			}
+			_ => return false,
+		};
+		if instr.mnemonic() == Mnemonic::Push {
+			self.record_fault(ip);
+			self.em.lwz(R_S0, R_ESP, disp as i16);
+			self.emit_push32(ip, R_S0);
+		} else if instr.op0_kind() == OpKind::Memory {
+			let src = if instr.op1_kind() == OpKind::Register {
+				x86_gpr(reg_base_idx(instr.op1_register()).expect("MOV r/m32, r32"))
+			} else {
+				self.emit_read_op(instr, 1, R_S0, R_S4);
+				R_S0
+			};
+			self.record_fault(ip);
+			self.em.stw(src, base, disp as i16);
+		} else {
+			let dst = x86_gpr(reg_base_idx(instr.op0_register()).expect("MOV r32, r/m32"));
+			self.record_fault(ip);
+			self.em.lwz(dst, base, disp as i16);
+			self.esp_aligned &= dst != R_ESP;
+		}
+		true
+	}
+
 	/// Emits PPC instructions for a single supported x86 instruction.
 	/// Returns `true` if the instruction terminated the basic block.
 	fn emit_insn(&mut self, instr: &Instruction, need_flags: u32) -> bool {
@@ -1682,7 +1845,34 @@ impl BlockCompiler {
 		let ip = instr.ip32();
 		let next_eip = instr.next_ip32();
 
-		// Only reuse the guard across consecutive dword stack operations.
+		if T::OFFLINE
+			&& let Some(op) = x87_helper(instr)
+		{
+			if op != FNSTSW_AX {
+				self.emit_linear_addr(instr, R_S2, R_S7);
+				self.emit_load_mem(ip, R_S2, Width::B32, R_S3);
+				self.emit_guest_address(R_S4, ip);
+			}
+			self.em.mr(R_S0, R_CPU);
+			self.em.li(R_S1, op as i16);
+			self.target.helper(self.em.len());
+			self.em.li32_fixed(R_S8, 1);
+			self.em.mtctr(R_S8);
+			self.em.bctrl();
+			self.em.mtlr(R_EXIT);
+			if op == FNSTSW_AX {
+				self.emit_write_reg(Register::AX, R_S0);
+			}
+			return false;
+		}
+
+		if T::OFFLINE
+			&& matches!(m, Mnemonic::Mov | Mnemonic::Push)
+			&& self.try_direct_transfer(instr)
+		{
+			return false;
+		}
+
 		// POP ESP replaces the pointer. LEAVE derives its new ESP from EBP.
 		match m {
 			Mnemonic::Push
@@ -1699,6 +1889,11 @@ impl BlockCompiler {
 			Mnemonic::Leave => {
 				self.guard_stack_alignment(ip, R_EBP);
 				self.esp_aligned = true;
+			}
+			Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsx | Mnemonic::Lea if T::OFFLINE => {
+				if matches!(instr.op0_register(), Register::ESP | Register::SP) {
+					self.esp_aligned = false;
+				}
 			}
 			_ => self.esp_aligned = false,
 		}
@@ -1721,6 +1916,15 @@ impl BlockCompiler {
 			Mnemonic::Nop | Mnemonic::Pause => false,
 
 			Mnemonic::Mov => {
+				if T::OFFLINE
+					&& instr.op0_kind() == OpKind::Register
+					&& instr.op1_kind() == OpKind::Register
+					&& reg_width(instr.op0_register()) == Width::B32
+					&& let Some(dst) = reg_base_idx(instr.op0_register())
+				{
+					self.emit_read_reg(instr.op1_register(), x86_gpr(dst));
+					return false;
+				}
 				self.emit_read_op(instr, 1, R_S0, R_S4);
 				self.emit_write_op(instr, 0, R_S0, R_S4, R_S5);
 				false
@@ -2494,7 +2698,7 @@ impl BlockCompiler {
 					// [esp+...] or faults.
 					self.emit_read_op(instr, 0, R_S7, R_S4);
 				}
-				self.em.li32(R_S0, next_eip);
+				self.emit_guest_address(R_S0, next_eip);
 				self.emit_push32(ip, R_S0);
 				if direct {
 					self.emit_chain_exit(instr.near_branch32());

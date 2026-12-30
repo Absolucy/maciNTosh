@@ -2,8 +2,12 @@
 
 extern crate alloc;
 
+pub mod blocks;
+
 #[cfg(not(all(target_arch = "powerpc", target_os = "windows")))]
 pub mod cfg;
+#[cfg(not(all(target_arch = "powerpc", target_os = "windows")))]
+pub mod compile_blocks;
 #[cfg(not(all(target_arch = "powerpc", target_os = "windows")))]
 pub mod lift;
 #[cfg(not(all(target_arch = "powerpc", target_os = "windows")))]
@@ -28,6 +32,14 @@ pub const AOT_VERSION: u32 = 2;
 /// Set in `AotHeader.flags` when the `.aot.dll` uses RVA entries and applies
 /// `base_delta` to all `.reloc`-marked operands so it can run at any load base.
 pub const AOT_FLAG_RELOCATABLE: u32 = 1 << 0;
+
+/// The memory argument is WOWPPC's shared-page read callback. NT 4.0
+/// translations dereference guest addresses directly, including 0x7FFE0000.
+pub const AOT_FLAG_WOWPPC: u32 = 1 << 1;
+
+/// The entry pointer addresses a length-prefixed block archive. Only
+/// WOWPPC understands the code cache ABI used by these blocks.
+pub const AOT_FLAG_BLOCKS: u32 = 1 << 2;
 
 pub const AOT_EXIT_RETURN: u32 = 0;
 pub const AOT_EXIT_BUDGET: u32 = 1;
@@ -63,7 +75,7 @@ const _: () = {
 /// Native signature of every LLVM-compiled AOT function.
 ///
 /// - `cpu`: per-thread `CpuState` pointer.
-/// - `mem_base`: `null` on 32-bit NT4 PPC (guest VAs are real pointers); flat
+/// - `mem_base`: null on NT 4.0, WOWPPC's shared-page reader on XP, or a flat
 ///   guest RAM base pointer in 64-bit Linux lockstep tests.
 /// - `depth`: remaining direct AOT-to-AOT call depth.
 /// - `base_delta`: `actual_load_base.wrapping_sub(preferred_image_base)` (`0`
@@ -108,9 +120,20 @@ pub struct PeFingerprint {
 impl PeFingerprint {
 	#[must_use]
 	pub fn matches_header(&self, hdr: &AotHeader, actual_load_base: u32) -> bool {
+		self.matches_target(hdr, actual_load_base, 0)
+	}
+
+	#[must_use]
+	pub fn matches_target(
+		&self,
+		hdr: &AotHeader,
+		actual_load_base: u32,
+		target_flags: u32,
+	) -> bool {
 		let base_ok = actual_load_base == hdr.image_base || (hdr.flags & AOT_FLAG_RELOCATABLE) != 0;
 		hdr.magic == AOT_MAGIC
 			&& hdr.version == AOT_VERSION
+			&& hdr.flags & !AOT_FLAG_RELOCATABLE == target_flags
 			&& hdr.image_base == self.image_base
 			&& hdr.size_of_image == self.size_of_image
 			&& hdr.time_date_stamp == self.time_date_stamp
@@ -286,14 +309,19 @@ struct LoadedAotModule {
 	actual_base: u32,
 	actual_end: u32,
 	base_delta: u32,
-	entries: *const AotEntry,
-	entry_count: usize,
+	code: ModuleCode,
+}
+
+enum ModuleCode {
+	Functions(*const AotEntry, usize),
+	Blocks(alloc::boxed::Box<blocks::BlockTable>),
 }
 
 pub struct AotRegistry {
 	generation: u32,
 	probed_ranges: Vec<(u32, u32)>,
 	modules: Vec<LoadedAotModule>,
+	function_modules: usize,
 }
 
 impl Default for AotRegistry {
@@ -309,6 +337,7 @@ impl AotRegistry {
 			generation: 1,
 			probed_ranges: Vec::with_capacity(32),
 			modules: Vec::with_capacity(16),
+			function_modules: 0,
 		}
 	}
 
@@ -316,6 +345,43 @@ impl AotRegistry {
 	#[must_use]
 	pub fn generation(&self) -> u32 {
 		self.generation
+	}
+
+	#[inline]
+	#[must_use]
+	pub fn has_functions(&self) -> bool {
+		self.function_modules != 0
+	}
+
+	#[inline]
+	pub fn has_blocks(&self, eip: u32) -> bool {
+		self.modules.len() > self.function_modules
+			&& self.modules.iter().any(|m| {
+				m.actual_base <= eip
+					&& eip < m.actual_end
+					&& matches!(m.code, ModuleCode::Blocks(_))
+			})
+	}
+
+	pub fn block(
+		&mut self,
+		eip: u32,
+		helpers: blocks::BlockHelpers,
+	) -> Option<crate::jit::compile::CompiledBlockBuf> {
+		let m = self
+			.modules
+			.iter_mut()
+			.find(|m| m.actual_base <= eip && eip < m.actual_end)?;
+		let ModuleCode::Blocks(table) = &mut m.code else {
+			return None;
+		};
+		table.lookup(
+			eip - m.actual_base,
+			m.actual_base,
+			m.actual_end - m.actual_base,
+			m.base_delta,
+			helpers,
+		)
 	}
 
 	#[inline]
@@ -343,7 +409,20 @@ impl AotRegistry {
 	/// Registers a validated `.aot.dll` module mapped for a guest PE loaded at
 	/// `actual_base`. Returns `false` if its range overlaps an existing module.
 	pub fn register(&mut self, hmodule: *mut c_void, actual_base: u32, hdr: &AotHeader) -> bool {
-		if hdr.entry_count == 0 || hdr.entries.is_null() {
+		self.register_image(hmodule, actual_base, hdr, None)
+	}
+
+	pub fn register_image(
+		&mut self,
+		hmodule: *mut c_void,
+		actual_base: u32,
+		hdr: &AotHeader,
+		blocks: Option<blocks::BlockTable>,
+	) -> bool {
+		if hdr.entry_count == 0
+			|| hdr.entries.is_null()
+			|| (hdr.flags & AOT_FLAG_BLOCKS != 0) != blocks.is_some()
+		{
 			return false;
 		}
 		if actual_base != hdr.image_base && (hdr.flags & AOT_FLAG_RELOCATABLE) == 0 {
@@ -362,8 +441,13 @@ impl AotRegistry {
 			actual_base,
 			actual_end,
 			base_delta: actual_base.wrapping_sub(hdr.image_base),
-			entries: hdr.entries,
-			entry_count: hdr.entry_count as usize,
+			code: match blocks {
+				Some(table) => ModuleCode::Blocks(alloc::boxed::Box::new(table)),
+				None => {
+					self.function_modules += 1;
+					ModuleCode::Functions(hdr.entries, hdr.entry_count as usize)
+				}
+			},
 		});
 		self.generation = self.generation.wrapping_add(1);
 		true
@@ -404,7 +488,10 @@ impl AotRegistry {
 		for m in &self.modules {
 			if x86_eip >= m.actual_base && x86_eip < m.actual_end {
 				let rva = x86_eip.wrapping_sub(m.actual_base);
-				let entries = unsafe { core::slice::from_raw_parts(m.entries, m.entry_count) };
+				let ModuleCode::Functions(entries, count) = m.code else {
+					return None;
+				};
+				let entries = unsafe { core::slice::from_raw_parts(entries, count) };
 				if let Ok(idx) = entries.binary_search_by_key(&rva, |e| e.x86_rva) {
 					return Some((entries[idx].func, m.base_delta));
 				}
@@ -423,6 +510,7 @@ impl AotRegistry {
 			for m in self.modules.drain(..) {
 				freed.push(m.hmodule);
 			}
+			self.function_modules = 0;
 			self.probed_ranges.clear();
 			self.generation = self.generation.wrapping_add(1);
 			return freed;
@@ -436,6 +524,9 @@ impl AotRegistry {
 		while i < self.modules.len() {
 			let m = &self.modules[i];
 			if m.actual_base < end && m.actual_end > base {
+				if matches!(m.code, ModuleCode::Functions(..)) {
+					self.function_modules -= 1;
+				}
 				freed.push(self.modules.swap_remove(i).hmodule);
 			} else {
 				i += 1;

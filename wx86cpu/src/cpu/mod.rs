@@ -152,6 +152,9 @@ pub struct CpuState {
 	pub fs_base: u32,
 	pub mxcsr: u32,
 	pub xmm: [u128; 8],
+	// Offline and live PPC code both access this by offset. FpuState below
+	// has different alignment on x86-64 and PowerPC.
+	pub jit_scratch_f64: u64,
 	pub cs: u16,
 	pub ds: u16,
 	pub es: u16,
@@ -161,7 +164,6 @@ pub struct CpuState {
 	pub dr: [u32; 6], // dr0..dr3, dr6, dr7
 	pub fpu: FpuState,
 	pub tsc: u64,
-	pub jit_scratch_f64: u64,
 	pub jit_in_code: AtomicU32,
 	pub sim_state: AtomicU32,
 	pub suspend_req: AtomicU32,

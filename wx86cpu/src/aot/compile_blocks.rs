@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+//! Compile PowerXP blocks with the same register and chaining ABI as the
+//! running JIT. Address fixups are recorded while emitting PPC instructions,
+//! so a literal that happens to look like a guest pointer stays untouched.
+
+use crate::{
+	aot::{cfg::DiscoveredProgram, pe::PeImage},
+	jit::{
+		JitHelpers,
+		compile::{BlockTarget, CompileOutcome, CompiledBlockBuf, compile_for},
+	},
+};
+use iced_x86::{Decoder, Instruction, OpKind};
+use std::collections::BTreeSet;
+
+pub struct OfflineBlock {
+	pub block: CompiledBlockBuf,
+	/// Word offsets of `lis/ori` pairs for the live flag helper.
+	pub helpers: Vec<u16>,
+	/// Word offsets of `lis/addis` instructions with guest VA high halves.
+	pub rebases: Vec<u16>,
+}
+
+struct Fixups<'a> {
+	highlow: &'a BTreeSet<u32>,
+	has_short_ip: bool,
+	operands: Vec<(u32, OpKind)>,
+	helpers: Vec<u16>,
+	rebases: Vec<u16>,
+}
+
+impl BlockTarget for Fixups<'_> {
+	const WOWPPC: bool = true;
+	const OFFLINE: bool = true;
+
+	fn decoded(&mut self, decoder: &Decoder<'_>, instr: &Instruction) {
+		// An operand-size override truncates the branch target to IP.
+		// The code cache adds a full base delta to every chain target.
+		self.has_short_ip |= instr.op0_kind() == OpKind::NearBranch16;
+		let ip = instr.ip32();
+		let offsets = decoder.get_constant_offsets(instr);
+		if offsets.displacement_size() == 4
+			&& self
+				.highlow
+				.contains(&ip.wrapping_add(offsets.displacement_offset() as u32))
+		{
+			self.operands.push((ip, OpKind::Memory));
+		}
+		if offsets.immediate_size() == 4
+			&& instr.op_kinds().any(|kind| kind == OpKind::Immediate32)
+			&& self
+				.highlow
+				.contains(&ip.wrapping_add(offsets.immediate_offset() as u32))
+		{
+			self.operands.push((ip, OpKind::Immediate32));
+		}
+	}
+
+	fn relocated(&self, ip: u32, kind: OpKind) -> bool {
+		self.operands.contains(&(ip, kind))
+	}
+
+	// Discard blocks too long for 16-bit word offsets before serializing.
+	fn rebase(&mut self, word: usize) {
+		self.rebases.push(word as u16);
+	}
+
+	fn helper(&mut self, word: usize) {
+		self.helpers.push(word as u16);
+	}
+}
+
+fn compile_one(pe: &PeImage, entry: u32) -> Option<OfflineBlock> {
+	if !pe.is_exec_va(entry) {
+		return None;
+	}
+	let mut fixups = Fixups {
+		highlow: &pe.highlow_relocs,
+		has_short_ip: false,
+		operands: Vec::new(),
+		helpers: Vec::new(),
+		rebases: Vec::new(),
+	};
+	let CompileOutcome::Block(block) = compile_for(pe, entry, JitHelpers::default(), &mut fixups)
+	else {
+		return None;
+	};
+	let end = block.end_eip;
+	// The fingerprint excludes the IAT and HIGHLOW bytes. Only admit a
+	// block if every fixup it overlaps belongs to a decoded dword operand.
+	if fixups.has_short_ip
+		|| end <= entry
+		|| block.code.len() > u16::MAX as usize
+		|| !pe.exec_ranges.iter().any(|&(s, e)| s <= entry && end <= e)
+		|| pe.iat_ranges.iter().any(|&(s, e)| s < end && entry < e)
+		|| pe
+			.highlow_relocs
+			.range(entry.saturating_sub(3)..end)
+			.count()
+			!= fixups.operands.len()
+	{
+		return None;
+	}
+	Some(OfflineBlock {
+		block,
+		helpers: fixups.helpers,
+		rebases: fixups.rebases,
+	})
+}
+
+#[must_use]
+pub fn compile_blocks(pe: &PeImage, prog: &DiscoveredProgram) -> Vec<OfflineBlock> {
+	let mut starts: BTreeSet<u32> = prog
+		.functions
+		.values()
+		.flat_map(|f| f.blocks.keys().copied())
+		.collect();
+	let mut result = Vec::with_capacity(starts.len());
+	while let Some(entry) = starts.pop_first() {
+		let Some(compiled) = compile_one(pe, entry) else {
+			continue;
+		};
+		// The JIT also splits straight-line code at a guest page boundary
+		// or its instruction cap. The fallthrough is always after this key.
+		let block = &compiled.block;
+		if block
+			.chain_slots
+			.iter()
+			.any(|slot| slot.target_eip == block.end_eip)
+		{
+			starts.insert(block.end_eip);
+		}
+		result.push(compiled);
+	}
+	result
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{compile_blocks, compile_one};
+	use crate::{
+		aot::{PeFingerprint, cfg::discover_program, pe::PeImage},
+		jit::{
+			JitHelpers,
+			compile::{CompileOutcome, Live, compile_for},
+		},
+	};
+	use std::collections::BTreeSet;
+
+	const BASE: u32 = 0x1500_0000;
+	const ENTRY: u32 = BASE + 0x1000;
+
+	fn image(code: &[u8]) -> PeImage {
+		let mut image = vec![0; 0x10000];
+		image[0x1000..0x1000 + code.len()].copy_from_slice(code);
+		PeImage {
+			image_base: BASE,
+			size_of_image: image.len() as u32,
+			entry_point: Some(ENTRY),
+			exec_ranges: vec![(ENTRY, ENTRY + code.len() as u32)],
+			iat_ranges: Vec::new(),
+			exports: Vec::new(),
+			tls_callbacks: Vec::new(),
+			reloc_code_targets: Vec::new(),
+			highlow_relocs: BTreeSet::new(),
+			rdata_code_targets: Vec::new(),
+			fingerprint: PeFingerprint {
+				image_base: BASE,
+				size_of_image: image.len() as u32,
+				time_date_stamp: 0,
+				entry_point_rva: 0x1000,
+				code_hash: 0,
+			},
+			image,
+		}
+	}
+
+	#[test]
+	fn rebased_blocks_match_live_xp_codegen() {
+		const MOVED: u32 = 0x0200_0000;
+		const DELTA: u32 = MOVED.wrapping_sub(BASE);
+		const HELPER: u32 = 0x6010_5818;
+		let mut pe = image(&[
+			0xB8, 0x34, 0xA2, 0, 0x15, // mov eax, literal (same value as next pointer)
+			0xB9, 0x34, 0xA2, 0, 0x15, // mov ecx, offset
+			0xC7, 0x82, 0x34, 0xA2, 0, 0x15, 0x34, 0xA2, 0, 0x15, // mov [edx + disp32], imm32
+			0x9C, 0x5A, // pushfd / pop edx (materialize flags)
+			0xE8, 7, 0, 0, 0, // call helper
+			0xFF, 0x15, 0x88, 0x30, 0, 0x15, // call [iat]
+			0xC3, // ret
+			0xA1, 4, 0, 0xFE, 0x7F, // mov eax, [7FFE0004] (XP shared data)
+			0xC3, // ret
+		]);
+		pe.highlow_relocs = [6, 12, 16, 29].map(|offset| ENTRY + offset).into();
+		let mut blocks = compile_blocks(&pe, &discover_program(&pe, false));
+		assert_eq!(blocks.len(), 4);
+		assert!(!blocks[0].helpers.is_empty());
+		assert!(!blocks[0].block.chain_slots.is_empty());
+
+		// Independently rebase the x86 image as the guest loader does.
+		for &va in &pe.highlow_relocs {
+			let slot = pe.image[(va - BASE) as usize..]
+				.first_chunk_mut::<4>()
+				.unwrap();
+			*slot = u32::from_le_bytes(*slot).wrapping_add(DELTA).to_le_bytes();
+		}
+		pe.image_base = MOVED;
+		for compiled in &mut blocks {
+			let block = &mut compiled.block;
+			for &word in &compiled.rebases {
+				let insn = &mut block.code[usize::from(word)];
+				assert_eq!(*insn >> 26, 15);
+				*insn = (*insn & !0xFFFF)
+					| u32::from((*insn as u16).wrapping_add((DELTA >> 16) as u16));
+			}
+			for &word in &compiled.helpers {
+				block.code[usize::from(word)] |= HELPER >> 16;
+				block.code[usize::from(word) + 1] |= HELPER & 0xFFFF;
+			}
+			let CompileOutcome::Block(live) = compile_for(
+				&pe,
+				block.entry_eip.wrapping_add(DELTA),
+				JitHelpers {
+					materialize_flags_code: HELPER,
+				},
+				&mut Live::<true>,
+			) else {
+				panic!("expected a live block");
+			};
+			assert_eq!(block.end_eip.wrapping_add(DELTA), live.end_eip);
+			assert_eq!(block.code, live.code);
+			assert_eq!(block.faults.len(), live.faults.len());
+			for (a, b) in block.faults.iter().zip(live.faults) {
+				assert_eq!(a.ppc_pc, b.ppc_pc);
+				assert_eq!(a.x86_eip.wrapping_add(DELTA), b.x86_eip);
+			}
+			assert_eq!(block.chain_slots.len(), live.chain_slots.len());
+			for (a, b) in block.chain_slots.iter().zip(live.chain_slots) {
+				assert_eq!(a.insn_offset, b.insn_offset);
+				assert_eq!(a.target_eip.wrapping_add(DELTA), b.target_eip);
+			}
+		}
+	}
+
+	#[test]
+	fn skips_non_code_unsupported_instructions_and_unrecognized_relocations() {
+		let mut pe = image(&[0xB8, 1, 2, 3, 4, 0xC3]);
+		assert!(compile_one(&pe, ENTRY).is_some());
+		pe.iat_ranges.push((ENTRY + 2, ENTRY + 4));
+		assert!(compile_one(&pe, ENTRY).is_none());
+		pe.iat_ranges.clear();
+		pe.highlow_relocs.insert(ENTRY + 2);
+		assert!(compile_one(&pe, ENTRY).is_none());
+		pe.highlow_relocs.clear();
+		pe.exec_ranges[0].1 -= 1;
+		assert!(compile_one(&pe, ENTRY).is_none());
+		assert!(compile_one(&image(&[0xD9, 0xE8]), ENTRY).is_none()); // fld1
+		assert!(compile_one(&image(&[0x66, 0x72, 0x65]), ENTRY).is_none()); // jb rel16
+		assert!(compile_one(&image(&[0xA1, 0, 3, 0xFE, 0x7F]), ENTRY).is_none()); // x86 syscall gate
+	}
+
+	#[test]
+	fn splits_straight_line_code_at_the_jit_limit() {
+		let mut code = vec![0x90; 130];
+		code.push(0xC3);
+		let pe = image(&code);
+		let blocks = compile_blocks(&pe, &discover_program(&pe, false));
+		assert_eq!(
+			blocks.iter().map(|b| b.block.entry_eip).collect::<Vec<_>>(),
+			[ENTRY, ENTRY + 64, ENTRY + 128]
+		);
+	}
+}

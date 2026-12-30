@@ -21,7 +21,7 @@ use wx86cpu::aot::{
 #[derive(Parser)]
 #[command(
 	name = "wx86-aot",
-	about = "Ahead-of-time x86 to NT4 PowerPC compiler for wx86cpu"
+	about = "Ahead-of-time x86 to PowerPC compiler for NT 4.0 Wx86 and PowerXP WOWPPC"
 )]
 struct Cli {
 	/// Input 32-bit x86 PE (.exe or .dll)
@@ -29,13 +29,19 @@ struct Cli {
 	/// Output PowerPC .aot.dll path (defaults to <input>.aot.dll)
 	#[arg(short, long)]
 	output: Option<PathBuf>,
+	/// Precompile chainable PowerPC blocks for PowerXP (default is NT 4.0 Wx86)
+	#[arg(long)]
+	wowppc: bool,
+	/// Generate the original LLVM function sidecar instead of PowerPC blocks
+	#[arg(long, requires = "wowppc")]
+	llvm_functions: bool,
 	/// Keep the generated LLVM IR (.ll) at this path (or directory if sharded)
 	#[arg(long)]
 	emit_ll: Option<PathBuf>,
 	/// Path to LLVM toolchain binaries (clang + lld-link)
 	#[arg(long, env = "LLVM_BIN", default_value = "/opt/llvm-ppc-nt/bin")]
 	llvm_bin: PathBuf,
-	/// Target PowerPC CPU (604, 750, 7400)
+	/// LLVM CPU tuning (604, 750, 7400). WOWPPC blocks use the common PPC32 ISA
 	#[arg(long, default_value = "604")]
 	mcpu: String,
 	/// LLVM optimization level (0, 1, 2, 3)
@@ -93,12 +99,21 @@ fn main() -> Result<()> {
 		fs::read(&cli.input).wrap_err_with(|| format!("failed to read {}", cli.input.display()))?;
 	let pe = PeImage::parse(&raw).map_err(|e| color_eyre::eyre::eyre!(e))?;
 	let prog = discover_program(&pe, cli.skip_seh);
-	let lifted = lift_program_sharded(
-		&prog,
-		pe.fingerprint,
-		TargetMode::Ppc32Nt,
-		cli.shard_size.max(1),
-	);
+	let (mode, subsystem) = if cli.wowppc {
+		(TargetMode::WowPpc, "/subsystem:native,5.01")
+	} else {
+		(TargetMode::Ppc32Nt, "/subsystem:windows,4.00")
+	};
+	let packed = cli.wowppc && !cli.llvm_functions;
+	let lifted = if packed {
+		wx86cpu::aot::blocks::encode::emit(&pe, &prog)
+	} else {
+		lift_program_sharded(&prog, pe.fingerprint, mode, cli.shard_size.max(1))
+	};
+
+	if packed && lifted.entry_count == 0 {
+		bail!("no supported PowerPC blocks for {}", cli.input.display());
+	}
 
 	let out_dll = cli
 		.output
@@ -161,7 +176,7 @@ fn main() -> Result<()> {
 						*first_err.lock().unwrap() = Some(format!("write shard {idx}: {e}"));
 						break;
 					}
-					// Always disable AltiVec on NT4 PPC32: NT4 runs in swizzled
+					// Always disable AltiVec on NT PPC32: NT runs in swizzled
 					// little-endian (MSR[LE]=1), whereas MPC7400 `lvx`/`stvx`
 					// ignore MSR[LE] and LLVM does not emit swizzle `vperm`s.
 					let status = Command::new(clang_ref)
@@ -219,7 +234,7 @@ fn main() -> Result<()> {
 		.arg("/noentry")
 		.arg("/noimplib")
 		.arg("/nodefaultlib")
-		.arg("/subsystem:windows,4.00")
+		.arg(subsystem)
 		.arg(format!("/base:0x{pref_base:08x}"))
 		.arg(format!("/out:{}", out_dll.display()))
 		.arg(format!("@{}", rsp_path.display()))
@@ -231,10 +246,15 @@ fn main() -> Result<()> {
 		bail!("lld-link failed with {link_status}");
 	}
 
+	let backend = if packed {
+		"WOWPPC blocks"
+	} else {
+		"LLVM functions"
+	};
 	let dll_bytes = fs::metadata(&out_dll).map(|m| m.len()).unwrap_or(0);
 	println!(
-		"wx86-aot: {} -> {} ({} bytes, base=0x{:08x}, {} funcs, {} entries, {} shards, skipped {} \
-		 seh / {} empty, hash={:016x})",
+		"wx86-aot: {} -> {} ({backend}, {} bytes, base=0x{:08x}, {} funcs, {} entries, {} shards, \
+		 skipped {} seh / {} empty, hash={:016x})",
 		cli.input.display(),
 		out_dll.display(),
 		dll_bytes,

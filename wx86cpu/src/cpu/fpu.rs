@@ -553,6 +553,46 @@ fn write_tbyte<M: Memory>(mem: &mut M, addr: u32, bits: u128) {
 	mem.write_bytes(addr, &bytes[..10]);
 }
 
+// Block helper ABI. Memory operations are emitted at their original fault
+// sites, so the helper only touches the CPU. Pinned GPRs remain live.
+pub(crate) const FLD32: u32 = 0;
+pub(crate) const FCOMP32: u32 = 1;
+pub(crate) const FNSTSW_AX: u32 = 2;
+
+#[cfg(any(
+	test,
+	all(feature = "wowppc", target_arch = "powerpc", target_os = "windows")
+))]
+pub(crate) extern "C" fn block_x87(
+	cpu: &mut CpuState,
+	op: u32,
+	addr: u32,
+	bits: u32,
+	ip: u32,
+) -> u32 {
+	cpu.tsc = cpu.tsc.wrapping_add(1);
+	if op == FNSTSW_AX {
+		return u32::from(cpu.fpu.status_word());
+	}
+	let (bits, status) = f32_to_x87_bits(bits);
+	cpu.fpu.record_status(status);
+	if op == FLD32 {
+		cpu.fpu.push_bits(bits);
+	} else {
+		if cpu.fpu.check_non_empty(0) {
+			cpu.set_cmp_cc(cpu.fpu.st(0), X87DoubleExtended::from_bits(bits), false);
+		} else {
+			cpu.fpu.set_cc(true, true, false, true);
+		}
+		cpu.fpu.pop();
+	}
+	cpu.fpu.fip = ip;
+	cpu.fpu.fcs = cpu.cs;
+	cpu.fpu.fdp = addr;
+	cpu.fpu.fds = cpu.ds;
+	0
+}
+
 impl CpuState {
 	pub(crate) fn exec_x87<M: Memory>(&mut self, instr: &Instruction, mem: &mut M) -> bool {
 		let m = instr.mnemonic();

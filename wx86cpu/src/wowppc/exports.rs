@@ -2,6 +2,7 @@
 
 extern crate alloc;
 use crate::{
+	aot::{AOT_EXIT_BOP, AOT_EXIT_INTERPRET, AotRegistry},
 	cpu::{
 		BopHost, CpuState, Memory, REG_EAX, REG_ECX, REG_EDX, REG_ESP, SEG_CS_DEFAULT,
 		SEG_DS_DEFAULT, SEG_FS_DEFAULT, StepOutcome, flags::TF,
@@ -19,24 +20,24 @@ use crate::{
 		FloatingSaveArea,
 	},
 	wowppc::{
-		CURRENT_PROCESS, ExceptionRecord, FILE_EXECUTE, FILE_READ_DATA, FILE_SHARE_DELETE,
-		FILE_SHARE_READ, FILE_SYNCHRONOUS_IO_NONALERT, GCL_WNDPROC, GWL_WNDPROC, IoStatusBlock,
-		MEM_COMMIT, MEM_RESERVE, OBJ_CASE_INSENSITIVE, ObjectAttributes, PAGE_EXECUTE_READWRITE,
-		PAGE_GUARD, PAGE_READWRITE, PEB_FAST_PEB_LOCK_OFFSET, PEB_FAST_PEB_LOCK_ROUTINE_OFFSET,
-		PEB_FAST_PEB_UNLOCK_ROUTINE_OFFSET, PEB_IMAGE_BASE_OFFSET,
-		PEB_KERNEL_CALLBACK_TABLE_OFFSET, PEB_LDR_OFFSET, PEB_LOADER_LOCK_OFFSET,
-		PEB_NUMBER_OF_HEAPS_OFFSET, PEB_PROCESS_HEAP_OFFSET, PEB_TLS_BITMAP_BITS_OFFSET,
-		PEB_TLS_BITMAP_OFFSET, PEB_TLS_EXPANSION_BITMAP_OFFSET, PENDING_THREAD_MAGIC,
-		PPC_CTX_GPR3_OFFSET, PPC_CTX_GPR4_OFFSET, PPC_CTX_GPR5_OFFSET, PendingThread, SEC_IMAGE,
-		SECTION_ALL_ACCESS, STATUS_ACCESS_VIOLATION, STATUS_BREAKPOINT, STATUS_ILLEGAL_INSTRUCTION,
+		CURRENT_PROCESS, ExceptionRecord, GCL_WNDPROC, GWL_WNDPROC, MEM_COMMIT, MEM_RESERVE,
+		PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_READWRITE, PEB_FAST_PEB_LOCK_OFFSET,
+		PEB_FAST_PEB_LOCK_ROUTINE_OFFSET, PEB_FAST_PEB_UNLOCK_ROUTINE_OFFSET,
+		PEB_IMAGE_BASE_OFFSET, PEB_KERNEL_CALLBACK_TABLE_OFFSET, PEB_LDR_OFFSET,
+		PEB_LOADER_LOCK_OFFSET, PEB_NUMBER_OF_HEAPS_OFFSET, PEB_PROCESS_HEAP_OFFSET,
+		PEB_TLS_BITMAP_BITS_OFFSET, PEB_TLS_BITMAP_OFFSET, PEB_TLS_EXPANSION_BITMAP_OFFSET,
+		PENDING_THREAD_MAGIC, PPC_CTX_GPR3_OFFSET, PPC_CTX_GPR4_OFFSET, PPC_CTX_GPR5_OFFSET,
+		PendingThread, STATUS_ACCESS_VIOLATION, STATUS_BREAKPOINT, STATUS_ILLEGAL_INSTRUCTION,
 		STATUS_INTEGER_DIVIDE_BY_ZERO, STATUS_INTEGER_OVERFLOW, STATUS_SINGLE_STEP,
-		STATUS_UNSUCCESSFUL, SYNCHRONIZE, TEB_DEALLOCATION_STACK_OFFSET, TEB_PEB_OFFSET,
-		TEB_STACK_BASE_OFFSET, TEB_STACK_LIMIT_OFFSET, TEB_VDM_OFFSET, USER_PFN_COUNT,
-		UnicodeString, UserPfnTable, VIEW_SHARE, X86Context,
+		STATUS_UNSUCCESSFUL, TEB_DEALLOCATION_STACK_OFFSET, TEB_PEB_OFFSET, TEB_STACK_BASE_OFFSET,
+		TEB_STACK_LIMIT_OFFSET, TEB_VDM_OFFSET, USER_PFN_COUNT, UserPfnTable, VIEW_SHARE,
+		X86Context,
+		dispatch::{IN_AOT, IN_JIT, run_aot, step_gate},
+		image,
 		nt::{
-			DbgPrint, NtAllocateVirtualMemory, NtCallbackReturn, NtClose, NtCreateSection,
-			NtDelayExecution, NtMapViewOfSection, NtOpenFile, NtTerminateProcess, NtYieldExecution,
-			init_private_heap, log_ascii, log_hex, nt_current_teb,
+			DbgPrint, NtAllocateVirtualMemory, NtCallbackReturn, NtDelayExecution,
+			NtTerminateProcess, NtUnmapViewOfSection, NtYieldExecution, init_private_heap,
+			log_ascii, log_hex, nt_current_teb,
 		},
 		syscall::{SyscallAction, cpu_to_x86_context, dispatch_int2e},
 	},
@@ -65,6 +66,10 @@ static X86_APC_RET_TRAMPOLINE: AtomicU32 = AtomicU32::new(0);
 
 static JIT_LOCK: MrswLock = MrswLock::new();
 static mut JIT_CACHE: Option<JitCache> = None;
+static mut AOT_REGISTRY: Option<AotRegistry> = None;
+// Includes invalidations that race an in-flight first probe or compilation,
+// even when neither cache contained any translations to discard yet.
+static INVALIDATIONS: AtomicU32 = AtomicU32::new(0);
 
 // 22 apfnClientA + 22 apfnClientW + 9 apfnClientWorker entries from win32k gpsi
 // mapped to retail x86 user32.dll's corresponding client arrays.
@@ -207,7 +212,7 @@ unsafe fn capture_user32_pfns(gpsi: u32, hint_va: u32) {
 		] {
 			if let Some(va) = lookup_pe32_export(found_base, name) {
 				slot.store(va, Ordering::Release);
-				flush_jit_range(va, 16);
+				flush_translations(va, 16);
 			}
 		}
 	}
@@ -517,14 +522,88 @@ unsafe fn lock_write_nt() {
 	});
 }
 
-pub unsafe fn flush_jit_range(base: u32, len: u32) {
-	unsafe {
-		let Some(cache) = (*core::ptr::addr_of_mut!(JIT_CACHE)).as_mut() else {
-			return;
-		};
+pub unsafe fn flush_translations(base: u32, len: u32) {
+	let freed = unsafe {
 		lock_write_nt();
-		cache.flush_range(base, len);
+		INVALIDATIONS.fetch_add(1, Ordering::Relaxed);
+		if let Some(cache) = (*core::ptr::addr_of_mut!(JIT_CACHE)).as_mut() {
+			cache.flush_range(base, len);
+		}
+		let freed = (*core::ptr::addr_of_mut!(AOT_REGISTRY))
+			.as_mut()
+			.map(|registry| registry.invalidate_range(base, len));
 		JIT_LOCK.unlock_write();
+		freed
+	};
+	if let Some(views) = freed {
+		for base in views {
+			unsafe { NtUnmapViewOfSection(CURRENT_PROCESS, base) };
+		}
+	}
+}
+
+/// Probe without holding the translation lock across I/O or guest memory
+/// accesses. A racing flush requires a fresh lookup, even on a negative hit.
+unsafe fn probe_aot(eip: u32, epoch: u32) -> bool {
+	let Some(mut probe) = image::probe(eip) else {
+		return false;
+	};
+	unsafe { lock_write_nt() };
+	let mut retry = epoch != INVALIDATIONS.load(Ordering::Relaxed);
+	let mut registered = false;
+	if !retry && let Some(registry) = unsafe { (*core::ptr::addr_of_mut!(AOT_REGISTRY)).as_mut() } {
+		retry = registry.is_eip_probed(eip);
+		if !retry {
+			registry.mark_probed_range(probe.range.start, probe.range.end);
+			if let Some(sidecar) = &mut probe.sidecar {
+				registered = registry.register_image(
+					sidecar.image.base,
+					probe.range.start,
+					&sidecar.header,
+					sidecar.blocks.take(),
+				);
+			}
+		}
+	}
+	JIT_LOCK.unlock_write();
+	// Drop duplicate and rejected views outside the lock. The registry owns
+	// successful mappings until flush_translations removes them.
+	if registered && let Some(sidecar) = probe.sidecar {
+		let _base = sidecar.image.into_raw();
+		#[cfg(feature = "profile")]
+		log_hex("[wowppc] AOT guest/native/entries", &[
+			probe.range.start,
+			_base as u32,
+			sidecar.header.entry_count,
+		]);
+	}
+	retry || registered
+}
+
+extern "C" fn aot_read_shared(addr: u32, bytes: u32) -> u64 {
+	match bytes {
+		1 => u64::from(NativeMemory.read_u8(addr)),
+		2 => u64::from(NativeMemory.read_u16(addr)),
+		4 => u64::from(NativeMemory.read_u32(addr)),
+		8 => NativeMemory.read_u64(addr),
+		_ => 0,
+	}
+}
+
+/// Only FLD/FCOMP m32 and FNSTSW AX have packed x87 code. Do not take
+/// the writer lock and inflate a chunk for every other interpreter exit.
+fn interpreter_only(mem: &NativeMemory, eip: u32, packed: bool) -> bool {
+	match mem.read_u8(eip) {
+		op @ (0xD8 | 0xD9 | 0xDF) if packed => {
+			let modrm = mem.read_u8(eip.wrapping_add(1));
+			match op {
+				0xD8 => modrm >= 0xC0 || modrm & 0x38 != 0x18,
+				0xD9 => modrm >= 0xC0 || modrm & 0x38 != 0,
+				_ => modrm != 0xE0,
+			}
+		}
+		0x9B | 0xD8..=0xDF => true,
+		_ => false,
 	}
 }
 
@@ -798,7 +877,7 @@ struct SimRunArgs {
 	host: *mut WowPpcHost,
 }
 
-/// Core Tier 1 JIT + Tier 0 interpreter loop, executed inside
+/// Core AOT, JIT and interpreter loop, executed inside
 /// `wowppc_call_guarded`.
 unsafe extern "C" fn sim_loop_body(raw_arg: *mut c_void) {
 	let args = unsafe { &*(raw_arg as *const SimRunArgs) };
@@ -808,8 +887,16 @@ unsafe extern "C" fn sim_loop_body(raw_arg: *mut c_void) {
 	let helpers = JitHelpers {
 		materialize_flags_code: materialize_flags_code_addr(),
 	};
+	let block_helpers = crate::aot::blocks::BlockHelpers {
+		materialize_flags: helpers.materialize_flags_code,
+		x87: unsafe { *(crate::cpu::fpu::block_x87 as *const () as *const u32) },
+	};
 
+	// Delay patching a direct JIT exit until the normal dispatcher has
+	// handled hooks, sidecar discovery and the AOT lookup for its target.
+	let mut pending_chain = None;
 	loop {
+		let chain = pending_chain.take();
 		if unsafe { (*host_ptr).stop } {
 			return;
 		}
@@ -847,155 +934,142 @@ unsafe extern "C" fn sim_loop_body(raw_arg: *mut c_void) {
 				t.force_interpret_one = false;
 				f
 			};
-		let cache_opt = unsafe { (*core::ptr::addr_of_mut!(JIT_CACHE)).as_mut() };
-		if force_t0 || cache_opt.is_none() {
-			let outcome = unsafe { (*thread_ptr).cpu.step(&mut mem, &mut *host_ptr) };
-			if outcome == StepOutcome::Unsimulate {
-				unsafe {
-					(*host_ptr).stop = true;
-				}
+		let cpu = unsafe { &mut (*thread_ptr).cpu };
+		if force_t0 {
+			if cpu.step(&mut mem, unsafe { &mut *host_ptr }) == StepOutcome::Unsimulate {
+				unsafe { (*host_ptr).stop = true };
 				return;
 			}
 			continue;
 		}
-		let cache = cache_opt.unwrap();
 
-		unsafe {
-			lock_read_nt();
-		}
-		let cur_gen = cache.generation();
-		let ppc_entry = cache.lookup(eip);
-		if let Some(entry) = ppc_entry {
-			unsafe {
-				(*thread_ptr).cpu.jit_in_code.store(1, Ordering::Release);
-			}
-			let exit = unsafe {
-				jit_enter_ppc(
-					entry,
-					&mut (*thread_ptr).cpu,
-					cache.dispatch_table_ptr(),
-					BLOCK_BUDGET,
-				)
-			};
-			unsafe {
-				(*thread_ptr).cpu.jit_in_code.store(0, Ordering::Release);
-			}
-			JIT_LOCK.unlock_read();
-
-			match exit.reason {
-				EXIT_UNSIMULATE => {
-					unsafe {
-						(*host_ptr).stop = true;
-					}
-					return;
-				}
-				EXIT_BOP => unsafe {
-					(*host_ptr).dispatch_bop(&mut (*thread_ptr).cpu, exit.payload);
-				},
-				EXIT_INTERPRET => {
-					let outcome =
-						unsafe { (*thread_ptr).cpu.step_fallback(&mut mem, &mut *host_ptr) };
-					if outcome == StepOutcome::Unsimulate {
-						unsafe {
-							(*host_ptr).stop = true;
-						}
-						return;
-					}
-				}
-				EXIT_CHAIN => {
-					let slot_idx = exit.payload as usize;
-					let target_eip = exit.next_eip;
-					if translate_ppc_user_pfn(target_eip).is_some()
-						|| get_long_wndproc_index(target_eip).is_some()
-					{
-						continue;
-					}
-					let existing = {
-						unsafe {
-							lock_read_nt();
-						}
-						let hit = cache.lookup(target_eip);
-						JIT_LOCK.unlock_read();
-						hit
-					};
-					let target_ppc = match existing {
-						Some(ppc) => Some(ppc),
-						None => match compile_block(&mem, target_eip, helpers) {
-							CompileOutcome::Block(buf) => {
-								unsafe {
-									lock_write_nt();
-								}
-								let installed = cache.install_block(buf, flush_icache_range);
-								JIT_LOCK.unlock_write();
-								installed
-							}
-							CompileOutcome::InterpretOne => None,
-						},
-					};
-					if let Some(ppc) = target_ppc {
-						unsafe {
-							lock_write_nt();
-						}
-						cache.patch_chain_slot(
-							cur_gen,
-							slot_idx,
-							target_eip,
-							ppc,
-							flush_icache_range,
-						);
-						JIT_LOCK.unlock_write();
-					} else {
-						let outcome =
-							unsafe { (*thread_ptr).cpu.step_fallback(&mut mem, &mut *host_ptr) };
-						if outcome == StepOutcome::Unsimulate {
-							unsafe {
-								(*host_ptr).stop = true;
-							}
-							return;
-						}
-					}
-				}
-				_ => {}
-			}
+		if step_gate(cpu, &mem, unsafe { &mut *host_ptr }) {
 			continue;
 		}
-		JIT_LOCK.unlock_read();
 
-		// Compile outside the lock so an invalid EIP fetch fault cannot leak
-		// the writer lock.
-		match compile_block(&mem, eip, helpers) {
-			CompileOutcome::Block(buf) => {
-				unsafe {
-					lock_write_nt();
-				}
-				let installed = cache.install_block(buf, flush_icache_range);
-				JIT_LOCK.unlock_write();
-				if installed.is_none() {
-					let outcome =
-						unsafe { (*thread_ptr).cpu.step_fallback(&mut mem, &mut *host_ptr) };
-					if outcome == StepOutcome::Unsimulate {
-						unsafe {
-							(*host_ptr).stop = true;
+		unsafe { lock_read_nt() };
+		let registry = unsafe { (*core::ptr::addr_of!(AOT_REGISTRY)).as_ref() };
+		let aot_exit = registry.and_then(|r| unsafe {
+			run_aot(r, cpu, aot_read_shared, |ip| {
+				translate_ppc_user_pfn(ip).is_some() || get_long_wndproc_index(ip).is_some()
+			})
+		});
+		if let Some(reason) = aot_exit {
+			JIT_LOCK.unlock_read();
+			// The lifter leaves EIP on the BOP or unsupported instruction.
+			// Let the interpreter advance it and issue any callbacks unlocked.
+			if !matches!(reason, AOT_EXIT_BOP | AOT_EXIT_INTERPRET) {
+				continue;
+			}
+		} else {
+			let cache = unsafe { (*core::ptr::addr_of!(JIT_CACHE)).as_ref() };
+			if let Some(cache) = cache
+				&& let Some(entry) = cache.lookup(eip)
+			{
+				let generation = cache.generation();
+				if let Some((expected, slot, target)) = chain
+					&& target == eip
+					&& expected == generation
+				{
+					JIT_LOCK.unlock_read();
+					unsafe {
+						lock_write_nt();
+						if let Some(cache) = (*core::ptr::addr_of_mut!(JIT_CACHE)).as_mut() {
+							cache.patch_chain_slot(expected, slot, eip, entry, flush_icache_range);
 						}
+					}
+					JIT_LOCK.unlock_write();
+					continue;
+				}
+
+				cpu.jit_in_code.store(IN_JIT, Ordering::Release);
+				let exit =
+					unsafe { jit_enter_ppc(entry, cpu, cache.dispatch_table_ptr(), BLOCK_BUDGET) };
+				cpu.jit_in_code.store(0, Ordering::Release);
+				JIT_LOCK.unlock_read();
+				match exit.reason {
+					EXIT_UNSIMULATE => {
+						unsafe { (*host_ptr).stop = true };
 						return;
 					}
-				}
-			}
-			CompileOutcome::InterpretOne => {
-				let outcome = unsafe { (*thread_ptr).cpu.step_fallback(&mut mem, &mut *host_ptr) };
-				if outcome == StepOutcome::Unsimulate {
-					unsafe {
-						(*host_ptr).stop = true;
+					EXIT_BOP => {
+						unsafe { (*host_ptr).dispatch_bop(cpu, exit.payload) };
+						continue;
 					}
-					return;
+					EXIT_CHAIN => {
+						pending_chain = Some((generation, exit.payload as usize, exit.next_eip));
+						continue;
+					}
+					EXIT_INTERPRET => {}
+					_ => continue,
+				}
+			} else {
+				let epoch = INVALIDATIONS.load(Ordering::Relaxed);
+				let have_jit = cache.is_some();
+				let packed = registry.is_some_and(|r| r.has_blocks(eip));
+				let probe = eip & 0xFFFF_F000 != 0x7FFE_0000
+					&& registry.is_some_and(|r| !r.is_eip_probed(eip));
+				JIT_LOCK.unlock_read();
+				if probe && unsafe { probe_aot(eip, epoch) } {
+					continue;
+				}
+
+				// Fetch guest bytes outside the lock: an invalid EIP can fault.
+				// Skip the cold lookup for opcodes without a native block.
+				let block = if !have_jit || interpreter_only(&mem, eip, packed) {
+					CompileOutcome::InterpretOne
+				} else if packed {
+					unsafe { lock_write_nt() };
+					let block = unsafe {
+						(*core::ptr::addr_of_mut!(AOT_REGISTRY))
+							.as_mut()
+							.and_then(|registry| registry.block(eip, block_helpers))
+					};
+					JIT_LOCK.unlock_write();
+					#[cfg(feature = "profile")]
+					if block.is_some() {
+						static HITS: AtomicU32 = AtomicU32::new(0);
+						let n = HITS.fetch_add(1, Ordering::Relaxed) + 1;
+						if n.is_power_of_two() {
+							log_hex("[wowppc] AOT blocks/eip", &[n, eip]);
+						}
+					}
+					block.map_or_else(|| compile_block(&mem, eip, helpers), CompileOutcome::Block)
+				} else {
+					compile_block(&mem, eip, helpers)
+				};
+				if let CompileOutcome::Block(buf) = block {
+					unsafe { lock_write_nt() };
+					let stale = epoch != INVALIDATIONS.load(Ordering::Relaxed);
+					let mut installed = false;
+					if !stale
+						&& let Some(cache) =
+							unsafe { (*core::ptr::addr_of_mut!(JIT_CACHE)).as_mut() }
+						&& let Some(ppc) = cache.install_block(buf, flush_icache_range)
+					{
+						installed = true;
+						if let Some((expected, slot, target)) = chain
+							&& target == eip
+						{
+							cache.patch_chain_slot(expected, slot, eip, ppc, flush_icache_range);
+						}
+					}
+					JIT_LOCK.unlock_write();
+					if stale || installed {
+						continue;
+					}
 				}
 			}
+		}
+		if cpu.step_fallback(&mut mem, unsafe { &mut *host_ptr }) == StepOutcome::Unsimulate {
+			unsafe { (*host_ptr).stop = true };
+			return;
 		}
 	}
 }
 
 /// Runs `sim_loop_body` under a `PpcRecoveryFrame` so hardware faults inside
-/// Tier 0 or Tier 1 JIT unwind cleanly into `WowPpcPrepareForException` and
+/// any execution tier unwind into `WowPpcPrepareForException` and
 /// resume right here.
 unsafe fn run_sim_loop_guarded(thread: *mut WowPpcThread, host: &mut WowPpcHost) {
 	let mut rec = PpcRecoveryFrame::zeroed();
@@ -1055,79 +1129,8 @@ unsafe fn lookup_pe32_export(base: u32, wanted: &[u8]) -> Option<u32> {
 }
 
 unsafe fn map_x86_ntdll() -> Result<u32, i32> {
-	let mut us = UnicodeString {
-		length: (NTDLL_X86_PATH.len() * 2) as u16,
-		maximum_length: (NTDLL_X86_PATH.len() * 2) as u16,
-		buffer: NTDLL_X86_PATH.as_ptr() as *mut u16,
-	};
-	let mut oa = ObjectAttributes {
-		length: core::mem::size_of::<ObjectAttributes>() as u32,
-		root_directory: null_mut(),
-		object_name: &mut us,
-		attributes: OBJ_CASE_INSENSITIVE,
-		security_descriptor: null_mut(),
-		security_quality_of_service: null_mut(),
-	};
-	let mut iosb = IoStatusBlock {
-		status: 0,
-		information: 0,
-	};
-	let mut file_h: *mut c_void = null_mut();
-	let st = unsafe {
-		NtOpenFile(
-			&mut file_h,
-			FILE_READ_DATA | FILE_EXECUTE | SYNCHRONIZE,
-			&mut oa,
-			&mut iosb,
-			FILE_SHARE_READ | FILE_SHARE_DELETE,
-			FILE_SYNCHRONOUS_IO_NONALERT,
-		)
-	};
-	if st < 0 {
-		return Err(st);
-	}
-
-	let mut sec_h: *mut c_void = null_mut();
-	let st = unsafe {
-		NtCreateSection(
-			&mut sec_h,
-			SECTION_ALL_ACCESS,
-			null_mut(),
-			null_mut(),
-			0x20, // PAGE_EXECUTE_READ
-			SEC_IMAGE,
-			file_h,
-		)
-	};
-	unsafe {
-		let _ = NtClose(file_h);
-	}
-	if st < 0 {
-		return Err(st);
-	}
-
-	let mut base: *mut c_void = null_mut();
-	let mut view_size: usize = 0;
-	let st = unsafe {
-		NtMapViewOfSection(
-			sec_h,
-			CURRENT_PROCESS,
-			&mut base,
-			0,
-			0,
-			null_mut(),
-			&mut view_size,
-			VIEW_SHARE,
-			0,
-			0x20,
-		)
-	};
-	unsafe {
-		let _ = NtClose(sec_h);
-	}
-	if st < 0 {
-		return Err(st);
-	}
+	let image = image::MappedImage::open(NTDLL_X86_PATH, VIEW_SHARE)?;
+	let base = image.base;
 	// The kernel reports machine mismatch even for a displaced x86 image.
 	// LdrInitializeThunk needs absolute addresses before relocation.
 	let pe = base as u32 + unsafe { read_unaligned(base.byte_add(0x3C).cast::<u32>()) };
@@ -1136,7 +1139,7 @@ unsafe fn map_x86_ntdll() -> Result<u32, i32> {
 		const STATUS_CONFLICTING_ADDRESSES: i32 = 0xC000_0018u32 as i32;
 		return Err(STATUS_CONFLICTING_ADDRESSES);
 	}
-	Ok(base as u32)
+	Ok(image.into_raw() as u32)
 }
 
 unsafe fn alloc_x86_stack() -> Result<(u32, u32, u32), i32> {
@@ -1394,6 +1397,7 @@ pub unsafe extern "C" fn WowPpcLdrpInitialize(ppc_ctx: *mut u8) -> ! {
 		// ProcessHeap.
 		unsafe {
 			init_private_heap();
+			*core::ptr::addr_of_mut!(AOT_REGISTRY) = Some(AotRegistry::new());
 			init_jit_cache();
 		}
 
@@ -1542,8 +1546,12 @@ pub unsafe extern "C" fn WowPpcPrepareForException(
 	let ppc_ctx = unsafe { &mut *context_record.cast::<ContextPpc>() };
 	let rec = unsafe { &*thread.recovery };
 
-	let was_in_jit = thread.cpu.jit_in_code.swap(0, Ordering::AcqRel) != 0;
-	if was_in_jit {
+	let tier = thread.cpu.jit_in_code.swap(0, Ordering::AcqRel);
+	if tier == IN_AOT {
+		// LLVM keeps guest values in locals until the next sync point.
+		// Retrying that interval could duplicate stores already performed.
+		JIT_LOCK.unlock_read();
+	} else if tier == IN_JIT {
 		let rolled_back = unsafe {
 			(*core::ptr::addr_of!(JIT_CACHE))
 				.as_ref()

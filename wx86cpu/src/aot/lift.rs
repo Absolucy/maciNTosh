@@ -3,14 +3,14 @@
 use crate::{
 	aot::{
 		AOT_EXIT_BOP, AOT_EXIT_BUDGET, AOT_EXIT_INTERPRET, AOT_EXIT_RETURN, AOT_FLAG_RELOCATABLE,
-		AOT_LOOP_BUDGET, AOT_MAGIC, AOT_OFF_EFLAGS, AOT_OFF_EIP, AOT_OFF_FS_BASE, AOT_OFF_MXCSR,
-		AOT_OFF_REGS, AOT_OFF_XMM, AOT_VERSION, PeFingerprint,
+		AOT_FLAG_WOWPPC, AOT_LOOP_BUDGET, AOT_MAGIC, AOT_OFF_EFLAGS, AOT_OFF_EIP, AOT_OFF_FS_BASE,
+		AOT_OFF_MXCSR, AOT_OFF_REGS, AOT_OFF_XMM, AOT_VERSION, PeFingerprint,
 		cfg::{CfgBlock, CfgFunction, CfgStep, DiscoveredProgram},
 	},
 	cpu::{
 		REG_EAX, REG_EBP, REG_EBX, REG_ECX, REG_EDI, REG_EDX, REG_ESI, REG_ESP,
 		alu::Width,
-		flags::{AF, CF, DF, OF, PF, RESERVED1, SF, USER_WRITABLE_MASK, ZF},
+		flags::{AF, CF, DF, OF, PF, RESERVED1, SF, TF, USER_WRITABLE_MASK, ZF},
 	},
 	nt4::BOP_UNSIMULATE,
 };
@@ -28,6 +28,9 @@ const AOT_INTERNAL_MISS: u32 = 4;
 pub enum TargetMode {
 	/// 32-bit NT 4.0 PowerPC DLL (`inttoptr i32`, `dllexport @Wx86AotHeader`).
 	Ppc32Nt,
+	/// PowerXP PowerPC DLL. The runtime supplies a KUSER_SHARED_DATA reader
+	/// in `%mem` for the guest page at 0x7FFE0000.
+	WowPpc,
 	/// 64-bit host shared library for `cargo nextest` lockstep tests
 	/// (`gep i8, ptr %mem, zext i32`).
 	Host64Test,
@@ -109,7 +112,7 @@ pub fn lift_program_sharded(
 				func,
 				&known_funcs,
 				&prog.highlow_relocs,
-				relocatable,
+				mode,
 				false,
 			);
 			fe.emit_function();
@@ -185,7 +188,7 @@ pub fn lift_program_sharded(
 				func,
 				&known_funcs,
 				&prog.highlow_relocs,
-				relocatable,
+				mode,
 				true,
 			);
 			fe.emit_function();
@@ -255,7 +258,7 @@ fn emit_header_and_dispatch(
 	writeln!(ir, "]").unwrap();
 
 	let export_attr = match mode {
-		TargetMode::Ppc32Nt => "dllexport constant",
+		TargetMode::Ppc32Nt | TargetMode::WowPpc => "dllexport constant",
 		TargetMode::Host64Test => "constant",
 	};
 	let entries_ptr = if count == 0 {
@@ -263,7 +266,10 @@ fn emit_header_and_dispatch(
 	} else {
 		"@wx86_aot_entries"
 	};
-	let hdr_flags = if relocatable { AOT_FLAG_RELOCATABLE } else { 0 };
+	let mut hdr_flags = if relocatable { AOT_FLAG_RELOCATABLE } else { 0 };
+	if mode == TargetMode::WowPpc {
+		hdr_flags |= AOT_FLAG_WOWPPC;
+	}
 	writeln!(
 		ir,
 		"@Wx86AotHeader = {export_attr} %AotHeader {{ i32 {magic}, i32 {ver}, i32 {base}, i32 \
@@ -347,7 +353,14 @@ fn emit_header_and_dispatch(
 		fp.image_base
 	)
 	.unwrap();
-	writeln!(ir, "  br label %loop").unwrap();
+	// An import or external callback cannot possibly be in this RVA table.
+	writeln!(
+		ir,
+		"  %local = icmp ult i32 %target_rva, {}",
+		fp.size_of_image
+	)
+	.unwrap();
+	writeln!(ir, "  br i1 %local, label %loop, label %miss").unwrap();
 	writeln!(ir, "loop:").unwrap();
 	writeln!(
 		ir,
@@ -409,8 +422,52 @@ fn emit_header_and_dispatch(
 	writeln!(ir).unwrap();
 }
 
+fn emit_load_start(ir: &mut String, mode: TargetMode, bits: u32) {
+	writeln!(
+		ir,
+		"define internal i{bits} @g_ld{bits}(ptr %mem, i32 %addr) alwaysinline {{"
+	)
+	.unwrap();
+	if mode != TargetMode::WowPpc {
+		return;
+	}
+
+	// XP's x86 DLLs also pass pointers into this page through registers.
+	// Route reads before splitting unaligned accesses, so WOWPPC can supply
+	// the guest machine type and syscall gate over the live PPC data.
+	writeln!(ir, "  %page = and i32 %addr, -4096").unwrap();
+	writeln!(ir, "  %shared = icmp eq i32 %page, {}", 0x7FFE_0000u32).unwrap();
+	writeln!(ir, "  br i1 %shared, label %kuser, label %normal").unwrap();
+	writeln!(ir, "kuser:").unwrap();
+	writeln!(
+		ir,
+		"  %data = call i64 @g_shared(ptr %mem, i32 %addr, i32 {})",
+		bits / 8
+	)
+	.unwrap();
+	if bits == 64 {
+		writeln!(ir, "  ret i64 %data").unwrap();
+	} else {
+		writeln!(ir, "  %low = trunc i64 %data to i{bits}").unwrap();
+		writeln!(ir, "  ret i{bits} %low").unwrap();
+	}
+	writeln!(ir, "normal:").unwrap();
+}
+
 fn emit_guest_mem_helpers(ir: &mut String, mode: TargetMode) {
-	// Guest pointer materialization: `inttoptr` on 32-bit NT4 PPC, `gep` on
+	if mode == TargetMode::WowPpc {
+		// Keep the indirect PowerPC function descriptor call out of line.
+		writeln!(
+			ir,
+			"define internal i64 @g_shared(ptr %mem, i32 %addr, i32 %bytes) noinline cold {{"
+		)
+		.unwrap();
+		writeln!(ir, "  %v = call i64 %mem(i32 %addr, i32 %bytes)").unwrap();
+		writeln!(ir, "  ret i64 %v").unwrap();
+		writeln!(ir, "}}").unwrap();
+	}
+
+	// Guest pointer materialization: `inttoptr` on 32-bit NT PPC, `gep` on
 	// 64-bit Linux test host.
 	writeln!(
 		ir,
@@ -418,7 +475,7 @@ fn emit_guest_mem_helpers(ir: &mut String, mode: TargetMode) {
 	)
 	.unwrap();
 	match mode {
-		TargetMode::Ppc32Nt => {
+		TargetMode::Ppc32Nt | TargetMode::WowPpc => {
 			writeln!(ir, "  %p = inttoptr i32 %addr to ptr").unwrap();
 			writeln!(ir, "  ret ptr %p").unwrap();
 		}
@@ -433,15 +490,9 @@ fn emit_guest_mem_helpers(ir: &mut String, mode: TargetMode) {
 	// Guest reads and writes are observable even when their values are dead.
 	// In particular, MSVC _chkstk uses TEST for its guard-page faults and
 	// overwrites the flags immediately. Keep CpuState and locals optimizable.
-	// Aligned fast-path + out-of-line `noinline cold` unaligned byte fallback
-	// so every aligned x86 load/store stays 3 PPC instructions (fitting much
-	// better in G3/G4 L1 icache and keeping large DLLs well under +/-32 MiB)
-	// while unaligned accesses still never trap to NT4's `KiEmulateReference`.
-	writeln!(
-		ir,
-		"define internal i8 @g_ld8(ptr %mem, i32 %addr) alwaysinline {{"
-	)
-	.unwrap();
+	// Keep the unaligned byte fallback out of line so the common aligned
+	// path stays small on G3/G4. Byte accesses avoid KiEmulateReference traps.
+	emit_load_start(ir, mode, 8);
 	writeln!(ir, "  %p = call ptr @g_ptr(ptr %mem, i32 %addr)").unwrap();
 	writeln!(ir, "  %v = load volatile i8, ptr %p, align 1").unwrap();
 	writeln!(ir, "  ret i8 %v").unwrap();
@@ -467,11 +518,7 @@ fn emit_guest_mem_helpers(ir: &mut String, mode: TargetMode) {
 	writeln!(ir, "  ret i16 %vs").unwrap();
 	writeln!(ir, "}}").unwrap();
 
-	writeln!(
-		ir,
-		"define internal i16 @g_ld16(ptr %mem, i32 %addr) alwaysinline {{"
-	)
-	.unwrap();
+	emit_load_start(ir, mode, 16);
 	writeln!(ir, "  %m = and i32 %addr, 1").unwrap();
 	writeln!(ir, "  %al = icmp eq i32 %m, 0").unwrap();
 	writeln!(ir, "  br i1 %al, label %fast, label %slow").unwrap();
@@ -525,11 +572,7 @@ fn emit_guest_mem_helpers(ir: &mut String, mode: TargetMode) {
 	writeln!(ir, "  ret i32 %vs").unwrap();
 	writeln!(ir, "}}").unwrap();
 
-	writeln!(
-		ir,
-		"define internal i32 @g_ld32(ptr %mem, i32 %addr) alwaysinline {{"
-	)
-	.unwrap();
+	emit_load_start(ir, mode, 32);
 	writeln!(ir, "  %m = and i32 %addr, 3").unwrap();
 	writeln!(ir, "  %al = icmp eq i32 %m, 0").unwrap();
 	writeln!(ir, "  br i1 %al, label %fast, label %slow").unwrap();
@@ -588,11 +631,7 @@ fn emit_guest_mem_helpers(ir: &mut String, mode: TargetMode) {
 	writeln!(ir, "  ret i64 %v").unwrap();
 	writeln!(ir, "}}").unwrap();
 
-	writeln!(
-		ir,
-		"define internal i64 @g_ld64(ptr %mem, i32 %addr) alwaysinline {{"
-	)
-	.unwrap();
+	emit_load_start(ir, mode, 64);
 	writeln!(ir, "  %m = and i32 %addr, 7").unwrap();
 	writeln!(ir, "  %al = icmp eq i32 %m, 0").unwrap();
 	writeln!(ir, "  br i1 %al, label %fast, label %slow").unwrap();
@@ -661,6 +700,7 @@ struct FuncEmitter<'a> {
 	known_funcs: &'a BTreeSet<u32>,
 	relocs: &'a BTreeSet<u32>,
 	relocatable: bool,
+	mode: TargetMode,
 	sharded: bool,
 	tmp: u32,
 	lbl: u32,
@@ -672,7 +712,7 @@ impl<'a> FuncEmitter<'a> {
 		func: &'a CfgFunction,
 		known_funcs: &'a BTreeSet<u32>,
 		relocs: &'a BTreeSet<u32>,
-		relocatable: bool,
+		mode: TargetMode,
 		sharded: bool,
 	) -> Self {
 		Self {
@@ -680,7 +720,8 @@ impl<'a> FuncEmitter<'a> {
 			func,
 			known_funcs,
 			relocs,
-			relocatable,
+			relocatable: !relocs.is_empty(),
+			mode,
 			sharded,
 			tmp: 0,
 			lbl: 0,
@@ -1732,6 +1773,20 @@ impl<'a> FuncEmitter<'a> {
 				writeln!(self.ir, "  {take} = and i32 {popped}, {USER_WRITABLE_MASK}").unwrap();
 				writeln!(self.ir, "  {merged} = or i32 {keep}, {take}").unwrap();
 				self.emit_unpack_eflags(&merged);
+				if self.mode == TargetMode::WowPpc {
+					// Single-step the next instruction in the interpreter, even
+					// when POPFD runs inside a nested AOT call.
+					let tf = self.next_tmp();
+					let trap = self.next_tmp();
+					let bail = self.next_lbl("popfd_trap");
+					let cont = self.next_lbl("popfd_cont");
+					writeln!(self.ir, "  {tf} = and i32 {merged}, {TF}").unwrap();
+					writeln!(self.ir, "  {trap} = icmp ne i32 {tf}, 0").unwrap();
+					writeln!(self.ir, "  br i1 {trap}, label %{bail}, label %{cont}").unwrap();
+					writeln!(self.ir, "{bail}:").unwrap();
+					self.emit_sync_and_ret_const(next_eip, AOT_EXIT_BUDGET);
+					writeln!(self.ir, "{cont}:").unwrap();
+				}
 				false
 			}
 

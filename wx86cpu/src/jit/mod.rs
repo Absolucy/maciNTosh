@@ -3,6 +3,16 @@
 pub mod cache;
 pub mod compile;
 pub mod ppc;
+#[cfg(any(
+	feature = "wowppc",
+	not(all(target_arch = "powerpc", target_os = "windows"))
+))]
+mod shared;
+#[cfg(any(
+	feature = "wowppc",
+	not(all(target_arch = "powerpc", target_os = "windows"))
+))]
+pub(crate) use shared::x86_shared_byte;
 #[cfg(test)]
 mod tests;
 #[cfg(all(target_arch = "powerpc", target_os = "windows"))]
@@ -17,7 +27,12 @@ use core::{ffi::c_void, mem::offset_of};
 
 // XP also translates the retail x86 system DLLs. Give its working set
 // twice the room before a capacity flush. NT4 uses native API thunks.
-pub const DISPATCH_TABLE_BITS: u32 = if cfg!(feature = "wowppc") { 16 } else { 15 };
+pub(crate) const WOWPPC_DISPATCH_BITS: u32 = 16;
+pub const DISPATCH_TABLE_BITS: u32 = if cfg!(feature = "wowppc") {
+	WOWPPC_DISPATCH_BITS
+} else {
+	15
+};
 pub const DISPATCH_TABLE_LEN: usize = 1 << DISPATCH_TABLE_BITS;
 pub const DISPATCH_TABLE_MASK: u32 = (DISPATCH_TABLE_LEN as u32) - 1;
 
@@ -139,7 +154,7 @@ pub const OFF_SCRATCH_F64: i16 = offset_of!(CpuState, jit_scratch_f64) as i16;
 
 const _: () = {
 	assert!(OFF_XMM % 8 == 0);
-	assert!(OFF_SCRATCH_F64 % 8 == 0);
+	assert!(OFF_SCRATCH_F64 == 0xB0);
 };
 
 #[inline]
