@@ -386,12 +386,40 @@ fn st_index(reg: Register) -> u8 {
 	(reg as u32 - Register::ST0 as u32) as u8
 }
 
+const X87_BIAS: u32 = 16383;
+const X87_F32_BIAS_DIFF: u32 = X87_BIAS - 127;
+const X87_F32_SHIFT: u32 = 64 - f32::MANTISSA_DIGITS;
+
+// Every i32 fits exactly. Normalize in a single 32-bit register on the G3.
 #[inline]
-fn f32_to_x87(bits: u32) -> (X87DoubleExtended, Status) {
+fn i32_to_x87_bits(value: i32) -> u128 {
+	if value == 0 {
+		return 0;
+	}
+	let magnitude = value.unsigned_abs();
+	let shift = magnitude.leading_zeros();
+	let exp = X87_BIAS + 31 - shift;
+	let sign = u128::from(value < 0) << 79;
+	sign | (u128::from(exp) << 64) | (u128::from(magnitude << shift) << 32)
+}
+
+#[inline]
+fn f32_to_x87_bits(bits: u32) -> (u128, Status) {
+	let sign = u128::from(bits >> 31) << 79;
+	let exp = (bits >> 23) & 0xFF;
+	let fraction = bits & 0x007F_FFFF;
+	if (1..=254).contains(&exp) {
+		let biased = u128::from(exp + X87_F32_BIAS_DIFF) << 64;
+		let sig = u128::from(fraction | 0x0080_0000) << X87_F32_SHIFT;
+		return (sign | biased | sig, Status::OK);
+	}
+	if exp == 0 && fraction == 0 {
+		return (sign, Status::OK);
+	}
 	let s = Single::from_bits(u128::from(bits));
 	let mut loses = false;
-	let res = s.convert(&mut loses);
-	(res.value, res.status)
+	let res: rustc_apfloat::StatusAnd<X87DoubleExtended> = s.convert(&mut loses);
+	(res.value.to_bits(), res.status)
 }
 
 #[inline]
@@ -415,7 +443,21 @@ fn f64_to_x87_exact(v: f64) -> X87DoubleExtended {
 }
 
 #[inline]
-fn x87_to_f32(v: X87DoubleExtended, round: Round) -> (u32, Status) {
+fn x87_bits_to_f32(bits: u128, round: Round) -> (u32, Status) {
+	let sign = ((bits >> 79) as u32) << 31;
+	let exp = (bits >> 64) as u32 & 0x7FFF;
+	let sig = bits as u64;
+	// Only bypass rounding for canonical normals with no discarded bits.
+	// x87 stores the leading one explicitly, even after an FLD from f32.
+	let biased = exp.wrapping_sub(X87_F32_BIAS_DIFF);
+	if (1..=254).contains(&biased) && sig >> 63 != 0 && sig & ((1 << X87_F32_SHIFT) - 1) == 0 {
+		let fraction = (sig >> X87_F32_SHIFT) as u32 & 0x007F_FFFF;
+		return (sign | (biased << 23) | fraction, Status::OK);
+	}
+	if exp == 0 && sig == 0 {
+		return (sign, Status::OK);
+	}
+	let v = X87DoubleExtended::from_bits(bits);
 	let mut loses = false;
 	let res: rustc_apfloat::StatusAnd<Single> = v.convert_r(round, &mut loses);
 	(res.value.to_bits() as u32, res.status)
@@ -621,9 +663,9 @@ impl CpuState {
 					let addr = self.linear_addr(instr);
 					match instr.memory_size() {
 						MemorySize::Float32 => {
-							let (v, st) = f32_to_x87(mem.read_u32(addr));
+							let (bits, st) = f32_to_x87_bits(mem.read_u32(addr));
 							self.fpu.record_status(st);
-							self.fpu.push(v);
+							self.fpu.push_bits(bits);
 						}
 						MemorySize::Float64 => {
 							let (v, st) = f64_to_x87(mem.read_u64(addr));
@@ -639,13 +681,14 @@ impl CpuState {
 			}
 			Mnemonic::Fild => {
 				let addr = self.linear_addr(instr);
-				let val: i128 = match instr.memory_size() {
-					MemorySize::Int16 => i128::from(mem.read_u16(addr) as i16),
-					MemorySize::Int32 => i128::from(mem.read_u32(addr) as i32),
-					_ => i128::from(mem.read_u64(addr) as i64),
+				let bits = match instr.memory_size() {
+					MemorySize::Int16 => i32_to_x87_bits(i32::from(mem.read_u16(addr) as i16)),
+					MemorySize::Int32 => i32_to_x87_bits(mem.read_u32(addr) as i32),
+					_ => X87DoubleExtended::from_i128(i128::from(mem.read_u64(addr) as i64))
+						.value
+						.to_bits(),
 				};
-				let r = X87DoubleExtended::from_i128(val);
-				self.fpu.push(r.value);
+				self.fpu.push_bits(bits);
 			}
 			Mnemonic::Fbld => {
 				let addr = self.linear_addr(instr);
@@ -686,30 +729,23 @@ impl CpuState {
 					self.fpu.set_st_bits(i, bits);
 				} else {
 					let addr = self.linear_addr(instr);
-					let val = if self.fpu.check_non_empty(0) {
-						self.fpu.st(0)
+					let raw = if self.fpu.check_non_empty(0) {
+						self.fpu.st_bits(0)
 					} else {
-						X87DoubleExtended::from_bits(X87_INDEFINITE_BITS)
+						X87_INDEFINITE_BITS
 					};
 					match instr.memory_size() {
 						MemorySize::Float32 => {
-							let (bits, st) = x87_to_f32(val, round);
+							let (bits, st) = x87_bits_to_f32(raw, round);
 							self.fpu.record_status(st);
 							mem.write_u32(addr, bits);
 						}
 						MemorySize::Float64 => {
-							let (bits, st) = x87_to_f64(val, round);
+							let (bits, st) = x87_to_f64(X87DoubleExtended::from_bits(raw), round);
 							self.fpu.record_status(st);
 							mem.write_u64(addr, bits);
 						}
-						_ => {
-							let bits = if self.fpu.is_empty(0) {
-								X87_INDEFINITE_BITS
-							} else {
-								self.fpu.st_bits(0)
-							};
-							write_tbyte(mem, addr, bits);
-						}
+						_ => write_tbyte(mem, addr, raw),
 					}
 				}
 				if pop {
@@ -1066,9 +1102,9 @@ impl CpuState {
 		let addr = self.linear_addr(instr);
 		match instr.memory_size() {
 			MemorySize::Float32 => {
-				let (v, st) = f32_to_x87(mem.read_u32(addr));
+				let (bits, st) = f32_to_x87_bits(mem.read_u32(addr));
 				self.fpu.record_status(st);
-				v
+				X87DoubleExtended::from_bits(bits)
 			}
 			MemorySize::Float64 => {
 				let (v, st) = f64_to_x87(mem.read_u64(addr));
@@ -1486,4 +1522,79 @@ enum TrigOp {
 	Cos,
 	SinCos,
 	Tan,
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{X87_ONE_BITS, f32_to_x87_bits, i32_to_x87_bits, x87_bits_to_f32};
+	use rustc_apfloat::{
+		Float, FloatConvert, Round, StatusAnd,
+		ieee::{Single, X87DoubleExtended},
+	};
+
+	fn check_store(raw: u128) {
+		for round in [
+			Round::NearestTiesToEven,
+			Round::TowardNegative,
+			Round::TowardPositive,
+			Round::TowardZero,
+		] {
+			let expected: StatusAnd<Single> =
+				X87DoubleExtended::from_bits(raw).convert_r(round, &mut false);
+			assert_eq!(
+				x87_bits_to_f32(raw, round),
+				(expected.value.to_bits() as u32, expected.status),
+				"{raw:020x} {round:?}"
+			);
+		}
+	}
+
+	#[test]
+	fn fld_and_fstp_single_match_apfloat() {
+		for sign in [0, 1 << 31] {
+			for exp in 0..=255 {
+				for fraction in [0, 1, 0x35_4321, 0x40_0000, 0x7F_FFFF] {
+					let bits = sign | (exp << 23) | fraction;
+					let expected: StatusAnd<X87DoubleExtended> =
+						Single::from_bits(u128::from(bits)).convert(&mut false);
+					let (raw, status) = f32_to_x87_bits(bits);
+					assert_eq!(
+						(raw, status),
+						(expected.value.to_bits(), expected.status),
+						"{bits:08x}"
+					);
+					check_store(raw);
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn fild_signed_dword_matches_apfloat() {
+		for shift in 0..32 {
+			let n = 1_i32 << shift;
+			for value in [n.wrapping_sub(1), n, n.wrapping_add(1), n.wrapping_neg()] {
+				let expected = X87DoubleExtended::from_i128(i128::from(value));
+				let raw = i32_to_x87_bits(value);
+				assert_eq!(raw, expected.value.to_bits(), "{value}");
+				check_store(raw);
+			}
+		}
+	}
+
+	#[test]
+	fn fstp_single_rounded_and_noncanonical_values_match_apfloat() {
+		for raw in [
+			X87_ONE_BITS + 1,
+			X87_ONE_BITS + (1 << 39),   // halfway between adjacent f32s
+			0x3F80_8000_0000_0000_0001, // below the f32 normal range
+			0x407F_8000_0000_0000_0000, // above the f32 finite range
+			0x3FFF_4000_0000_0000_0000, // missing explicit integer bit
+			0x0000_8000_0000_0000_0000, // pseudo-denormal
+			0x7FFF_8000_0000_0000_0001, // signaling NaN
+		] {
+			check_store(raw);
+			check_store(raw | (1 << 79));
+		}
+	}
 }

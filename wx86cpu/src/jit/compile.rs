@@ -9,12 +9,12 @@ use crate::{
 		flags::{AF, ARITH_MASK, CF, DF, OF, PF, RESERVED1, SF, USER_WRITABLE_MASK, ZF},
 	},
 	jit::{
-		EXIT_BOP, EXIT_BUDGET, EXIT_CHAIN, EXIT_DISPATCH, EXIT_INTERPRET, EXIT_UNSIMULATE,
-		FaultEntry, JitHelpers, LAZY_ADD8, LAZY_ADD16, LAZY_ADD32, LAZY_DEC8, LAZY_DEC16,
-		LAZY_DEC32, LAZY_INC8, LAZY_INC16, LAZY_INC32, LAZY_LOGIC8, LAZY_LOGIC16, LAZY_LOGIC32,
-		LAZY_NONE, LAZY_SAR8, LAZY_SAR16, LAZY_SAR32, LAZY_SHL8, LAZY_SHL16, LAZY_SHL32, LAZY_SHR8,
-		LAZY_SHR16, LAZY_SHR32, LAZY_SUB8, LAZY_SUB16, LAZY_SUB32, OFF_MXCSR, OFF_SCRATCH_F64,
-		OFF_XMM,
+		DISPATCH_TABLE_BITS, EXIT_BOP, EXIT_BUDGET, EXIT_CHAIN, EXIT_DISPATCH, EXIT_INTERPRET,
+		EXIT_UNSIMULATE, FaultEntry, JitHelpers, LAZY_ADD8, LAZY_ADD16, LAZY_ADD32, LAZY_DEC8,
+		LAZY_DEC16, LAZY_DEC32, LAZY_INC8, LAZY_INC16, LAZY_INC32, LAZY_LOGIC8, LAZY_LOGIC16,
+		LAZY_LOGIC32, LAZY_NONE, LAZY_SAR8, LAZY_SAR16, LAZY_SAR32, LAZY_SHL8, LAZY_SHL16,
+		LAZY_SHL32, LAZY_SHR8, LAZY_SHR16, LAZY_SHR32, LAZY_SUB8, LAZY_SUB16, LAZY_SUB32,
+		OFF_MXCSR, OFF_SCRATCH_F64, OFF_XMM,
 		ppc::{
 			BO_FALSE, BO_TRUE, BranchFixup, CR0_EQ, CR0_GT, CR0_LT, PpcEmitter, R_BUDGET, R_CPU,
 			R_DISPATCH, R_EAX, R_EBP, R_EBX, R_ECX, R_EDI, R_EDX, R_EFLAGS, R_ESI, R_ESP, R_EXIT,
@@ -53,7 +53,7 @@ pub struct CompiledBlockBuf {
 
 pub enum CompileOutcome {
 	/// First instruction at `entry_eip` is better handled directly by the
-	/// Tier 0 interpreter (x87, packed SIMD, LOCK, REP, DIV, INT, invalid).
+	/// Tier 0 interpreter (e.g. x87, packed SIMD, INT or invalid opcodes).
 	InterpretOne,
 	Block(CompiledBlockBuf),
 }
@@ -79,6 +79,12 @@ pub fn compile_block<M: Memory>(mem: &M, entry_eip: u32, helpers: JitHelpers) ->
 		return CompileOutcome::InterpretOne;
 	}
 
+	// Don't allocate a block or decode twice on a pure x87 fallback.
+	let first_byte = mem.read_u8(entry_eip);
+	if matches!(first_byte, 0x9B | 0xD8..=0xDF) {
+		return CompileOutcome::InterpretOne;
+	}
+
 	let entry_page = entry_eip & !0xFFF;
 	let mut steps: Vec<DecodedStep> = Vec::with_capacity(16);
 	let mut cur_eip = entry_eip;
@@ -91,7 +97,11 @@ pub fn compile_block<M: Memory>(mem: &M, entry_eip: u32, helpers: JitHelpers) ->
 			break;
 		}
 
-		let b0 = mem.read_u8(cur_eip);
+		let b0 = if steps.is_empty() {
+			first_byte
+		} else {
+			mem.read_u8(cur_eip)
+		};
 		if b0 == 0xC4 {
 			let b1 = mem.read_u8(cur_eip.wrapping_add(1));
 			if (b1 & 0xC7) == 0xC4 {
@@ -137,7 +147,7 @@ pub fn compile_block<M: Memory>(mem: &M, entry_eip: u32, helpers: JitHelpers) ->
 		}
 
 		#[cfg(feature = "wowppc")]
-		if touches_kuser_shared_data(&instr) {
+		if !translate_shared_data(&mut instr) {
 			if steps.is_empty() {
 				return CompileOutcome::InterpretOne;
 			}
@@ -159,7 +169,7 @@ pub fn compile_block<M: Memory>(mem: &M, entry_eip: u32, helpers: JitHelpers) ->
 
 	// Backward dead-flag liveness analysis. Any memory-touching instruction
 	// keeps ARITH_MASK live so a hardware fault always observes exact EFLAGS.
-	let mut flags_needed = alloc::vec![0u32; steps.len()];
+	let mut flags_needed = [0u32; MAX_BLOCK_INSNS];
 	let mut live = ARITH_MASK;
 	for i in (0..steps.len()).rev() {
 		match steps[i] {
@@ -188,6 +198,7 @@ pub fn compile_block<M: Memory>(mem: &M, entry_eip: u32, helpers: JitHelpers) ->
 		faults: Vec::new(),
 		chain_slots: Vec::new(),
 		lazy: LazyState::Unknown,
+		esp_aligned: false,
 	};
 
 	if needs_mxcsr_guard {
@@ -257,17 +268,49 @@ pub fn compile_block<M: Memory>(mem: &M, entry_eip: u32, helpers: JitHelpers) ->
 }
 
 #[cfg(feature = "wowppc")]
-fn touches_kuser_shared_data(instr: &Instruction) -> bool {
-	instr.mnemonic() != Mnemonic::Lea
-		&& instr.memory_base() == Register::None
-		&& instr.memory_index() == Register::None
-		&& (instr.memory_displacement32() & 0xFFFF_F000) == 0x7FFE_0000
-		&& (0..instr.op_count()).any(|idx| instr.op_kind(idx) == OpKind::Memory)
+pub(super) fn translate_shared_data(instr: &mut Instruction) -> bool {
+	let addr = instr.memory_displacement32();
+	if (addr & 0xFFFF_F000) != 0x7FFE_0000
+		|| instr.memory_base() != Register::None
+		|| instr.memory_index() != Register::None
+		|| instr.mnemonic() == Mnemonic::Lea
+		|| !(0..instr.op_count()).any(|idx| instr.op_kind(idx) == OpKind::Memory)
+	{
+		return true;
+	}
+
+	// XP's heap tests a shared byte on every allocation and free. Read the
+	// live PPC mapping directly, except where the guest sees synthetic data
+	// (machine type and syscall gate). Writes still go through NativeMemory.
+	let read_only = match instr.mnemonic() {
+		Mnemonic::Test | Mnemonic::Cmp => true,
+		Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsx => instr.op1_kind() == OpKind::Memory,
+		_ => false,
+	};
+	if !read_only || instr.memory_segment() == Register::FS {
+		return false;
+	}
+	let offset = (addr & 0xFFF) as usize;
+	let end = offset + mem_width(instr.memory_size()).bits() as usize / 8;
+	if end > 0x1000 || (offset..end).any(|i| crate::wowppc::x86_shared_byte(i).is_some()) {
+		return false;
+	}
+	instr.set_memory_displacement32(0xFFFF_E000 | offset as u32);
+	true
 }
 
 fn is_supported(instr: &Instruction) -> bool {
 	if instr.has_rep_prefix() || instr.has_repne_prefix() {
-		return false;
+		// Only the two-byte forms use the default address size, plain
+		// segments and no extra prefixes. This also excludes SSE2 MOVSD.
+		return instr.len() == 2
+			&& match instr.mnemonic() {
+				Mnemonic::Scasb | Mnemonic::Cmpsb => true,
+				Mnemonic::Movsb | Mnemonic::Movsd | Mnemonic::Stosb | Mnemonic::Stosd => {
+					instr.has_rep_prefix()
+				}
+				_ => false,
+			};
 	}
 	// Bail on unusual segment overrides (only flat DS/ES/SS/CS and FS are
 	// handled).
@@ -392,6 +435,9 @@ fn is_supported(instr: &Instruction) -> bool {
 			op_width(instr, 0) == Width::B32
 		}
 		Mnemonic::Mul => op_width(instr, 0) == Width::B32,
+		Mnemonic::Div | Mnemonic::Idiv => {
+			instr.op0_kind() == OpKind::Register && op_width(instr, 0) == Width::B32
+		}
 
 		Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc => {
 			op_width(instr, 0) == Width::B32
@@ -429,12 +475,14 @@ fn is_supported(instr: &Instruction) -> bool {
 		}
 		Mnemonic::Pushad | Mnemonic::Popad => true,
 
-		Mnemonic::Jmp | Mnemonic::Call => {
-			matches!(
-				instr.op0_kind(),
-				OpKind::NearBranch32 | OpKind::Register | OpKind::Memory
-			) && (instr.op0_kind() != OpKind::Memory || instr.memory_size() == MemorySize::UInt32)
-		}
+		// iced distinguishes near indirect code pointers (DwordOffset)
+		// from ordinary UInt32 data and from far segment:offset pointers.
+		Mnemonic::Jmp | Mnemonic::Call => match instr.op0_kind() {
+			OpKind::NearBranch32 => true,
+			OpKind::Register => reg_width(instr.op0_register()) == Width::B32,
+			OpKind::Memory => instr.memory_size() == MemorySize::DwordOffset,
+			_ => false,
+		},
 		Mnemonic::Ret => instr.op_count() == 0 || instr.op0_kind() == OpKind::Immediate16,
 
 		// Scalar SSE / SSE2 on hardware PPC FPU + 128-bit reg/mem moves &
@@ -543,9 +591,15 @@ fn is_terminator(instr: &Instruction) -> bool {
 }
 
 fn may_fault(instr: &Instruction) -> bool {
+	// String operands are implicit. An empty comparison preserves flags.
+	if instr.has_rep_prefix() || instr.has_repne_prefix() {
+		return true;
+	}
 	if matches!(
 		instr.mnemonic(),
-		Mnemonic::Push
+		Mnemonic::Div
+			| Mnemonic::Idiv
+			| Mnemonic::Push
 			| Mnemonic::Pop
 			| Mnemonic::Pushfd
 			| Mnemonic::Popfd
@@ -814,6 +868,7 @@ struct BlockCompiler {
 	faults: Vec<FaultEntry>,
 	chain_slots: Vec<ChainSlotDesc>,
 	lazy: LazyState,
+	esp_aligned: bool,
 }
 
 impl BlockCompiler {
@@ -904,25 +959,32 @@ impl BlockCompiler {
 		debug_assert_eq!(self.em.len() - insn_offset, CHAIN_SLOT_INSNS);
 	}
 
-	/// Emits fast direct-mapped dispatch-table lookup for target EIP in
-	/// `target_reg`.
+	/// Probe JitCache's block index in place. Returning to the trampoline on
+	/// collisions would spill all guest registers on every trip around a loop.
 	fn emit_indirect_dispatch(&mut self, target_reg: u8) {
 		self.em.mr(R_S0, target_reg);
 		self.em.addic_dot(R_BUDGET, R_BUDGET, -1);
 		let miss_budget = self.em.ble_placeholder();
+		// dispatch_index(eip) * size_of::<DispatchEntry>()
+		const MB: u8 = 32 - DISPATCH_TABLE_BITS as u8 - 3;
 		self.em.srwi(R_S1, R_S0, 12);
 		self.em.xor(R_S1, R_S0, R_S1);
-		// ((hash & 0x1FFF) * 8) -> mask bits 16..=28 = 0x0000_FFF8
-		self.em.rlwinm(R_S1, R_S1, 3, 16, 28);
-		self.em.add(R_S1, R_DISPATCH, R_S1);
-		self.em.lwz(R_S2, R_S1, 0);
-		self.em.cmpw(R_S2, R_S0);
-		let miss_tag = self.em.bne_placeholder();
-		self.em.lwz(R_S2, R_S1, 4);
-		self.em.cmpwi(R_S2, 0);
+		self.em.rlwinm(R_S1, R_S1, 3, MB, 28);
+		let probe = self.em.len();
+		self.em.add(R_S2, R_DISPATCH, R_S1);
+		self.em.lwz(R_S3, R_S2, 4);
+		self.em.lwz(R_S4, R_S2, 0);
+		self.em.cmpwi(R_S3, 0);
 		let miss_empty = self.em.beq_placeholder();
-		self.em.mtctr(R_S2);
+		self.em.cmpw(R_S4, R_S0);
+		let collision = self.em.bne_placeholder();
+		self.em.mtctr(R_S3);
 		self.em.bctr();
+
+		self.em.patch_here(collision);
+		self.em.addi(R_S1, R_S1, 8);
+		self.em.rlwinm(R_S1, R_S1, 0, MB, 28);
+		self.em.b_to(probe);
 
 		self.em.patch_here(miss_budget);
 		self.em.li(R_S1, EXIT_BUDGET as i16);
@@ -930,7 +992,6 @@ impl BlockCompiler {
 		self.em.mtctr(R_EXIT);
 		self.em.bctr();
 
-		self.em.patch_here(miss_tag);
 		self.em.patch_here(miss_empty);
 		self.em.li(R_S1, EXIT_DISPATCH as i16);
 		self.em.li(R_S2, 0);
@@ -1479,12 +1540,173 @@ impl BlockCompiler {
 		}
 	}
 
+	/// Forward copies and byte comparisons in VC6 string routines. Commit
+	/// registers one element at a time and keep the original flags until a
+	/// comparison finishes, so a fault can restart at the same x86 EIP.
+	fn emit_rep(&mut self, instr: &Instruction) {
+		let ip = instr.ip32();
+		let m = instr.mnemonic();
+		let compare = matches!(m, Mnemonic::Scasb | Mnemonic::Cmpsb);
+		let source = matches!(m, Mnemonic::Movsb | Mnemonic::Movsd | Mnemonic::Cmpsb);
+		let dword = matches!(m, Mnemonic::Movsd | Mnemonic::Stosd);
+		let delta = if dword { 4 } else { 1 };
+		self.em.cmpwi(R_ECX, 0);
+		let empty = self.em.beq_placeholder();
+		self.em.andi_dot(R_S0, R_EFLAGS, DF as u16);
+		if dword {
+			if source {
+				self.em.or(R_S1, R_ESI, R_EDI);
+			}
+			self.em.andi_dot(R_S1, if source { R_S1 } else { R_EDI }, 3);
+			self.em.or_dot(R_S0, R_S0, R_S1);
+		}
+		let forward = self.em.beq_placeholder();
+		self.emit_exit(ip, EXIT_INTERPRET, 0);
+		self.em.patch_here(forward);
+
+		// strlen starts with ECX = -1. Bound work without rejecting large
+		// counts or reading past the terminator.
+		self.em.li(R_S4, 4096);
+		if m == Mnemonic::Scasb {
+			self.em.andi_dot(R_S0, R_EAX, 0xFF);
+		}
+		let start = self.em.len();
+		if source {
+			self.record_fault(ip);
+			if dword {
+				self.em.lwz(R_S0, R_ESI, 0);
+			} else {
+				self.em.lbz(R_S0, R_ESI, 0);
+			}
+		}
+		self.record_fault(ip);
+		let value = if source { R_S0 } else { R_EAX };
+		if compare {
+			self.em.lbz(R_S1, R_EDI, 0);
+		} else if dword {
+			self.em.stw(value, R_EDI, 0);
+		} else {
+			self.em.stb(value, R_EDI, 0);
+		}
+		if source {
+			self.em.addi(R_ESI, R_ESI, delta);
+		}
+		self.em.addi(R_EDI, R_EDI, delta);
+		self.em.addic_dot(R_ECX, R_ECX, -1);
+		let exhausted = self.em.beq_placeholder();
+		let matched = compare.then(|| {
+			self.em.cmpw(R_S0, R_S1);
+			if instr.has_repne_prefix() {
+				self.em.beq_placeholder()
+			} else {
+				self.em.bne_placeholder()
+			}
+		});
+		self.em.addic_dot(R_S4, R_S4, -1);
+		self.em.bc_to(BO_FALSE, CR0_EQ, start);
+		self.emit_exit(ip, EXIT_BUDGET, 0);
+
+		self.em.patch_here(exhausted);
+		if let Some(stop) = matched {
+			self.em.patch_here(stop);
+			self.em.sub(R_S2, R_S0, R_S1);
+			self.set_lazy(LAZY_SUB8, R_S0, R_S1, R_S2);
+			// ECX == 0 at entry skipped the comparison.
+			self.lazy = LazyState::Unknown;
+		}
+		self.em.patch_here(empty);
+	}
+
+	/// Use hardware division when EDX:EAX is the zero- or sign-extension
+	/// of EAX. Tier 0 handles wide dividends and raises #DE at the original IP.
+	fn emit_div32(&mut self, instr: &Instruction) {
+		let signed = instr.mnemonic() == Mnemonic::Idiv;
+		let divisor = x86_gpr(reg_base_idx(instr.op0_register()).expect("DIV/IDIV r32"));
+		if signed {
+			self.em.srawi(R_S0, R_EAX, 31);
+			self.em.cmpw(R_EDX, R_S0);
+		} else {
+			self.em.cmpwi(R_EDX, 0);
+		}
+		let wide = self.em.bne_placeholder();
+		let overflow = if signed {
+			// Both terms are zero only for i32::MIN / -1.
+			self.em.xoris(R_S0, R_EAX, 0x8000);
+			self.em.addi(R_S1, divisor, 1);
+			self.em.or_dot(R_S0, R_S0, R_S1);
+			Some(self.em.beq_placeholder())
+		} else {
+			None
+		};
+		self.em.cmpwi(divisor, 0);
+		let valid = self.em.bne_placeholder();
+		self.em.patch_here(wide);
+		if let Some(overflow) = overflow {
+			self.em.patch_here(overflow);
+		}
+		self.emit_exit(instr.ip32(), EXIT_INTERPRET, 0);
+		self.em.patch_here(valid);
+
+		// The divisor may alias either output. Keep EAX intact through
+		// remainder calculation and leave the guest's lazy flags untouched.
+		if signed {
+			self.em.divw(R_S0, R_EAX, divisor);
+		} else {
+			self.em.divwu(R_S0, R_EAX, divisor);
+		}
+		self.em.mullw(R_S1, R_S0, divisor);
+		self.em.sub(R_EDX, R_EAX, R_S1);
+		self.em.mr(R_EAX, R_S0);
+	}
+
+	/// Check before reading even the source of a PUSH or indirect CALL.
+	/// A misaligned stack restarts the whole instruction in the interpreter.
+	fn guard_stack_alignment(&mut self, ip: u32, base: u8) {
+		self.em.andi_dot(R_S8, base, 3);
+		let aligned = self.em.beq_placeholder();
+		self.emit_exit(ip, EXIT_INTERPRET, 0);
+		self.em.patch_here(aligned);
+	}
+
+	fn emit_push32(&mut self, ip: u32, src: u8) {
+		// PUSH ESP stores the old ESP. Fault rollback also needs the old ESP.
+		self.record_fault(ip);
+		self.em.stw(src, R_ESP, -4);
+		self.em.addi(R_ESP, R_ESP, -4);
+	}
+
 	/// Emits PPC instructions for a single supported x86 instruction.
 	/// Returns `true` if the instruction terminated the basic block.
 	fn emit_insn(&mut self, instr: &Instruction, need_flags: u32) -> bool {
 		let m = instr.mnemonic();
 		let ip = instr.ip32();
 		let next_eip = instr.next_ip32();
+
+		// Only reuse the guard across consecutive dword stack operations.
+		// POP ESP replaces the pointer. LEAVE derives its new ESP from EBP.
+		match m {
+			Mnemonic::Push
+			| Mnemonic::Pop
+			| Mnemonic::Pushfd
+			| Mnemonic::Popfd
+			| Mnemonic::Call
+			| Mnemonic::Ret => {
+				if !self.esp_aligned {
+					self.guard_stack_alignment(ip, R_ESP);
+				}
+				self.esp_aligned = m != Mnemonic::Pop || instr.op0_register() != Register::ESP;
+			}
+			Mnemonic::Leave => {
+				self.guard_stack_alignment(ip, R_EBP);
+				self.esp_aligned = true;
+			}
+			_ => self.esp_aligned = false,
+		}
+
+		if instr.has_rep_prefix() || instr.has_repne_prefix() {
+			self.emit_rep(instr);
+			return false;
+		}
 
 		if instr.has_lock_prefix()
 			|| matches!(m, Mnemonic::Xadd | Mnemonic::Cmpxchg)
@@ -1895,7 +2117,10 @@ impl BlockCompiler {
 				false
 			}
 
-			// --- Multiply ---
+			Mnemonic::Div | Mnemonic::Idiv => {
+				self.emit_div32(instr);
+				false
+			}
 			Mnemonic::Mul => {
 				if need_flags != 0 {
 					self.materialize_flags_if_needed();
@@ -2088,20 +2313,21 @@ impl BlockCompiler {
 
 			// --- Stack ---
 			Mnemonic::Push => {
-				self.emit_read_op(instr, 0, R_S0, R_S4);
-				self.em.addi(R_S1, R_ESP, -4);
-				self.emit_store_mem(ip, R_S1, Width::B32, R_S0);
-				self.em.mr(R_ESP, R_S1);
+				let src = if instr.op0_kind() == OpKind::Register {
+					x86_gpr(reg_base_idx(instr.op0_register()).expect("PUSH r32"))
+				} else {
+					self.emit_read_op(instr, 0, R_S0, R_S4);
+					R_S0
+				};
+				self.emit_push32(ip, src);
 				false
 			}
 			Mnemonic::Pop => {
-				let reg = instr.op0_register();
-				self.emit_load_mem(ip, R_ESP, Width::B32, R_S0);
-				if reg == Register::ESP {
-					self.em.mr(R_ESP, R_S0);
-				} else {
+				let dst = x86_gpr(reg_base_idx(instr.op0_register()).expect("POP r32"));
+				self.record_fault(ip);
+				self.em.lwz(dst, R_ESP, 0);
+				if dst != R_ESP {
 					self.em.addi(R_ESP, R_ESP, 4);
-					self.emit_write_reg(reg, R_S0);
 				}
 				false
 			}
@@ -2110,13 +2336,12 @@ impl BlockCompiler {
 				self.em.li32(R_S0, !0x0003_0000);
 				self.em.and(R_S0, R_EFLAGS, R_S0);
 				self.em.ori(R_S0, R_S0, RESERVED1 as u16);
-				self.em.addi(R_S1, R_ESP, -4);
-				self.emit_store_mem(ip, R_S1, Width::B32, R_S0);
-				self.em.mr(R_ESP, R_S1);
+				self.emit_push32(ip, R_S0);
 				false
 			}
 			Mnemonic::Popfd => {
-				self.emit_load_mem(ip, R_ESP, Width::B32, R_S0);
+				self.record_fault(ip);
+				self.em.lwz(R_S0, R_ESP, 0);
 				self.em.addi(R_ESP, R_ESP, 4);
 				self.em.li32(R_S1, !USER_WRITABLE_MASK);
 				self.em.and(R_EFLAGS, R_EFLAGS, R_S1);
@@ -2171,7 +2396,8 @@ impl BlockCompiler {
 				false
 			}
 			Mnemonic::Leave => {
-				self.emit_load_mem(ip, R_EBP, Width::B32, R_S0);
+				self.record_fault(ip);
+				self.em.lwz(R_S0, R_EBP, 0);
 				self.em.addi(R_ESP, R_EBP, 4);
 				self.em.mr(R_EBP, R_S0);
 				false
@@ -2262,20 +2488,17 @@ impl BlockCompiler {
 				true
 			}
 			Mnemonic::Call => {
-				if instr.op0_kind() == OpKind::NearBranch32 {
-					self.em.li32(R_S0, next_eip);
-					self.em.addi(R_S1, R_ESP, -4);
-					self.emit_store_mem(ip, R_S1, Width::B32, R_S0);
-					self.em.mr(R_ESP, R_S1);
-					self.emit_chain_exit(instr.near_branch32());
-				} else {
+				let direct = instr.op0_kind() == OpKind::NearBranch32;
+				if !direct {
 					// Read target BEFORE modifying ESP in case target is
 					// [esp+...] or faults.
 					self.emit_read_op(instr, 0, R_S7, R_S4);
-					self.em.li32(R_S0, next_eip);
-					self.em.addi(R_S1, R_ESP, -4);
-					self.emit_store_mem(ip, R_S1, Width::B32, R_S0);
-					self.em.mr(R_ESP, R_S1);
+				}
+				self.em.li32(R_S0, next_eip);
+				self.emit_push32(ip, R_S0);
+				if direct {
+					self.emit_chain_exit(instr.near_branch32());
+				} else {
 					self.emit_indirect_dispatch(R_S7);
 				}
 				true
@@ -2286,7 +2509,8 @@ impl BlockCompiler {
 				} else {
 					0
 				};
-				self.emit_load_mem(ip, R_ESP, Width::B32, R_S7);
+				self.record_fault(ip);
+				self.em.lwz(R_S7, R_ESP, 0);
 				self.em.add_imm32(R_ESP, R_ESP, 4 + pop_imm);
 				self.emit_indirect_dispatch(R_S7);
 				true

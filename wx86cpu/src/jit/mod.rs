@@ -15,7 +15,9 @@ use crate::cpu::{
 };
 use core::{ffi::c_void, mem::offset_of};
 
-pub const DISPATCH_TABLE_BITS: u32 = 13;
+// XP also translates the retail x86 system DLLs. Give its working set
+// twice the room before a capacity flush. NT4 uses native API thunks.
+pub const DISPATCH_TABLE_BITS: u32 = if cfg!(feature = "wowppc") { 16 } else { 15 };
 pub const DISPATCH_TABLE_LEN: usize = 1 << DISPATCH_TABLE_BITS;
 pub const DISPATCH_TABLE_MASK: u32 = (DISPATCH_TABLE_LEN as u32) - 1;
 
@@ -23,9 +25,9 @@ pub const DISPATCH_TABLE_MASK: u32 = (DISPATCH_TABLE_LEN as u32) - 1;
 /// dispatcher to poll `suspend_req` and keep `CpuSuspendThread` responsive.
 pub const BLOCK_BUDGET: u32 = 256;
 
-/// Code cache size (4 MiB). All blocks stay well within PowerPC's +/-32 MiB
-/// direct relative `b` branch range.
-pub const CODE_CACHE_BYTES: usize = 4 * 1024 * 1024;
+/// Allow 256 bytes per block at half occupancy, well within the +/-32 MiB
+/// direct branch range. The block count and byte capacity are separate caps.
+pub const CODE_CACHE_BYTES: usize = DISPATCH_TABLE_LEN / 2 * 256;
 
 // Lazy flag opcodes kept in `R_LAZY_OP` (r25).
 pub const LAZY_NONE: u32 = 0;
@@ -62,8 +64,8 @@ pub const EXIT_INTERPRET: u32 = 3;
 pub const EXIT_BOP: u32 = 4;
 pub const EXIT_UNSIMULATE: u32 = 5;
 
-/// Direct-mapped `x86 EIP -> PPC entry` table slot read directly by JIT code
-/// for indirect jumps, calls, and `RET`.
+/// Shared open-addressed block index. The JIT probes the same slots as Rust
+/// for indirect jumps, calls and returns. A zero PPC entry ends the search.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct DispatchEntry {

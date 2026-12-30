@@ -828,3 +828,46 @@ fn multithread_safepoint_suspend_and_resume() {
 	// either 0x1234_0000 or 0x1234_0001.
 	assert!((0x1234_0000..=0x1234_0001).contains(&final_cpu.regs[REG_EAX]));
 }
+
+#[test]
+fn x87_fallback_rechecks_bytes_and_bounds_each_run() {
+	let mut mem = TestMem::new();
+	let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+	let mut host = MockHost::default();
+	// Same address, same first opcode byte, different ModRM.
+	for (op, expected) in [(0xE8, 1f32), (0xE8, 1f32), (0xEE, 0f32)] {
+		mem.load(CODE_BASE, &[
+			0xD9, op, // fld1 or fldz
+			0xD9, 0x1D, 0, 0x20, 0, 0, // fstp [0x2000]
+			0x90,
+		]);
+		cpu.eip = CODE_BASE;
+		cpu.step_fallback(&mut mem, &mut host);
+		assert_eq!(cpu.eip, CODE_BASE + 8);
+		assert_eq!(cpu.fpu.fip, CODE_BASE + 2);
+		assert_eq!(cpu.fpu.fdp, 0x2000);
+		assert_eq!(mem.read_u32(0x2000), expected.to_bits());
+	}
+	assert_eq!(cpu.tsc, 6);
+	cpu.eip = CODE_BASE;
+	mem.load(CODE_BASE, &[0xD9, 0xD0].repeat(9)); // fnop
+	cpu.step_fallback(&mut mem, &mut host);
+	assert_eq!(cpu.eip, CODE_BASE + 16);
+	cpu.eip = CODE_BASE;
+	cpu.eflags |= super::flags::TF;
+	cpu.step_fallback(&mut mem, &mut host);
+	assert_eq!(cpu.eip, CODE_BASE + 2);
+	assert_eq!(host.interrupts, [(super::INT_DEBUG, CODE_BASE + 2)]);
+}
+
+#[test]
+fn x87_fallback_stops_at_page_boundary() {
+	let mut mem = TestMem::new();
+	let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+	let mut host = MockHost::default();
+	cpu.eip = MEM_SIZE as u32 - 2;
+	mem.load(cpu.eip, &[0xD9, 0xE8]); // fld1, no bytes mapped after it
+	cpu.step_fallback(&mut mem, &mut host);
+	assert_eq!(cpu.eip, MEM_SIZE as u32);
+	assert_eq!(cpu.fpu.top, 7);
+}

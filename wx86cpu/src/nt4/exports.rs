@@ -540,6 +540,20 @@ unsafe fn try_load_aot_for_eip(cpu: &mut CpuState, host: &mut Wx86Host, eip: u32
 	}
 }
 
+#[inline]
+fn interpret_fallback(
+	cpu: &mut CpuState,
+	mem: &mut NativeMemory,
+	host: &mut Wx86Host,
+) -> StepOutcome {
+	#[cfg(feature = "profile")]
+	let before = cpu.tsc;
+	let outcome = cpu.step_fallback(mem, host);
+	#[cfg(feature = "profile")]
+	profile::T0_STEPS.fetch_add(cpu.tsc.wrapping_sub(before) as u32, Ordering::Relaxed);
+	outcome
+}
+
 unsafe fn run_jit(cpu: &mut CpuState, cache: &mut JitCache) {
 	let mut mem = NativeMemory;
 	let mut host = Wx86Host;
@@ -629,10 +643,9 @@ unsafe fn run_jit(cpu: &mut CpuState, cache: &mut JitCache) {
 					#[cfg(feature = "profile")]
 					{
 						profile::AOT_INT.fetch_add(1, Ordering::Relaxed);
-						profile::T0_STEPS.fetch_add(1, Ordering::Relaxed);
 						profile::sample_eip(cpu.eip);
 					}
-					if cpu.step(&mut mem, &mut host) == StepOutcome::Unsimulate {
+					if interpret_fallback(cpu, &mut mem, &mut host) == StepOutcome::Unsimulate {
 						cpu.leave_running(&mut host);
 						return;
 					}
@@ -672,10 +685,9 @@ unsafe fn run_jit(cpu: &mut CpuState, cache: &mut JitCache) {
 					#[cfg(feature = "profile")]
 					{
 						profile::JIT_INT.fetch_add(1, Ordering::Relaxed);
-						profile::T0_STEPS.fetch_add(1, Ordering::Relaxed);
 						profile::sample_eip(cpu.eip);
 					}
-					if cpu.step(&mut mem, &mut host) == StepOutcome::Unsimulate {
+					if interpret_fallback(cpu, &mut mem, &mut host) == StepOutcome::Unsimulate {
 						cpu.leave_running(&mut host);
 						return;
 					}
@@ -737,9 +749,7 @@ unsafe fn run_jit(cpu: &mut CpuState, cache: &mut JitCache) {
 						);
 						JIT_LOCK.unlock_write();
 					} else {
-						#[cfg(feature = "profile")]
-						profile::T0_STEPS.fetch_add(1, Ordering::Relaxed);
-						if cpu.step(&mut mem, &mut host) == StepOutcome::Unsimulate {
+						if interpret_fallback(cpu, &mut mem, &mut host) == StepOutcome::Unsimulate {
 							cpu.leave_running(&mut host);
 							return;
 						}
@@ -773,10 +783,9 @@ unsafe fn run_jit(cpu: &mut CpuState, cache: &mut JitCache) {
 			CompileOutcome::InterpretOne => {
 				#[cfg(feature = "profile")]
 				{
-					profile::T0_STEPS.fetch_add(1, Ordering::Relaxed);
 					profile::sample_eip(cpu.eip);
 				}
-				if cpu.step(&mut mem, &mut host) == StepOutcome::Unsimulate {
+				if interpret_fallback(cpu, &mut mem, &mut host) == StepOutcome::Unsimulate {
 					cpu.leave_running(&mut host);
 					return;
 				}

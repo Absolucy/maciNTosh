@@ -11,9 +11,9 @@ use crate::jit::{
 use alloc::{boxed::Box, vec::Vec};
 use core::sync::atomic::{AtomicU32, Ordering};
 
-const BLOCK_INDEX_LEN: usize = 32768;
-const BLOCK_INDEX_MASK: usize = BLOCK_INDEX_LEN - 1;
-const MAX_BLOCKS: usize = 16384;
+// The generated probe loop relies on finding an empty slot. Keep the table
+// at most half full to keep collision chains short.
+const MAX_BLOCKS: usize = DISPATCH_TABLE_LEN / 2;
 
 const WRITER_BIT: u32 = 0x8000_0000;
 
@@ -91,7 +91,6 @@ impl MrswLock {
 struct BlockRecord {
 	x86_eip: u32,
 	x86_end: u32,
-	ppc_entry: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -109,7 +108,6 @@ pub struct JitCache {
 	generation: u32,
 	dispatch: Box<[DispatchEntry; DISPATCH_TABLE_LEN]>,
 	blocks: Vec<BlockRecord>,
-	block_index: Vec<u32>,
 	chain_slots: Vec<ChainSlotRecord>,
 	faults: Vec<FaultEntry>,
 }
@@ -133,7 +131,6 @@ impl JitCache {
 			generation: 1,
 			dispatch,
 			blocks: Vec::with_capacity(512),
-			block_index: alloc::vec![0u32; BLOCK_INDEX_LEN],
 			chain_slots: Vec::with_capacity(512),
 			faults: Vec::with_capacity(1024),
 		}
@@ -179,28 +176,21 @@ impl JitCache {
 	}
 
 	#[inline]
-	fn hash_eip(eip: u32) -> usize {
-		let mut h = eip;
-		h ^= h >> 16;
-		h = h.wrapping_mul(0x045D_9F3B);
-		h ^= h >> 16;
-		(h as usize) & BLOCK_INDEX_MASK
+	fn find_slot(&self, x86_eip: u32) -> usize {
+		let mut slot = dispatch_index(x86_eip);
+		loop {
+			let entry = self.dispatch[slot];
+			if entry.ppc_entry == 0 || entry.x86_eip == x86_eip {
+				return slot;
+			}
+			slot = (slot + 1) & (DISPATCH_TABLE_LEN - 1);
+		}
 	}
 
 	#[must_use]
 	pub fn lookup(&self, x86_eip: u32) -> Option<u32> {
-		let mut slot = Self::hash_eip(x86_eip);
-		loop {
-			let entry = self.block_index[slot];
-			if entry == 0 {
-				return None;
-			}
-			let rec = self.blocks[(entry - 1) as usize];
-			if rec.x86_eip == x86_eip {
-				return Some(rec.ppc_entry);
-			}
-			slot = (slot + 1) & BLOCK_INDEX_MASK;
-		}
+		let entry = self.dispatch[self.find_slot(x86_eip)];
+		(entry.ppc_entry != 0).then_some(entry.ppc_entry)
 	}
 
 	/// Resets the entire translation cache, invalidating all blocks, chain
@@ -222,7 +212,6 @@ impl JitCache {
 		self.blocks.clear();
 		self.chain_slots.clear();
 		self.faults.clear();
-		self.block_index.fill(0);
 		self.dispatch.fill(DispatchEntry::default());
 		self.generation = self.generation.wrapping_add(1);
 		if self.generation == 0 {
@@ -303,19 +292,12 @@ impl JitCache {
 			});
 		}
 
-		let block_idx = self.blocks.len() as u32;
 		self.blocks.push(BlockRecord {
 			x86_eip: buf.entry_eip,
 			x86_end: buf.end_eip,
-			ppc_entry,
 		});
-		let mut slot = Self::hash_eip(buf.entry_eip);
-		while self.block_index[slot] != 0 {
-			slot = (slot + 1) & BLOCK_INDEX_MASK;
-		}
-		self.block_index[slot] = block_idx + 1;
-
-		self.dispatch[dispatch_index(buf.entry_eip)] = DispatchEntry {
+		let slot = self.find_slot(buf.entry_eip);
+		self.dispatch[slot] = DispatchEntry {
 			x86_eip: buf.entry_eip,
 			ppc_entry,
 		};

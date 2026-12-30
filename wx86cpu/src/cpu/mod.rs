@@ -133,6 +133,14 @@ pub enum StepOutcome {
 	Unsimulate,
 }
 
+const X87_CACHE_LEN: usize = 32;
+
+#[derive(Clone, Copy)]
+struct X87Entry {
+	bytes: [u8; 8],
+	instr: Instruction,
+}
+
 #[repr(C)]
 pub struct CpuState {
 	// Fixed cross-architecture ABI prefix shared with LLVM-compiled `.aot.dll`
@@ -162,6 +170,7 @@ pub struct CpuState {
 	pub resume_event: *mut c_void,
 	pub aot_cache_gen: u32,
 	pub aot_cache: [AotCacheSlot; AOT_CACHE_LEN],
+	x87_cache: [Option<X87Entry>; X87_CACHE_LEN],
 }
 
 impl CpuState {
@@ -192,6 +201,7 @@ impl CpuState {
 			resume_event: null_mut(),
 			aot_cache_gen: 0,
 			aot_cache: [AotCacheSlot::EMPTY; AOT_CACHE_LEN],
+			x87_cache: [None; X87_CACHE_LEN],
 		}
 	}
 
@@ -325,6 +335,60 @@ impl CpuState {
 				self.leave_running(host);
 				return;
 			}
+		}
+	}
+
+	/// VC6 emits runs such as FLD, FCOMP, FNSTSW. Keep these in the exact
+	/// interpreter without attempting a new JIT block between instructions.
+	/// Single stepping and fault retries use `step` directly.
+	pub fn step_fallback<M: Memory, H: BopHost>(
+		&mut self,
+		mem: &mut M,
+		host: &mut H,
+	) -> StepOutcome {
+		let mut ran = false;
+		for _ in 0..8 {
+			let ip = self.eip;
+			if (self.eflags & TF) != 0
+				|| (ip & 0xFFF) > 4096 - 8
+				|| (ran && self.suspend_req.load(Ordering::Relaxed) != 0)
+			{
+				break;
+			}
+			let first = mem.read_u8(ip);
+			if !matches!(first, 0x9B | 0xD8..=0xDF) {
+				break;
+			}
+			// Unprefixed x87 fits in eight bytes. Validate the entire window
+			// on reuse so code changes don't require another invalidation path.
+			let mut bytes = [0; 8];
+			bytes[0] = first;
+			mem.read_bytes(ip + 1, &mut bytes[1..]);
+			let slot = &mut self.x87_cache[((ip ^ (ip >> 7)) as usize) & (X87_CACHE_LEN - 1)];
+			let instr = match slot {
+				Some(entry) if entry.instr.ip32() == ip && entry.bytes == bytes => entry.instr,
+				_ => {
+					let instr =
+						Decoder::with_ip(32, &bytes, u64::from(ip), DecoderOptions::NONE).decode();
+					if instr.is_invalid() {
+						break;
+					}
+					*slot = Some(X87Entry { bytes, instr });
+					instr
+				}
+			};
+			// Match step's clock even when the memory operand faults.
+			self.tsc = self.tsc.wrapping_add(1);
+			if !self.exec_x87(&instr, mem) {
+				self.tsc = self.tsc.wrapping_sub(1);
+				break;
+			}
+			ran = true;
+		}
+		if ran {
+			StepOutcome::Continue
+		} else {
+			self.step(mem, host)
 		}
 	}
 

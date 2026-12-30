@@ -188,8 +188,9 @@ unsafe fn capture_user32_pfns(gpsi: u32, hint_va: u32) {
 	unsafe {
 		let tbl = &mut *core::ptr::addr_of_mut!(USER_PFNS);
 		for i in 0..USER_PFN_COUNT {
-			tbl.ppc[i] =
+			let addr =
 				read_unaligned((gpsi + GPSI_APFN_CLIENT_A_OFFSET + (i as u32) * 4) as *const u32);
+			tbl.set_ppc(i, addr);
 		}
 		for i in 0..22 {
 			tbl.x86[i] = read_unaligned((x86_a + (i as u32) * 4) as *const u32);
@@ -892,7 +893,8 @@ unsafe extern "C" fn sim_loop_body(raw_arg: *mut c_void) {
 					(*host_ptr).dispatch_bop(&mut (*thread_ptr).cpu, exit.payload);
 				},
 				EXIT_INTERPRET => {
-					let outcome = unsafe { (*thread_ptr).cpu.step(&mut mem, &mut *host_ptr) };
+					let outcome =
+						unsafe { (*thread_ptr).cpu.step_fallback(&mut mem, &mut *host_ptr) };
 					if outcome == StepOutcome::Unsimulate {
 						unsafe {
 							(*host_ptr).stop = true;
@@ -943,7 +945,8 @@ unsafe extern "C" fn sim_loop_body(raw_arg: *mut c_void) {
 						);
 						JIT_LOCK.unlock_write();
 					} else {
-						let outcome = unsafe { (*thread_ptr).cpu.step(&mut mem, &mut *host_ptr) };
+						let outcome =
+							unsafe { (*thread_ptr).cpu.step_fallback(&mut mem, &mut *host_ptr) };
 						if outcome == StepOutcome::Unsimulate {
 							unsafe {
 								(*host_ptr).stop = true;
@@ -968,7 +971,8 @@ unsafe extern "C" fn sim_loop_body(raw_arg: *mut c_void) {
 				let installed = cache.install_block(buf, flush_icache_range);
 				JIT_LOCK.unlock_write();
 				if installed.is_none() {
-					let outcome = unsafe { (*thread_ptr).cpu.step(&mut mem, &mut *host_ptr) };
+					let outcome =
+						unsafe { (*thread_ptr).cpu.step_fallback(&mut mem, &mut *host_ptr) };
 					if outcome == StepOutcome::Unsimulate {
 						unsafe {
 							(*host_ptr).stop = true;
@@ -978,7 +982,7 @@ unsafe extern "C" fn sim_loop_body(raw_arg: *mut c_void) {
 				}
 			}
 			CompileOutcome::InterpretOne => {
-				let outcome = unsafe { (*thread_ptr).cpu.step(&mut mem, &mut *host_ptr) };
+				let outcome = unsafe { (*thread_ptr).cpu.step_fallback(&mut mem, &mut *host_ptr) };
 				if outcome == StepOutcome::Unsimulate {
 					unsafe {
 						(*host_ptr).stop = true;
@@ -1233,28 +1237,31 @@ unsafe fn alloc_exit_trampoline() -> Result<u32, i32> {
 	Ok(base as u32)
 }
 
-/// Allocates the shared 4 MiB Tier 1 PPCLE JIT code cache.
+/// Keep the smaller cache available on memory-constrained machines.
 unsafe fn init_jit_cache() {
-	let mut buf: *mut c_void = null_mut();
-	let mut size = CODE_CACHE_BYTES;
-	let st = unsafe {
-		NtAllocateVirtualMemory(
-			CURRENT_PROCESS,
-			&mut buf,
-			0,
-			&mut size,
-			MEM_COMMIT | MEM_RESERVE,
-			PAGE_EXECUTE_READWRITE,
-		)
-	};
-	if st >= 0 && !buf.is_null() {
-		let cache = JitCache::new(
-			buf.cast::<u32>(),
-			buf as u32,
-			CODE_CACHE_BYTES / core::mem::size_of::<u32>(),
-		);
-		unsafe {
-			*core::ptr::addr_of_mut!(JIT_CACHE) = Some(cache);
+	for capacity in [CODE_CACHE_BYTES, CODE_CACHE_BYTES / 2] {
+		let mut buf: *mut c_void = null_mut();
+		let mut size = capacity;
+		let st = unsafe {
+			NtAllocateVirtualMemory(
+				CURRENT_PROCESS,
+				&mut buf,
+				0,
+				&mut size,
+				MEM_COMMIT | MEM_RESERVE,
+				PAGE_EXECUTE_READWRITE,
+			)
+		};
+		if st >= 0 && !buf.is_null() {
+			let cache = JitCache::new(
+				buf.cast::<u32>(),
+				buf as u32,
+				capacity / core::mem::size_of::<u32>(),
+			);
+			unsafe {
+				*core::ptr::addr_of_mut!(JIT_CACHE) = Some(cache);
+			}
+			return;
 		}
 	}
 }

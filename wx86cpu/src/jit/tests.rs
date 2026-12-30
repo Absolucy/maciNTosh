@@ -95,6 +95,7 @@ impl BopHost for MockHost {
 /// Minimal 32-bit little-endian PowerPC VM executing only the instructions our
 /// JIT emits, so Linux `cargo nextest` verifies real PPCLE machine code
 /// lockstep against the Tier 0 interpreter.
+#[derive(Default)]
 struct PpcVm {
 	gpr: [u32; 32],
 	fpr: [f64; 32],
@@ -507,6 +508,7 @@ impl PpcVm {
 								self.set_cr0_signed(self.gpr[ra] as i32, 0);
 							}
 						}
+						459 => self.gpr[rt] = self.gpr[ra] / self.gpr[rb],
 						467 => {
 							// mtspr
 							let spr = ((insn >> 16) & 31) | (((insn >> 11) & 31) << 5);
@@ -515,6 +517,9 @@ impl PpcVm {
 								9 => self.ctr = self.gpr[rt],
 								_ => panic!("unhandled mtspr {spr}"),
 							}
+						}
+						491 => {
+							self.gpr[rt] = ((self.gpr[ra] as i32) / (self.gpr[rb] as i32)) as u32;
 						}
 						536 => {
 							let sh = self.gpr[rb] & 63;
@@ -779,15 +784,7 @@ fn run_jit_vm(
 	let helpers = JitHelpers {
 		materialize_flags_code: VM_HELPER_MAT_FLAGS_VA,
 	};
-	let mut vm = PpcVm {
-		gpr: [0; 32],
-		fpr: [0.0; 32],
-		cr: 0,
-		lr: 0,
-		ctr: 0,
-		pc: 0,
-		insns_executed: 0,
-	};
+	let mut vm = PpcVm::default();
 
 	loop {
 		if (cpu.eflags & TF) != 0 {
@@ -802,7 +799,7 @@ fn run_jit_vm(
 			None => match compile_block(&mem, cpu.eip, helpers) {
 				CompileOutcome::Block(buf) => cache.install_block(buf, |_, _| {}).unwrap(),
 				CompileOutcome::InterpretOne => {
-					if cpu.step(&mut mem, &mut host) == StepOutcome::Unsimulate {
+					if cpu.step_fallback(&mut mem, &mut host) == StepOutcome::Unsimulate {
 						break;
 					}
 					continue;
@@ -826,7 +823,7 @@ fn run_jit_vm(
 			EXIT_UNSIMULATE => break,
 			EXIT_BOP => host.dispatch_bop(&mut cpu, exit.payload),
 			EXIT_INTERPRET => {
-				if cpu.step(&mut mem, &mut host) == StepOutcome::Unsimulate {
+				if cpu.step_fallback(&mut mem, &mut host) == StepOutcome::Unsimulate {
 					break;
 				}
 			}
@@ -842,7 +839,7 @@ fn run_jit_vm(
 				};
 				if let Some(ppc) = target_ppc {
 					cache.patch_chain_slot(cur_gen, slot_idx, target_eip, ppc, |_, _| {});
-				} else if cpu.step(&mut mem, &mut host) == StepOutcome::Unsimulate {
+				} else if cpu.step_fallback(&mut mem, &mut host) == StepOutcome::Unsimulate {
 					break;
 				}
 			}
@@ -1021,15 +1018,7 @@ fn jit_seh_fault_rollback_reconstructs_exact_eip_gprs_and_eflags() {
 	let dispatch_slice =
 		unsafe { core::slice::from_raw_parts(cache.dispatch_table_ptr(), DISPATCH_TABLE_LEN) };
 
-	let mut vm = PpcVm {
-		gpr: [0; 32],
-		fpr: [0.0; 32],
-		cr: 0,
-		lr: 0,
-		ctr: 0,
-		pc: 0,
-		insns_executed: 0,
-	};
+	let mut vm = PpcVm::default();
 	let VmStop::Fault { iar } = vm.run(
 		entry,
 		&mut cpu,
@@ -1284,4 +1273,327 @@ fn jit_narrow_cmp_test_preserve_flags_on_both_paths() {
 			assert_matches_interp(&code, |cpu, _| cpu.regs[REG_EAX] = 0xABCD_0000 | ax);
 		}
 	}
+}
+
+#[test]
+fn jit_stack_argument_run_shares_one_guard() {
+	let mut mem = TestMem::new();
+	mem.load(CODE_BASE, &[
+		0x56, 0x57, 0x50, 0x53, // push esi, edi, eax, ebx
+		0xE8, 0x10, 0, 0, 0, // call rel32
+	]);
+	let CompileOutcome::Block(block) = compile_block(&mem, CODE_BASE, JitHelpers::default()) else {
+		panic!("expected a JIT block");
+	};
+	assert_eq!(block.faults.len(), 5);
+	assert!(block.code.len() <= 32);
+}
+
+#[test]
+fn jit_stack_ops_match_at_each_alignment() {
+	let code: &[u8] = &[
+		0x54, 0x58, // push esp / pop eax
+		0x9C, 0x9D, // pushfd / popfd
+		0x68, 0x12, 0x10, 0, 0, // push 0x1012
+		0xFF, 0x34, 0x24, // push [esp]
+		0xFF, 0x14, 0x24, // call [esp]
+		0x5A, // pop edx
+		0xEB, 7, // jump past callee
+		0x55, 0x89, 0xE5, 0xC9, // push ebp / mov ebp,esp / leave
+		0xC2, 4, 0, // ret 4
+	];
+	for offset in 0..4 {
+		assert_matches_interp(code, |cpu, _| cpu.regs[REG_ESP] -= offset);
+	}
+	assert_matches_interp(
+		&[
+			0x68, 1, 0x30, 0, 0, // push 0x3001
+			0x5C, 0x54, 0x5B, // pop esp / push esp / pop ebx
+			0xBD, 2, 0x20, 0, 0, // mov ebp,0x2002
+			0xBC, 0, 0x40, 0, 0, // mov esp,0x4000
+			0x50, 0xC9, 0x59, // push eax / leave / pop ecx
+		],
+		|_, _| {},
+	);
+}
+
+#[test]
+fn jit_stack_guard_precedes_operand_read_and_faults_keep_esp() {
+	// PUSH and CALL both read an unmapped operand. Only aligned stacks
+	// should reach that load. A register PUSH faults on the store instead.
+	for (op, esp) in [
+		(&[0xFF, 0x35, 0, 0, 0x0F, 0][..], STACK_TOP),
+		(&[0xFF, 0x15, 0, 0, 0x0F, 0], STACK_TOP),
+		(&[0x50], 0x000F_0004),
+		(&[0x58], 0x000F_0000),
+		(&[0xC3], 0x000F_0000),
+	] {
+		let mut mem = TestMem::new();
+		mem.load(CODE_BASE, &[0x83, 0xC0, 1]); // add eax,1
+		let ip = CODE_BASE + 3;
+		mem.load(ip, op);
+		mem.load(ip + op.len() as u32, &[0xCC]);
+		let CompileOutcome::Block(block) = compile_block(&mem, CODE_BASE, JitHelpers::default())
+		else {
+			panic!("expected a JIT block");
+		};
+		let mut vm = PpcVm::default();
+		let mut cpu = CpuState::new(esp + 1, TEB_ADDR);
+		let VmStop::Exit(exit) = vm.run(VM_CODE_VA, &mut cpu, &mut mem, &block.code, &[]) else {
+			panic!("operand accessed before stack guard");
+		};
+		assert_eq!(exit.reason, EXIT_INTERPRET);
+		assert_eq!(exit.next_eip, ip);
+		assert_eq!(cpu.regs[REG_ESP], esp + 1);
+		assert_eq!(cpu.regs[REG_EAX], 1);
+
+		let mut cpu = CpuState::new(esp, TEB_ADDR);
+		let VmStop::Fault { iar } = vm.run(VM_CODE_VA, &mut cpu, &mut mem, &block.code, &[]) else {
+			panic!("expected a fault");
+		};
+		assert_eq!(vm.gpr[x86_gpr(REG_ESP) as usize], esp);
+		assert!(
+			block
+				.faults
+				.iter()
+				.any(|f| f.ppc_pc == iar - VM_CODE_VA && f.x86_eip == ip)
+		);
+	}
+}
+
+#[test]
+fn jit_div32_matches_interpreter_with_signed_remainders_and_aliases() {
+	use crate::cpu::{REG_ECX, REG_EDX};
+	let neg = u32::MAX;
+	let min = i32::MIN as u32;
+	for (op, hi, lo, divisor) in [
+		(0xF1, 0, u32::MAX, 3), // div ecx
+		(0xF1, 0, 7, u32::MAX),
+		(0xF1, 1, 19, 3), // wide dividend, valid quotient
+		(0xF9, 0, 19, 4), // idiv ecx
+		(0xF9, neg, (-19i32) as u32, 4),
+		(0xF9, 0, 19, (-4i32) as u32),
+		(0xF9, neg, min, 1),
+		(0xF9, neg, min, min),
+		(0xF9, 0, min, 2),               // positive 2^31, valid quotient
+		(0xF0, 0, 17, 0),                // div eax
+		(0xF8, neg, min, 0),             // idiv eax
+		(0xFA, neg, (-19i32) as u32, 0), // idiv edx
+	] {
+		let code = [0x83, 0xFB, 1, 0xF7, op]; // cmp ebx,1 / div or idiv
+		assert_matches_interp(&code, |cpu, _| {
+			cpu.regs[REG_EAX] = lo;
+			cpu.regs[REG_EDX] = hi;
+			cpu.regs[REG_ECX] = divisor;
+		});
+	}
+}
+
+#[test]
+fn jit_div32_guards_preserve_operands_and_fault_ip() {
+	use crate::cpu::{INT_DIVIDE_ERROR, REG_ECX, REG_EDX, flags::CF};
+	for (op, hi, lo, divisor, fast) in [
+		(0xF1, 0, 19, 4, true),
+		(0xF9, u32::MAX, (-19i32) as u32, 4, true),
+		(0xF1, 0, 19, 0, false),
+		(0xF9, 0, 19, 0, false),
+		(0xF1, 4, 19, 4, false),
+		(0xF9, 0, u32::MAX, 1, false),
+		(0xF9, u32::MAX, i32::MIN as u32, u32::MAX, false),
+	] {
+		let mut mem = TestMem::new();
+		mem.load(CODE_BASE, &[
+			0x83, 0xFB, 1, // cmp ebx,1 (CF set)
+			0xF7, op, // div or idiv ecx
+			0x31, 0xDB, // xor ebx,ebx (must not kill CF on a fault)
+			0xC4, 0xC4, 0xFE, 0, 0, 0, 0, 0,
+		]);
+		let CompileOutcome::Block(block) = compile_block(&mem, CODE_BASE, JitHelpers::default())
+		else {
+			panic!("expected a JIT block");
+		};
+		let mut vm = PpcVm::default();
+		let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+		cpu.regs[REG_EAX] = lo;
+		cpu.regs[REG_EDX] = hi;
+		cpu.regs[REG_ECX] = divisor;
+		let before = cpu.regs;
+		let VmStop::Exit(exit) = vm.run(VM_CODE_VA, &mut cpu, &mut mem, &block.code, &[]) else {
+			panic!("unexpected PPC fault");
+		};
+		if fast {
+			assert_eq!(exit.reason, EXIT_UNSIMULATE);
+			continue;
+		}
+		assert_eq!(exit.reason, EXIT_INTERPRET);
+		assert_eq!(exit.next_eip, CODE_BASE + 3);
+		assert_eq!(cpu.regs, before);
+		assert_ne!(cpu.get_eflags() & CF, 0);
+		let mut host = MockHost::default();
+		cpu.step(&mut mem, &mut host);
+		assert_eq!(host.interrupts, [(INT_DIVIDE_ERROR, CODE_BASE + 3)]);
+		assert_eq!(cpu.regs, before);
+	}
+}
+
+#[test]
+fn jit_indirect_dispatch_collisions_wrap_and_stop_at_empty_slot() {
+	use crate::jit::{EXIT_DISPATCH, dispatch_index};
+
+	let mut mem = TestMem::new();
+	mem.load(CODE_BASE, &[0xFF, 0x24, 0x85, 0, 0x20, 0, 0]); // jmp [eax*4 + 0x2000]
+	let mut code = vec![0; 512];
+	let mut cache = JitCache::new(code.as_mut_ptr(), VM_CODE_VA, code.len());
+	let compile = |mem: &TestMem| {
+		let CompileOutcome::Block(block) = compile_block(mem, CODE_BASE, JitHelpers::default())
+		else {
+			panic!("expected compiled indirect branch or BOP");
+		};
+		block
+	};
+	let entry = cache.install_block(compile(&mem), |_, _| {}).unwrap();
+	// Invert the XOR shift for three keys mapping to the final slot.
+	let targets = [1, 2, 3].map(|i| {
+		let key = i * DISPATCH_TABLE_LEN as u32 - 1;
+		key ^ (key >> 12) ^ (key >> 24)
+	});
+	for (i, &addr) in targets.iter().enumerate() {
+		assert_eq!(dispatch_index(addr), DISPATCH_TABLE_LEN - 1);
+		mem.write_u32(0x2000 + 4 * i as u32, addr);
+		if i < 2 {
+			mem.load(CODE_BASE, &[0xC4, 0xC4, [0, 0xFE][i], 0, 0, 0, 0, 0]);
+			let mut block = compile(&mem);
+			block.entry_eip = addr;
+			block.end_eip = addr + 8;
+			let ppc = cache.install_block(block, |_, _| {}).unwrap();
+			assert_eq!(cache.lookup(addr), Some(ppc));
+		}
+	}
+	let dispatch =
+		unsafe { core::slice::from_raw_parts(cache.dispatch_table_ptr(), DISPATCH_TABLE_LEN) };
+	let mut vm = PpcVm::default();
+	for (i, reason) in [EXIT_BOP, EXIT_UNSIMULATE, EXIT_DISPATCH]
+		.into_iter()
+		.enumerate()
+	{
+		let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+		cpu.regs[REG_EAX] = i as u32;
+		let VmStop::Exit(exit) = vm.run(entry, &mut cpu, &mut mem, cache.code_slice(), dispatch)
+		else {
+			panic!("unexpected memory fault");
+		};
+		assert_eq!(exit.reason, reason);
+		if reason == EXIT_DISPATCH {
+			assert_eq!(exit.next_eip, targets[i]);
+		}
+	}
+	cache.flush_range(targets[1], 1);
+	assert!(cache.lookup(targets[0]).is_none());
+	assert!(cache.lookup(targets[1]).is_none());
+}
+
+#[cfg(feature = "wowppc")]
+#[test]
+fn jit_shared_data_only_translates_native_reads() {
+	use iced_x86::{Decoder, DecoderOptions};
+
+	for (bytes, expected) in [
+		(&[0xF6, 5, 0xF0, 2, 0xFE, 0x7F, 2][..], Some(0xFFFF_E2F0)), // XP heap TEST
+		(&[0x0F, 0xB6, 5, 0x2B, 0, 0xFE, 0x7F], Some(0xFFFF_E02B)),
+		(&[0x0F, 0xB7, 5, 0x2B, 0, 0xFE, 0x7F], None), // overlaps ImageNumberLow
+		(&[0xA1, 0xFD, 2, 0xFE, 0x7F], None),          // overlaps syscall gate
+		(&[0xA1, 0xFE, 0x0F, 0xFE, 0x7F], None),       // crosses page
+		(&[0xA3, 8, 0, 0xFE, 0x7F], None),             // store
+		(&[0x64, 0xA1, 8, 0, 0xFE, 0x7F], None),       // FS
+		(&[0x8D, 5, 8, 0, 0xFE, 0x7F], Some(0x7FFE_0008)), // LEA
+	] {
+		let mut instr = Decoder::new(32, bytes, DecoderOptions::NONE).decode();
+		let accepted = super::compile::translate_shared_data(&mut instr);
+		assert_eq!(accepted.then_some(instr.memory_displacement32()), expected);
+	}
+}
+
+#[test]
+fn jit_rep_strings_match_flags_and_partial_counts() {
+	use crate::cpu::{
+		REG_ECX, REG_EDI, REG_ESI,
+		flags::{CF, DF, ZF},
+	};
+
+	for op in [0xA4, 0xA5, 0xAA, 0xAB, 0xA6, 0xAE] {
+		for prefix in [0xF3, 0xF2] {
+			if prefix == 0xF2 && !matches!(op, 0xA6 | 0xAE) {
+				continue;
+			}
+			let code = [
+				prefix, op, 0x0F, 0x92, 0xC2, // setb dl
+				0x0F, 0x94, 0xC6, // sete dh
+			];
+			let mut mem = TestMem::new();
+			mem.load(CODE_BASE, &code);
+			mem.load(CODE_BASE + code.len() as u32, &[0xCC]);
+			assert!(matches!(
+				compile_block(&mem, CODE_BASE, JitHelpers::default()),
+				CompileOutcome::Block(_)
+			));
+			for (count, offset, flags) in [
+				(0, 0, CF | ZF),
+				(1, 0, 0),
+				(7, 0, CF),
+				(6, 1, 0),
+				(7, 0, DF),
+			] {
+				assert_matches_interp(&code, |cpu, mem| {
+					cpu.eflags |= flags;
+					cpu.regs[REG_EAX] = 0xDEAD_BEEF;
+					cpu.regs[REG_ECX] = count;
+					cpu.regs[REG_ESI] = 0x2000 + offset;
+					cpu.regs[REG_EDI] = 0x3000 + offset;
+					mem.load(0x2000, &[0xEF, 0x10, 0x90, 0xEF, 0x44]);
+					mem.load(0x3000, &[0xEF, 0x10, 0xA0, 0xEF, 0]);
+				});
+			}
+		}
+	}
+}
+
+#[test]
+fn jit_rep_scan_restarts_after_budget_and_stops_at_first_nul() {
+	use crate::cpu::{REG_ECX, REG_EDI};
+
+	assert_matches_interp(&[0xF2, 0xAE], |cpu, mem| {
+		cpu.regs[REG_ECX] = u32::MAX;
+		cpu.regs[REG_EDI] = 0x2000;
+		mem.ram[0x2000..0x3400].fill(1);
+	});
+}
+
+#[test]
+fn jit_rep_copy_fault_keeps_first_uncommitted_element() {
+	use crate::cpu::{REG_ECX, REG_EDI, REG_ESI};
+	let mut mem = TestMem::new();
+	mem.load(CODE_BASE, &[0xF3, 0xA4, 0xCC]); // rep movsb
+	let CompileOutcome::Block(block) = compile_block(&mem, CODE_BASE, JitHelpers::default()) else {
+		panic!("expected compiled REP MOVSB");
+	};
+	let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+	cpu.regs[REG_ECX] = 4;
+	cpu.regs[REG_ESI] = 0x2000;
+	cpu.regs[REG_EDI] = 0x000E_FFFE;
+	mem.ram.resize(0x000F_0000, 0);
+	mem.load(0x2000, &[1, 2, 3, 4]);
+	let mut vm = PpcVm::default();
+	let VmStop::Fault { iar } = vm.run(VM_CODE_VA, &mut cpu, &mut mem, &block.code, &[]) else {
+		panic!("expected fault");
+	};
+	assert!(
+		block
+			.faults
+			.iter()
+			.any(|f| f.ppc_pc == iar - VM_CODE_VA && f.x86_eip == CODE_BASE)
+	);
+	assert_eq!(&mem.ram[0x000E_FFFE..], &[1, 2]);
+	assert_eq!(vm.gpr[x86_gpr(REG_ECX) as usize], 2);
+	assert_eq!(vm.gpr[x86_gpr(REG_ESI) as usize], 0x2002);
+	assert_eq!(vm.gpr[x86_gpr(REG_EDI) as usize], 0x000F_0000);
 }

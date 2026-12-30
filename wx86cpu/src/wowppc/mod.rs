@@ -16,7 +16,6 @@ use core::{
 
 // XP SP1 stubs call 0x7FFE0300 directly. Skip the return addresses from
 // both the application and the syscall stub to find the first argument.
-#[cfg(any(test, all(target_arch = "powerpc", target_os = "windows")))]
 #[inline]
 pub(crate) fn x86_shared_byte(offset: usize) -> Option<u8> {
 	const GATE: [u8; 7] = [
@@ -212,21 +211,35 @@ pub const GCL_WNDPROC: i32 = -24;
 /// `user32.dll`'s matching tables.
 #[derive(Clone, Copy)]
 pub struct UserPfnTable {
-	pub ppc: [u32; USER_PFN_COUNT],
+	ppc_min: u32,
+	ppc_max: u32,
+	ppc: [u32; USER_PFN_COUNT],
 	pub x86: [u32; USER_PFN_COUNT],
 }
 
 impl UserPfnTable {
 	pub const fn zeroed() -> Self {
 		Self {
+			ppc_min: u32::MAX,
+			ppc_max: 0,
 			ppc: [0; USER_PFN_COUNT],
 			x86: [0; USER_PFN_COUNT],
 		}
 	}
 
+	// This table is populated once. Most dispatcher entries are nowhere
+	// near native USER32, so avoid scanning 53 pointers on each transition.
+	pub fn set_ppc(&mut self, index: usize, addr: u32) {
+		self.ppc[index] = addr;
+		if addr != 0 {
+			self.ppc_min = self.ppc_min.min(addr);
+			self.ppc_max = self.ppc_max.max(addr);
+		}
+	}
+
 	#[must_use]
 	pub fn ppc_to_x86(&self, addr: u32) -> Option<u32> {
-		if addr == 0 {
+		if addr < self.ppc_min || addr > self.ppc_max {
 			return None;
 		}
 		for i in 0..USER_PFN_COUNT {
@@ -385,15 +398,15 @@ mod tests {
 	fn user_pfn_table_roundtrips_and_disambiguates_folded_fnids() {
 		let mut tbl = UserPfnTable::zeroed();
 		// DefWindowProcA/W at slot 4
-		tbl.ppc[4] = 0x77D1_0004;
+		tbl.set_ppc(4, 0x77D1_0004);
 		tbl.x86[4] = 0x7E42_C17E;
-		tbl.ppc[22 + 4] = 0x77D2_0004;
+		tbl.set_ppc(22 + 4, 0x77D2_0004);
 		tbl.x86[22 + 4] = 0x7E42_8D20;
 		// ComboListBoxWndProcW (slot 9) and ListBoxWndProcW (slot 12) share one
 		// ICF-folded x86 address but have distinct PPC addresses.
-		tbl.ppc[22 + 9] = 0x77D2_0009;
+		tbl.set_ppc(22 + 9, 0x77D2_0009);
 		tbl.x86[22 + 9] = 0x7E43_330C;
-		tbl.ppc[22 + 12] = 0x77D2_000C;
+		tbl.set_ppc(22 + 12, 0x77D2_000C);
 		tbl.x86[22 + 12] = 0x7E43_330C;
 
 		assert_eq!(tbl.ppc_to_x86(0x77D1_0004), Some(0x7E42_C17E));

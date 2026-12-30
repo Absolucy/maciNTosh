@@ -261,6 +261,14 @@ impl PpcEmitter {
 		self.emit(Self::xo_form(31, rt, ra, rb, false, 11, false));
 	}
 
+	pub fn divw(&mut self, rt: u8, ra: u8, rb: u8) {
+		self.emit(Self::xo_form(31, rt, ra, rb, false, 491, false));
+	}
+
+	pub fn divwu(&mut self, rt: u8, ra: u8, rb: u8) {
+		self.emit(Self::xo_form(31, rt, ra, rb, false, 459, false));
+	}
+
 	pub fn add_imm32(&mut self, rt: u8, ra: u8, imm: u32) {
 		if imm == 0 {
 			self.mr(rt, ra);
