@@ -11,8 +11,8 @@ use crate::{
 		LAZY_INC16, LAZY_LOGIC8, LAZY_LOGIC16, LAZY_LOGIC32, LAZY_SAR8, LAZY_SAR16, LAZY_SHL8,
 		LAZY_SHL16, LAZY_SHR8, LAZY_SHR16, LAZY_SUB8, LAZY_SUB16, LAZY_SUB32,
 		ppc::{
-			BO_FALSE, BO_TRUE, CR0_EQ, CR0_GT, CR0_LT, R_EFLAGS, R_LAZY_LHS, R_LAZY_OP, R_LAZY_RES,
-			R_LAZY_RHS, R_S5, R_S6,
+			BO_FALSE, BO_TRUE, BranchFixup, CR0_EQ, CR0_GT, CR0_LT, R_EFLAGS, R_LAZY_LHS,
+			R_LAZY_OP, R_LAZY_RES, R_LAZY_RHS, R_S5, R_S6,
 		},
 	},
 };
@@ -25,6 +25,33 @@ const SIGNED: u8 = 6;
 const UNSIGNED: u8 = 7;
 
 impl<T: BlockTarget> BlockCompiler<'_, T> {
+	/// A three-way comparison can branch to another Jcc in a different
+	/// block. Reuse the pinned operands on that edge. Other predecessors
+	/// still use the normal EFLAGS path, including direct trampoline entry.
+	pub(super) fn incoming_comparison(&mut self, cc: u8) -> Option<(BranchFixup, BranchFixup)> {
+		if self.lazy != LazyState::Unknown || !matches!(cc, 2 | 3 | 6 | 7) {
+			return None;
+		}
+		self.em.cmpwi(R_LAZY_OP, LAZY_SUB32 as i16);
+		let other = self.em.bne_placeholder();
+		// SBB shares the SUB tag. An incoming borrow changes the result.
+		self.em.sub(R_S5, R_LAZY_LHS, R_LAZY_RHS);
+		self.em.cmpw(R_S5, R_LAZY_RES);
+		let borrow = self.em.bne_placeholder();
+		self.em.cmplw(R_LAZY_LHS, R_LAZY_RHS);
+		let taken = match cc {
+			2 => self.em.blt_placeholder(),
+			3 => self.em.bge_placeholder(),
+			6 => self.em.ble_placeholder(),
+			7 => self.em.bgt_placeholder(),
+			_ => unreachable!(),
+		};
+		let fallthrough = self.em.b_placeholder();
+		self.em.patch_here(other);
+		self.em.patch_here(borrow);
+		Some((taken, fallthrough))
+	}
+
 	/// Return the PPC branch option and condition bit, or fall back to
 	/// architectural EFLAGS for conditions such as parity and overflow.
 	pub(super) fn deferred_condition(&mut self, cc: u8) -> Option<(u8, u8)> {

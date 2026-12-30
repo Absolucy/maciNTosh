@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+mod comparisons;
 mod lazy;
 mod scalar;
 mod transfers;
@@ -154,7 +155,9 @@ impl PpcVm {
 		dispatch: &[DispatchEntry],
 		addr: u32,
 	) -> Option<u8> {
-		if addr >= VM_CPU_VA {
+		if (0x000F_0000..0x5000_0000).contains(&addr) {
+			None
+		} else if addr >= VM_CPU_VA {
 			let word = self.read_mem_u32(mem, cpu, dispatch, addr & !3)?;
 			Some((word >> ((addr & 3) * 8)) as u8)
 		} else {

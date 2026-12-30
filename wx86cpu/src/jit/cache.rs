@@ -6,7 +6,7 @@ use crate::jit::{
 	DISPATCH_TABLE_LEN, DispatchEntry, EXIT_BUDGET, FaultEntry,
 	compile::{CHAIN_SLOT_ID_INSN, CHAIN_SLOT_INSNS, CompiledBlockBuf},
 	dispatch_index,
-	ppc::{BO_FALSE, CR0_GT, PpcEmitter, R_BUDGET, R_S1, R_S2},
+	ppc::{BO_FALSE, BO_TRUE, CR0_GT, PpcEmitter, R_BUDGET, R_S1, R_S2},
 };
 use alloc::{boxed::Box, vec::Vec};
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -341,10 +341,17 @@ impl JitCache {
 		let words = unsafe { core::slice::from_raw_parts_mut(slot_ptr, CHAIN_SLOT_INSNS) };
 		// +5: li r4, EXIT_BUDGET
 		words[5] = (14 << 26) | (u32::from(R_S1) << 21) | (EXIT_BUDGET & 0xFFFF);
-		// +2: b target_ppc
-		words[2] = PpcEmitter::encode_b(rel);
-		// +1: ble +8 (skip over `b target_ppc` to budget exit at +3)
-		words[1] = PpcEmitter::encode_bc(BO_FALSE, CR0_GT, 8);
+		// The conditional branch at +1 is one word earlier than the long
+		// branch at +2. Nearby targets need only bgt on the hot path.
+		// Both forms resume at +3 when the budget runs out.
+		let conditional_rel = rel + 4;
+		if i16::try_from(conditional_rel).is_ok() {
+			words[2] = 0x6000_0000; // nop
+			words[1] = PpcEmitter::encode_bc(BO_TRUE, CR0_GT, conditional_rel);
+		} else {
+			words[2] = PpcEmitter::encode_b(rel);
+			words[1] = PpcEmitter::encode_bc(BO_FALSE, CR0_GT, 8);
+		}
 		// +0: addic. r29, r29, -1
 		words[0] = (13 << 26) | (u32::from(R_BUDGET) << 21) | (u32::from(R_BUDGET) << 16) | 0xFFFF;
 		// Touch both words of every touched 8-byte swizzle pair (MSR[LE]=1 XORs
@@ -363,5 +370,55 @@ impl JitCache {
 			unsafe { self.code_base.add(pair_start) },
 			(pair_end - pair_start) * 4,
 		);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::JitCache;
+	use crate::jit::compile::{CHAIN_SLOT_INSNS, ChainSlotDesc, CompiledBlockBuf};
+
+	fn patch(displacement: i32) -> [u32; CHAIN_SLOT_INSNS] {
+		const BASE: u32 = 0x7000_0000;
+		const TARGET: u32 = 0x1234_5678;
+		let mut code = [0u32; CHAIN_SLOT_INSNS];
+		let mut cache = JitCache::new(code.as_mut_ptr(), BASE, code.len());
+		let mut slot = vec![0x6000_0000; CHAIN_SLOT_INSNS];
+		slot[3..6].copy_from_slice(&[0x3C60_1234, 0x6063_5678, 0x3880_0002]);
+		let block = CompiledBlockBuf {
+			entry_eip: 0x1000,
+			end_eip: 0x1005,
+			code: slot,
+			faults: Vec::new(),
+			chain_slots: vec![ChainSlotDesc {
+				insn_offset: 0,
+				target_eip: TARGET,
+			}],
+		};
+		assert_eq!(cache.install_block(block, |_, _| {}), Some(BASE));
+		let target = (BASE + 4).wrapping_add_signed(displacement);
+		cache.patch_chain_slot(cache.generation(), 0, TARGET, target, |_, _| {});
+		code
+	}
+
+	#[test]
+	fn nearby_chains_use_bgt_and_fall_through_to_the_budget_exit() {
+		for delta in [-0x8000, -4, 0x7FFC] {
+			let code = patch(delta);
+			assert_eq!(code[0], 0x37BD_FFFF); // addic. r29, r29, -1
+			assert_eq!(code[1], 0x4181_0000 | u32::from(delta as u16));
+			assert_eq!(code[2], 0x6000_0000);
+			assert_eq!(code[3..6], [0x3C60_1234, 0x6063_5678, 0x3880_0001]);
+		}
+	}
+
+	#[test]
+	fn farther_chains_use_ble_and_branch_relative_to_the_next_word() {
+		for delta in [-0x8004, 0x8000] {
+			let code = patch(delta);
+			assert_eq!(code[1], 0x4081_0008);
+			assert_eq!(code[2], 0x4800_0000 | ((delta - 4) as u32 & 0x03FF_FFFC));
+			assert_eq!(code[3..6], [0x3C60_1234, 0x6063_5678, 0x3880_0001]);
+		}
 	}
 }

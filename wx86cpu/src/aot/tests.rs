@@ -1043,6 +1043,28 @@ int __stdcall entry(void) {
 	let pe = PeImage::parse(&raw).expect("parse real i386 PE");
 	assert!(pe.entry_point.is_some());
 
+	// Simulate an executable section with a virtual tail, and one
+	// populated entirely by the loader. In both cases the mapped image
+	// stays full sized, but the AOT compiler must stop at the last byte
+	// supplied by the file.
+	let file = PeFile::from_bytes(&raw).unwrap();
+	let text = file
+		.section_headers()
+		.iter()
+		.find(|s| s.name_bytes() == b".text")
+		.unwrap();
+	let start = pe.image_base + text.VirtualAddress;
+	let offset = &text.SizeOfRawData as *const u32 as usize - raw.as_ptr() as usize;
+	for size in [0u32, 3] {
+		let mut partial = raw.clone();
+		partial[offset..offset + 4].copy_from_slice(&size.to_le_bytes());
+		let partial = PeImage::parse(&partial).unwrap();
+		assert_eq!(partial.image.len(), pe.image.len());
+		assert_eq!(partial.is_exec_va(start), size != 0);
+		assert!(!partial.is_exec_va(start + size));
+		assert_eq!(partial.read_u8(start + size), 0);
+	}
+
 	// Verify in-memory `fingerprint_mapped_pe` equals offline
 	// `PeImage::fingerprint`.
 	let mapped_fp = unsafe { fingerprint_mapped_pe(pe.image.as_ptr()) }.expect("mapped fp");

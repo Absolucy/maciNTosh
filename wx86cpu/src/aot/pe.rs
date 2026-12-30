@@ -74,7 +74,11 @@ impl PeImage {
 				} else {
 					sec.SizeOfRawData
 				};
-				let end_rva = sec.VirtualAddress.saturating_add(span).min(size_of_image);
+				// A loader can populate executable zero-fill after the
+				// fingerprint check (e.g. the UPX0 section in FMOD Ex).
+				// Only translate bytes actually present in the file. The
+				// live JIT sees the code once the module has unpacked it.
+				let end_rva = sec.VirtualAddress.saturating_add(span.min(copy_len as u32));
 				if sec.VirtualAddress < end_rva {
 					exec_ranges.push((
 						image_base.wrapping_add(sec.VirtualAddress),

@@ -3,6 +3,7 @@
 extern crate alloc;
 
 mod conditions;
+mod memory;
 mod scalar;
 
 use crate::{
@@ -23,14 +24,15 @@ use crate::{
 			BO_FALSE, BranchFixup, CR0_EQ, PpcEmitter, R_BUDGET, R_CPU, R_DISPATCH, R_EAX, R_EBP,
 			R_EBX, R_ECX, R_EDI, R_EDX, R_EFLAGS, R_ESI, R_ESP, R_EXIT, R_FSBASE, R_LAZY_LHS,
 			R_LAZY_OP, R_LAZY_RES, R_LAZY_RHS, R_S0, R_S1, R_S2, R_S3, R_S4, R_S5, R_S6, R_S7,
-			R_S8, R_S9, x86_gpr,
+			R_S8, x86_gpr,
 		},
 	},
 	nt4::BOP_UNSIMULATE,
 };
 use alloc::vec::Vec;
 use iced_x86::{
-	Decoder, DecoderError, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKind, Register,
+	Code, Decoder, DecoderError, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKind,
+	Register,
 };
 
 const MAX_BLOCK_INSNS: usize = 64;
@@ -202,6 +204,24 @@ pub(crate) fn compile_for<T: BlockTarget>(
 		cur_eip = instr.next_ip32();
 		steps.push(DecodedStep::Insn(instr));
 		if is_term {
+			// Three-way comparisons often branch twice on the same CMP.
+			// Only look at bytes already fetched on this page. A taken
+			// branch must never fault fetching its fallthrough.
+			if steps.len() < MAX_BLOCK_INSNS
+				&& jcc_code(instr.mnemonic()).is_some()
+				&& cur_eip & !0xFFF == entry_page
+				&& decoder.can_decode()
+			{
+				let next = decoder.decode();
+				if next.op0_kind() == OpKind::NearBranch32
+					&& jcc_code(next.mnemonic()).is_some()
+					&& is_supported(&next)
+				{
+					target.decoded(&decoder, &next);
+					cur_eip = next.next_ip32();
+					steps.push(DecodedStep::Insn(next));
+				}
+			}
 			break;
 		}
 	}
@@ -244,6 +264,7 @@ pub(crate) fn compile_for<T: BlockTarget>(
 		lazy: LazyState::Unknown,
 		live_cr: 0,
 		esp_aligned: false,
+		unaligned: Vec::new(),
 	};
 
 	if needs_mxcsr_guard {
@@ -284,6 +305,16 @@ pub(crate) fn compile_for<T: BlockTarget>(
 					i += 2;
 					continue;
 				}
+				if let Some(cc) = jcc_code(insn.mnemonic())
+					&& let Some(DecodedStep::Insn(second)) = steps.get(i + 1)
+				{
+					// Both tests run before any exit slot changes CR0.
+					let taken = c.emit_branch_cc_true(cc);
+					terminated = c.emit_insn(second, flags_needed[i + 1]);
+					c.em.patch_here(taken);
+					c.emit_chain_exit(insn.near_branch32());
+					break;
+				}
 				terminated = c.emit_insn(insn, flags_needed[i]);
 				i += 1;
 				if terminated {
@@ -301,6 +332,7 @@ pub(crate) fn compile_for<T: BlockTarget>(
 		}
 	}
 
+	c.emit_unaligned_paths();
 	CompileOutcome::Block(CompiledBlockBuf {
 		entry_eip,
 		end_eip: cur_eip,
@@ -366,7 +398,21 @@ fn x87_helper(instr: &Instruction) -> Option<u32> {
 	}
 }
 
+/// Only the plain 32-bit address forms. The MOVSW operand-size prefix
+/// accounts for its extra byte. SSE2 MOVSD has a different instruction code.
+fn single_movs(instr: &Instruction) -> Option<Width> {
+	match (instr.code(), instr.len()) {
+		(Code::Movsb_m8_m8, 1) => Some(Width::B8),
+		(Code::Movsw_m16_m16, 2) => Some(Width::B16),
+		(Code::Movsd_m32_m32, 1) => Some(Width::B32),
+		_ => None,
+	}
+}
+
 fn is_supported(instr: &Instruction) -> bool {
+	if single_movs(instr).is_some() {
+		return true;
+	}
 	if instr.has_rep_prefix() || instr.has_repne_prefix() {
 		// Only the two-byte forms use the default address size, plain
 		// segments and no extra prefixes. This also excludes SSE2 MOVSD.
@@ -659,7 +705,7 @@ fn is_terminator(instr: &Instruction) -> bool {
 
 fn may_fault(instr: &Instruction) -> bool {
 	// String operands are implicit. An empty comparison preserves flags.
-	if instr.has_rep_prefix() || instr.has_repne_prefix() {
+	if instr.has_rep_prefix() || instr.has_repne_prefix() || single_movs(instr).is_some() {
 		return true;
 	}
 	if matches!(
@@ -938,6 +984,7 @@ struct BlockCompiler<'a, T> {
 	lazy: LazyState,
 	live_cr: u8,
 	esp_aligned: bool,
+	unaligned: Vec<memory::Unaligned>,
 }
 
 impl<T: BlockTarget> BlockCompiler<'_, T> {
@@ -1040,7 +1087,7 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			insn_offset,
 			target_eip,
 		});
-		// +0..+2: patched to `addic. r29, r29, -1; ble +8; b target_ppc`
+		// +0..+2: decrement the budget, then bgt/nop or ble/b by distance.
 		self.em.nop();
 		self.em.nop();
 		self.em.nop();
@@ -1255,108 +1302,11 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		}
 	}
 
-	// PowerPC little-endian mode (MSR_LE=1) cannot execute unaligned
-	// lwz/lhz/stw/sth natively: real G4 hardware traps into NT4's slow
-	// KiEmulateReference handler, and QEMU's LE address-munge corrupts
-	// unaligned words crossing an 8-byte boundary. Fast-path naturally aligned
-	// accesses and assemble unaligned ones byte-by-byte.
-	fn emit_load_mem(&mut self, x86_eip: u32, addr_reg: u8, w: Width, dst: u8) {
-		match w {
-			Width::B8 => {
-				self.record_fault(x86_eip);
-				self.em.lbz(dst, addr_reg, 0);
-			}
-			Width::B16 => {
-				self.em.andi_dot(R_S8, addr_reg, 1);
-				let slow = self.em.bne_placeholder();
-				self.record_fault(x86_eip);
-				self.em.lhz(dst, addr_reg, 0);
-				let done = self.em.b_placeholder();
-				self.em.patch_here(slow);
-				self.record_fault(x86_eip);
-				self.em.lbz(R_S8, addr_reg, 0);
-				self.record_fault(x86_eip);
-				self.em.lbz(R_S9, addr_reg, 1);
-				self.em.rlwimi(R_S8, R_S9, 8, 16, 23);
-				self.em.mr(dst, R_S8);
-				self.em.patch_here(done);
-			}
-			Width::B32 => {
-				self.em.andi_dot(R_S8, addr_reg, 3);
-				let slow = self.em.bne_placeholder();
-				self.record_fault(x86_eip);
-				self.em.lwz(dst, addr_reg, 0);
-				let done = self.em.b_placeholder();
-				self.em.patch_here(slow);
-				self.record_fault(x86_eip);
-				self.em.lbz(R_S8, addr_reg, 0);
-				self.record_fault(x86_eip);
-				self.em.lbz(R_S9, addr_reg, 1);
-				self.em.rlwimi(R_S8, R_S9, 8, 16, 23);
-				self.record_fault(x86_eip);
-				self.em.lbz(R_S9, addr_reg, 2);
-				self.em.rlwimi(R_S8, R_S9, 16, 8, 15);
-				self.record_fault(x86_eip);
-				self.em.lbz(R_S9, addr_reg, 3);
-				self.em.rlwimi(R_S8, R_S9, 24, 0, 7);
-				self.em.mr(dst, R_S8);
-				self.em.patch_here(done);
-			}
-		}
-	}
-
-	fn emit_store_mem(&mut self, x86_eip: u32, addr_reg: u8, w: Width, val_reg: u8) {
-		match w {
-			Width::B8 => {
-				self.record_fault(x86_eip);
-				self.em.stb(val_reg, addr_reg, 0);
-			}
-			Width::B16 => {
-				self.em.andi_dot(R_S8, addr_reg, 1);
-				let slow = self.em.bne_placeholder();
-				self.record_fault(x86_eip);
-				self.em.sth(val_reg, addr_reg, 0);
-				let done = self.em.b_placeholder();
-				self.em.patch_here(slow);
-				self.record_fault(x86_eip);
-				self.em.stb(val_reg, addr_reg, 0);
-				self.em.srwi(R_S8, val_reg, 8);
-				self.record_fault(x86_eip);
-				self.em.stb(R_S8, addr_reg, 1);
-				self.em.patch_here(done);
-			}
-			Width::B32 => {
-				self.em.andi_dot(R_S8, addr_reg, 3);
-				let slow = self.em.bne_placeholder();
-				self.record_fault(x86_eip);
-				self.em.stw(val_reg, addr_reg, 0);
-				let done = self.em.b_placeholder();
-				self.em.patch_here(slow);
-				self.record_fault(x86_eip);
-				self.em.stb(val_reg, addr_reg, 0);
-				self.em.srwi(R_S8, val_reg, 8);
-				self.record_fault(x86_eip);
-				self.em.stb(R_S8, addr_reg, 1);
-				self.em.srwi(R_S8, val_reg, 16);
-				self.record_fault(x86_eip);
-				self.em.stb(R_S8, addr_reg, 2);
-				self.em.srwi(R_S8, val_reg, 24);
-				self.record_fault(x86_eip);
-				self.em.stb(R_S8, addr_reg, 3);
-				self.em.patch_here(done);
-			}
-		}
-	}
-
 	/// Reads operand `idx` into `dst`. May clobber `tmp` if operand is Memory.
 	fn emit_read_op(&mut self, instr: &Instruction, idx: u32, dst: u8, tmp: u8) {
 		match instr.op_kind(idx) {
 			OpKind::Register => self.emit_read_reg(instr.op_register(idx), dst),
-			OpKind::Memory => {
-				self.emit_linear_addr(instr, tmp, dst);
-				let w = mem_width(instr.memory_size());
-				self.emit_load_mem(instr.ip32(), tmp, w, dst);
-			}
+			OpKind::Memory => self.load_operand(instr, dst, tmp, R_S8),
 			OpKind::Immediate8 => self.em.li32(dst, u32::from(instr.immediate8())),
 			OpKind::Immediate8_2nd => self.em.li32(dst, u32::from(instr.immediate8_2nd())),
 			OpKind::Immediate16 => self.em.li32(dst, u32::from(instr.immediate16())),
@@ -1375,9 +1325,7 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		match instr.op_kind(idx) {
 			OpKind::Register => self.emit_write_reg(instr.op_register(idx), val_reg),
 			OpKind::Memory => {
-				self.emit_linear_addr(instr, tmp1, tmp2);
-				let w = mem_width(instr.memory_size());
-				self.emit_store_mem(instr.ip32(), tmp1, w, val_reg);
+				self.store_operand(instr, val_reg, tmp1, tmp2);
 			}
 			_ => {}
 		}
@@ -1853,6 +1801,21 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			return false;
 		}
 
+		if let Some(width) = single_movs(instr) {
+			// XP's CRT interleaves single MOVSDs and pushes. Neither
+			// pointer advances until both memory accesses have succeeded.
+			self.emit_load_mem(ip, R_ESI, width, R_S0);
+			self.emit_store_mem(ip, R_EDI, width, R_S0);
+			// delta = size - (DF ? 2 * size : 0)
+			let bit = (width.bytes() * 2).trailing_zeros() as u8;
+			let shift = 32 - DF.trailing_zeros() as u8 + bit;
+			self.em.rlwinm(R_S1, R_EFLAGS, shift, 31 - bit, 31 - bit);
+			self.em.subfic(R_S1, R_S1, width.bytes() as i16);
+			self.em.add(R_ESI, R_ESI, R_S1);
+			self.em.add(R_EDI, R_EDI, R_S1);
+			return false;
+		}
+
 		if instr.has_lock_prefix()
 			|| matches!(m, Mnemonic::Xadd | Mnemonic::Cmpxchg)
 			|| (m == Mnemonic::Xchg
@@ -1868,14 +1831,17 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsx if self.try_register_move(instr) => {
 				false
 			}
-			Mnemonic::Mov => {
-				self.emit_read_op(instr, 1, R_S0, R_S4);
-				self.emit_write_op(instr, 0, R_S0, R_S4, R_S5);
+			Mnemonic::Mov | Mnemonic::Movzx
+				if instr.op1_kind() == OpKind::Memory && op_width(instr, 0) == Width::B32 =>
+			{
+				// A narrow load already zero extends. Keep the guest register
+				// intact until the entire operand has been fetched.
+				let dst = x86_gpr(reg_base_idx(instr.op0_register()).expect("MOV to GPR"));
+				self.load_operand(instr, dst, R_S4, R_S0);
 				false
 			}
-			Mnemonic::Movzx => {
+			Mnemonic::Mov | Mnemonic::Movzx => {
 				self.emit_read_op(instr, 1, R_S0, R_S4);
-				// Narrow loads already produce a zero-extended word.
 				self.emit_write_op(instr, 0, R_S0, R_S4, R_S5);
 				false
 			}
@@ -2614,8 +2580,15 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			_ if jcc_code(m).is_some() => {
 				let cc = jcc_code(m).unwrap();
 				let target_eip = instr.near_branch32();
+				let incoming = self.incoming_comparison(cc);
 				let taken = self.emit_branch_cc_true(cc);
+				if let Some((_, fallthrough)) = incoming {
+					self.em.patch_here(fallthrough);
+				}
 				self.emit_chain_exit(next_eip);
+				if let Some((matched, _)) = incoming {
+					self.em.patch_here(matched);
+				}
 				self.em.patch_here(taken);
 				self.emit_chain_exit(target_eip);
 				true
