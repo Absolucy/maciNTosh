@@ -182,6 +182,99 @@ impl ExceptionRecord {
 	}
 }
 
+pub const USER_PFN_COUNT: usize = 53;
+pub const FNID_START: u16 = 0x029A;
+pub const FNID_CONTROLEND: u16 = 0x02A9;
+pub const FNID_EDIT: u32 = 0x02A5;
+pub const FNID_CALLWINDOWPROC: u32 = 0x02B3;
+pub const GWL_WNDPROC: i32 = -4;
+pub const GCL_WNDPROC: i32 = -24;
+
+/// Bidirectional mapping between win32k's shared PPC `gpsi->apfnClient*`
+/// (22 ANSI + 22 Unicode + 9 control worker pointers) and retail x86
+/// `user32.dll`'s matching tables.
+#[derive(Clone, Copy)]
+pub struct UserPfnTable {
+	pub ppc: [u32; USER_PFN_COUNT],
+	pub x86: [u32; USER_PFN_COUNT],
+}
+
+impl UserPfnTable {
+	pub const fn zeroed() -> Self {
+		Self {
+			ppc: [0; USER_PFN_COUNT],
+			x86: [0; USER_PFN_COUNT],
+		}
+	}
+
+	#[must_use]
+	pub fn ppc_to_x86(&self, addr: u32) -> Option<u32> {
+		if addr == 0 {
+			return None;
+		}
+		for i in 0..USER_PFN_COUNT {
+			if self.ppc[i] == addr && self.x86[i] != 0 {
+				return Some(self.x86[i]);
+			}
+		}
+		None
+	}
+
+	#[must_use]
+	pub fn x86_to_ppc(
+		&self,
+		addr: u32,
+		fnid: Option<u16>,
+		prefer_ansi: Option<bool>,
+	) -> Option<u32> {
+		if addr == 0 {
+			return None;
+		}
+		// MSVC folds identical functions like ComboListBoxWndProc and
+		// ListBoxWndProc to one x86 address while PPC keeps them separate, so
+		// prefer the exact FNID slot first when known.
+		if let Some(f) = fnid
+			&& (FNID_START..=FNID_CONTROLEND).contains(&f)
+		{
+			let slot = (f - FNID_START) as usize;
+			let pair = if prefer_ansi == Some(false) {
+				[22 + slot, slot]
+			} else {
+				[slot, 22 + slot]
+			};
+			for idx in pair {
+				if self.x86[idx] == addr && self.ppc[idx] != 0 {
+					return Some(self.ppc[idx]);
+				}
+			}
+		}
+		if prefer_ansi == Some(false) {
+			for i in 22..44 {
+				if self.x86[i] == addr && self.ppc[i] != 0 {
+					return Some(self.ppc[i]);
+				}
+			}
+			for i in 0..22 {
+				if self.x86[i] == addr && self.ppc[i] != 0 {
+					return Some(self.ppc[i]);
+				}
+			}
+			for i in 44..USER_PFN_COUNT {
+				if self.x86[i] == addr && self.ppc[i] != 0 {
+					return Some(self.ppc[i]);
+				}
+			}
+		} else {
+			for i in 0..USER_PFN_COUNT {
+				if self.x86[i] == addr && self.ppc[i] != 0 {
+					return Some(self.ppc[i]);
+				}
+			}
+		}
+		None
+	}
+}
+
 pub const PENDING_THREAD_MAGIC: u32 = 0x5750_5448; // "WPTH"
 
 /// Per-thread x86 startup state parked at the top of the new thread's native
@@ -266,8 +359,49 @@ const _: () = {
 
 #[cfg(test)]
 mod tests {
-	use super::{InitialTeb, PENDING_THREAD_MAGIC, PendingThread, X86Context};
+	use super::{
+		FNID_START, InitialTeb, PENDING_THREAD_MAGIC, PendingThread, UserPfnTable, X86Context,
+	};
 	use core::ptr::null_mut;
+
+	#[test]
+	fn user_pfn_table_roundtrips_and_disambiguates_folded_fnids() {
+		let mut tbl = UserPfnTable::zeroed();
+		// DefWindowProcA/W at slot 4
+		tbl.ppc[4] = 0x77D1_0004;
+		tbl.x86[4] = 0x7E42_C17E;
+		tbl.ppc[22 + 4] = 0x77D2_0004;
+		tbl.x86[22 + 4] = 0x7E42_8D20;
+		// ComboListBoxWndProcW (slot 9) and ListBoxWndProcW (slot 12) share one
+		// ICF-folded x86 address but have distinct PPC addresses.
+		tbl.ppc[22 + 9] = 0x77D2_0009;
+		tbl.x86[22 + 9] = 0x7E43_330C;
+		tbl.ppc[22 + 12] = 0x77D2_000C;
+		tbl.x86[22 + 12] = 0x7E43_330C;
+
+		assert_eq!(tbl.ppc_to_x86(0x77D1_0004), Some(0x7E42_C17E));
+		assert_eq!(tbl.ppc_to_x86(0x77D2_0009), Some(0x7E43_330C));
+		assert_eq!(tbl.ppc_to_x86(0x77D2_000C), Some(0x7E43_330C));
+		assert_eq!(tbl.ppc_to_x86(0), None);
+		assert_eq!(tbl.ppc_to_x86(0x1234_5678), None);
+
+		assert_eq!(
+			tbl.x86_to_ppc(0x7E42_C17E, None, Some(true)),
+			Some(0x77D1_0004)
+		);
+		assert_eq!(
+			tbl.x86_to_ppc(0x7E42_8D20, None, Some(false)),
+			Some(0x77D2_0004)
+		);
+		assert_eq!(
+			tbl.x86_to_ppc(0x7E43_330C, Some(FNID_START + 9), None),
+			Some(0x77D2_0009)
+		);
+		assert_eq!(
+			tbl.x86_to_ppc(0x7E43_330C, Some(FNID_START + 12), None),
+			Some(0x77D2_000C)
+		);
+	}
 
 	#[test]
 	fn pending_threads_survive_concurrent_creation_and_out_of_order_start() {

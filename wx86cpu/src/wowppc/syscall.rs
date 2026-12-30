@@ -5,11 +5,15 @@ use crate::{
 	cpu::{CpuState, REG_EAX, REG_EDX},
 	jit::ContextPpc,
 	wowppc::{
-		CURRENT_PROCESS, CURRENT_THREAD, ExceptionRecord, InitialTeb, IoStatusBlock, MEM_COMMIT,
-		MEM_RELEASE, MEM_RESERVE, ObjectAttributes, PAGE_READWRITE, PENDING_THREAD_MAGIC,
-		PendingThread, STATUS_NOT_IMPLEMENTED, STATUS_OBJECT_NAME_NOT_FOUND,
-		STATUS_OBJECT_PATH_NOT_FOUND, STATUS_SUCCESS, UnicodeString, X86Context,
-		exports::{WowPpcThread, flush_jit_range, push_x86_exception_frame, set_gpsi},
+		CURRENT_PROCESS, CURRENT_THREAD, ExceptionRecord, FNID_CALLWINDOWPROC, FNID_EDIT,
+		GCL_WNDPROC, GWL_WNDPROC, InitialTeb, IoStatusBlock, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
+		ObjectAttributes, PAGE_READWRITE, PENDING_THREAD_MAGIC, PendingThread,
+		STATUS_NOT_IMPLEMENTED, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
+		STATUS_SUCCESS, UnicodeString, X86Context,
+		exports::{
+			WowPpcThread, flush_jit_range, push_x86_exception_frame, set_gpsi,
+			translate_ppc_user_pfn, translate_x86_user_pfn,
+		},
 		nt::{
 			DbgPrint, NtAllocateVirtualMemory, NtFlushInstructionCache, NtFreeVirtualMemory,
 			NtTerminateProcess, NtTestAlert, log_hex,
@@ -59,7 +63,13 @@ pub const SYS_SET_INFORMATION_FILE: u32 = 0x00E0;
 pub const SYS_SET_INFORMATION_PROCESS: u32 = 0x00E4;
 pub const SYS_SET_VOLUME_INFORMATION_FILE: u32 = 0x00F8;
 pub const SYS_UNMAP_VIEW_OF_SECTION: u32 = 0x010B;
+pub const SYS_USER_GET_CLASS_INFO: u32 = 0x1183;
+pub const SYS_USER_GET_CPD: u32 = 0x118E;
 pub const SYS_USER_INITIALIZE_CLIENT_PFN_ARRAYS: u32 = 0x11BF;
+pub const SYS_USER_MESSAGE_CALL: u32 = 0x11CC;
+pub const SYS_USER_REGISTER_CLASS_EX_WOW: u32 = 0x11E8;
+pub const SYS_USER_SET_CLASS_LONG: u32 = 0x11FA;
+pub const SYS_USER_SET_WINDOW_LONG: u32 = 0x1220;
 
 static CSR_REMOTE_DELTA: AtomicU32 = AtomicU32::new(0);
 static KSECDD_RNG_SEQ: AtomicU32 = AtomicU32::new(1);
@@ -860,6 +870,119 @@ pub unsafe fn dispatch_int2e(thread: *mut WowPpcThread) -> SyscallAction {
 			// Never let an x86 process overwrite win32k's shared PPC
 			// gpsi->apfnClient*.
 			STATUS_SUCCESS
+		}
+
+		SYS_USER_REGISTER_CLASS_EX_WOW => {
+			// Translate x86 user32.dll built-in WndProcs (from
+			// RW_RegisterControls or apps registering DefWindowProcA/W) to
+			// win32k's canonical PPC gpsi->apfnClient* entries so
+			// MapClientToServerPfn and MapClientNeuterToClientPfn match.
+			let wc_ptr = unsafe { read_unaligned(args) };
+			if wc_ptr != 0 {
+				let lpfn = unsafe { read_unaligned((wc_ptr + 8) as *const u32) };
+				let fnid = (unsafe { read_unaligned(args.add(4)) } & 0xFFFF) as u16;
+				if let Some(ppc_pfn) = translate_x86_user_pfn(lpfn, Some(fnid), None) {
+					let mut local_wc = [0u32; 12];
+					for (i, slot) in local_wc.iter_mut().enumerate() {
+						*slot = unsafe { read_unaligned((wc_ptr + (i as u32) * 4) as *const u32) };
+					}
+					local_wc[2] = ppc_pfn;
+					let mut local_args = [0u32; 7];
+					for (i, slot) in local_args.iter_mut().enumerate() {
+						*slot = unsafe { read_unaligned(args.add(i)) };
+					}
+					local_args[0] = local_wc.as_ptr() as u32;
+					unsafe { raw_syscall(num, local_args.as_ptr(), 7) }
+				} else {
+					unsafe { raw_syscall(num, args, words) }
+				}
+			} else {
+				unsafe { raw_syscall(num, args, words) }
+			}
+		}
+
+		SYS_USER_GET_CLASS_INFO => {
+			let wc_ptr = unsafe { read_unaligned(args.add(2)) };
+			let st = unsafe { raw_syscall(num, args, words) };
+			if st != 0 && wc_ptr != 0 {
+				let lpfn = unsafe { read_unaligned((wc_ptr + 8) as *const u32) };
+				if let Some(x86_pfn) = translate_ppc_user_pfn(lpfn) {
+					unsafe {
+						write_unaligned((wc_ptr + 8) as *mut u32, x86_pfn);
+					}
+				}
+			}
+			st
+		}
+
+		SYS_USER_SET_WINDOW_LONG | SYS_USER_SET_CLASS_LONG => {
+			let want_idx = if num == SYS_USER_SET_WINDOW_LONG {
+				GWL_WNDPROC
+			} else {
+				GCL_WNDPROC
+			};
+			let n_index = unsafe { read_unaligned(args.add(1)) } as i32;
+			if n_index == want_idx {
+				let new_long = unsafe { read_unaligned(args.add(2)) };
+				let b_ansi = unsafe { read_unaligned(args.add(3)) } != 0;
+				let st = if let Some(ppc_pfn) = translate_x86_user_pfn(new_long, None, Some(b_ansi))
+				{
+					let mut local_args = [0u32; 4];
+					for (i, slot) in local_args.iter_mut().enumerate() {
+						*slot = unsafe { read_unaligned(args.add(i)) };
+					}
+					local_args[2] = ppc_pfn;
+					unsafe { raw_syscall(num, local_args.as_ptr(), 4) }
+				} else {
+					unsafe { raw_syscall(num, args, words) }
+				};
+				if let Some(x86_pfn) = translate_ppc_user_pfn(st as u32) {
+					x86_pfn as i32
+				} else {
+					st
+				}
+			} else {
+				unsafe { raw_syscall(num, args, words) }
+			}
+		}
+
+		SYS_USER_MESSAGE_CALL => {
+			let xpfn_proc = unsafe { read_unaligned(args.add(5)) };
+			if xpfn_proc == FNID_CALLWINDOWPROC || xpfn_proc == FNID_EDIT {
+				let x_param = unsafe { read_unaligned(args.add(4)) };
+				let b_ansi = unsafe { read_unaligned(args.add(6)) } != 0;
+				let fnid_hint = if xpfn_proc == FNID_EDIT {
+					Some(FNID_EDIT as u16)
+				} else {
+					None
+				};
+				if let Some(ppc_pfn) = translate_x86_user_pfn(x_param, fnid_hint, Some(b_ansi)) {
+					let mut local_args = [0u32; 7];
+					for (i, slot) in local_args.iter_mut().enumerate() {
+						*slot = unsafe { read_unaligned(args.add(i)) };
+					}
+					local_args[4] = ppc_pfn;
+					unsafe { raw_syscall(num, local_args.as_ptr(), 7) }
+				} else {
+					unsafe { raw_syscall(num, args, words) }
+				}
+			} else {
+				unsafe { raw_syscall(num, args, words) }
+			}
+		}
+
+		SYS_USER_GET_CPD => {
+			let dw_data = unsafe { read_unaligned(args.add(2)) };
+			if let Some(ppc_pfn) = translate_x86_user_pfn(dw_data, None, None) {
+				let mut local_args = [0u32; 3];
+				for (i, slot) in local_args.iter_mut().enumerate() {
+					*slot = unsafe { read_unaligned(args.add(i)) };
+				}
+				local_args[2] = ppc_pfn;
+				unsafe { raw_syscall(num, local_args.as_ptr(), 3) }
+			} else {
+				unsafe { raw_syscall(num, args, words) }
+			}
 		}
 
 		_ => unsafe { raw_syscall(num, args, words) },

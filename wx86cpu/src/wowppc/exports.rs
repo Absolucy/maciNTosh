@@ -20,9 +20,9 @@ use crate::{
 	},
 	wowppc::{
 		CURRENT_PROCESS, ExceptionRecord, FILE_EXECUTE, FILE_READ_DATA, FILE_SHARE_DELETE,
-		FILE_SHARE_READ, FILE_SYNCHRONOUS_IO_NONALERT, IoStatusBlock, MEM_COMMIT, MEM_RESERVE,
-		OBJ_CASE_INSENSITIVE, ObjectAttributes, PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_READWRITE,
-		PEB_FAST_PEB_LOCK_OFFSET, PEB_FAST_PEB_LOCK_ROUTINE_OFFSET,
+		FILE_SHARE_READ, FILE_SYNCHRONOUS_IO_NONALERT, GCL_WNDPROC, GWL_WNDPROC, IoStatusBlock,
+		MEM_COMMIT, MEM_RESERVE, OBJ_CASE_INSENSITIVE, ObjectAttributes, PAGE_EXECUTE_READWRITE,
+		PAGE_GUARD, PAGE_READWRITE, PEB_FAST_PEB_LOCK_OFFSET, PEB_FAST_PEB_LOCK_ROUTINE_OFFSET,
 		PEB_FAST_PEB_UNLOCK_ROUTINE_OFFSET, PEB_IMAGE_BASE_OFFSET,
 		PEB_KERNEL_CALLBACK_TABLE_OFFSET, PEB_LDR_OFFSET, PEB_LOADER_LOCK_OFFSET,
 		PEB_NUMBER_OF_HEAPS_OFFSET, PEB_PROCESS_HEAP_OFFSET, PEB_TLS_BITMAP_BITS_OFFSET,
@@ -31,8 +31,8 @@ use crate::{
 		SECTION_ALL_ACCESS, STATUS_ACCESS_VIOLATION, STATUS_BREAKPOINT, STATUS_ILLEGAL_INSTRUCTION,
 		STATUS_INTEGER_DIVIDE_BY_ZERO, STATUS_INTEGER_OVERFLOW, STATUS_SINGLE_STEP,
 		STATUS_UNSUCCESSFUL, SYNCHRONIZE, TEB_DEALLOCATION_STACK_OFFSET, TEB_PEB_OFFSET,
-		TEB_STACK_BASE_OFFSET, TEB_STACK_LIMIT_OFFSET, TEB_VDM_OFFSET, UnicodeString, VIEW_SHARE,
-		X86Context,
+		TEB_STACK_BASE_OFFSET, TEB_STACK_LIMIT_OFFSET, TEB_VDM_OFFSET, USER_PFN_COUNT,
+		UnicodeString, UserPfnTable, VIEW_SHARE, X86Context,
 		nt::{
 			DbgPrint, NtAllocateVirtualMemory, NtCallbackReturn, NtClose, NtCreateSection,
 			NtDelayExecution, NtMapViewOfSection, NtOpenFile, NtTerminateProcess, NtYieldExecution,
@@ -60,21 +60,51 @@ static X86_USER_APC_DISP: AtomicU32 = AtomicU32::new(0);
 static X86_USER_EXC_DISP: AtomicU32 = AtomicU32::new(0);
 static X86_USER_CB_DISP: AtomicU32 = AtomicU32::new(0);
 static X86_EXIT_TRAMPOLINE: AtomicU32 = AtomicU32::new(0);
+static X86_PFN_RET_TRAMPOLINE: AtomicU32 = AtomicU32::new(0);
 
 static JIT_LOCK: MrswLock = MrswLock::new();
 static mut JIT_CACHE: Option<JitCache> = None;
 
 // 22 apfnClientA + 22 apfnClientW + 9 apfnClientWorker entries from win32k gpsi
 // mapped to retail x86 user32.dll's corresponding client arrays.
-const USER_PFN_COUNT: usize = 53;
 const GPSI_APFN_CLIENT_A_OFFSET: u32 = 0xE8;
 static GPSI_ADDR: AtomicU32 = AtomicU32::new(0);
 static USER_PFNS_READY: AtomicBool = AtomicBool::new(false);
-static mut PPC_USER_PFNS: [u32; USER_PFN_COUNT] = [0; USER_PFN_COUNT];
-static mut X86_USER_PFNS: [u32; USER_PFN_COUNT] = [0; USER_PFN_COUNT];
+static mut USER_PFNS: UserPfnTable = UserPfnTable::zeroed();
+static X86_GET_WIN_LONG_A: AtomicU32 = AtomicU32::new(0);
+static X86_GET_WIN_LONG_W: AtomicU32 = AtomicU32::new(0);
+static X86_GET_CLS_LONG_A: AtomicU32 = AtomicU32::new(0);
+static X86_GET_CLS_LONG_W: AtomicU32 = AtomicU32::new(0);
 
 pub fn set_gpsi(gpsi: u32) {
 	GPSI_ADDR.store(gpsi, Ordering::Release);
+	// PEB->KernelCallbackTable is already set before CsrClientConnectToServer,
+	// so capture the PFN table eagerly before RW_RegisterControls runs.
+	unsafe {
+		ensure_user32_pfns();
+	}
+}
+
+pub unsafe fn ensure_user32_pfns() {
+	if USER_PFNS_READY.load(Ordering::Acquire) {
+		return;
+	}
+	let gpsi = GPSI_ADDR.load(Ordering::Acquire);
+	if gpsi == 0 {
+		return;
+	}
+	let teb = unsafe { nt_current_teb() };
+	let peb = unsafe { read_unaligned(teb.add(TEB_PEB_OFFSET).cast::<u32>()) } as *const u8;
+	if peb.is_null() {
+		return;
+	}
+	let cb_table =
+		unsafe { read_unaligned(peb.add(PEB_KERNEL_CALLBACK_TABLE_OFFSET).cast::<u32>()) };
+	if cb_table != 0 {
+		unsafe {
+			capture_user32_pfns(gpsi, cb_table);
+		}
+	}
 }
 
 /// Finds the mapped x86 `user32.dll` base containing `hint_va` and extracts its
@@ -155,36 +185,79 @@ unsafe fn capture_user32_pfns(gpsi: u32, hint_va: u32) {
 	}
 
 	unsafe {
-		let ppc_dst = &mut *core::ptr::addr_of_mut!(PPC_USER_PFNS);
-		let x86_dst = &mut *core::ptr::addr_of_mut!(X86_USER_PFNS);
+		let tbl = &mut *core::ptr::addr_of_mut!(USER_PFNS);
 		for i in 0..USER_PFN_COUNT {
-			ppc_dst[i] =
+			tbl.ppc[i] =
 				read_unaligned((gpsi + GPSI_APFN_CLIENT_A_OFFSET + (i as u32) * 4) as *const u32);
 		}
 		for i in 0..22 {
-			x86_dst[i] = read_unaligned((x86_a + (i as u32) * 4) as *const u32);
-			x86_dst[22 + i] = read_unaligned((x86_w + (i as u32) * 4) as *const u32);
+			tbl.x86[i] = read_unaligned((x86_a + (i as u32) * 4) as *const u32);
+			tbl.x86[22 + i] = read_unaligned((x86_w + (i as u32) * 4) as *const u32);
 		}
 		for i in 0..9 {
-			x86_dst[44 + i] = read_unaligned((x86_wk + (i as u32) * 4) as *const u32);
+			tbl.x86[44 + i] = read_unaligned((x86_wk + (i as u32) * 4) as *const u32);
+		}
+		for (slot, name) in [
+			(&X86_GET_WIN_LONG_A, b"GetWindowLongA".as_slice()),
+			(&X86_GET_WIN_LONG_W, b"GetWindowLongW".as_slice()),
+			(&X86_GET_CLS_LONG_A, b"GetClassLongA".as_slice()),
+			(&X86_GET_CLS_LONG_W, b"GetClassLongW".as_slice()),
+		] {
+			if let Some(va) = lookup_pe32_export(found_base, name) {
+				slot.store(va, Ordering::Release);
+				flush_jit_range(va, 16);
+			}
 		}
 	}
 	USER_PFNS_READY.store(true, Ordering::Release);
 }
 
 #[inline]
-fn translate_ppc_user_pfn(addr: u32) -> Option<u32> {
+pub fn translate_ppc_user_pfn(addr: u32) -> Option<u32> {
 	if addr == 0 || !USER_PFNS_READY.load(Ordering::Acquire) {
 		return None;
 	}
-	let ppc = unsafe { &*core::ptr::addr_of!(PPC_USER_PFNS) };
-	let x86 = unsafe { &*core::ptr::addr_of!(X86_USER_PFNS) };
-	for i in 0..USER_PFN_COUNT {
-		if ppc[i] == addr && x86[i] != 0 {
-			return Some(x86[i]);
+	let tbl = unsafe { &*core::ptr::addr_of!(USER_PFNS) };
+	tbl.ppc_to_x86(addr)
+}
+
+#[inline]
+pub fn translate_x86_user_pfn(
+	addr: u32,
+	fnid: Option<u16>,
+	prefer_ansi: Option<bool>,
+) -> Option<u32> {
+	if addr == 0 {
+		return None;
+	}
+	if !USER_PFNS_READY.load(Ordering::Acquire) {
+		unsafe {
+			ensure_user32_pfns();
+		}
+		if !USER_PFNS_READY.load(Ordering::Acquire) {
+			return None;
 		}
 	}
-	None
+	let tbl = unsafe { &*core::ptr::addr_of!(USER_PFNS) };
+	tbl.x86_to_ppc(addr, fnid, prefer_ansi)
+}
+
+#[inline]
+fn get_long_wndproc_index(eip: u32) -> Option<i32> {
+	if !USER_PFNS_READY.load(Ordering::Acquire) {
+		return None;
+	}
+	if eip == X86_GET_WIN_LONG_A.load(Ordering::Relaxed)
+		|| eip == X86_GET_WIN_LONG_W.load(Ordering::Relaxed)
+	{
+		Some(GWL_WNDPROC)
+	} else if eip == X86_GET_CLS_LONG_A.load(Ordering::Relaxed)
+		|| eip == X86_GET_CLS_LONG_W.load(Ordering::Relaxed)
+	{
+		Some(GCL_WNDPROC)
+	} else {
+		None
+	}
 }
 
 const NTDLL_X86_PATH: &[u16] = super::utf16::utf16!(r"\??\C:\WINDOWS\SysWOW32\ntdll.dll");
@@ -417,6 +490,8 @@ pub struct WowPpcThread {
 	pub stack_base: u32,
 	pub recovery: *mut PpcRecoveryFrame,
 	pub force_interpret_one: bool,
+	pub pfn_ret_stack: [u32; 8],
+	pub pfn_ret_depth: u8,
 }
 
 #[inline]
@@ -649,6 +724,21 @@ struct WowPpcHost {
 
 impl BopHost for WowPpcHost {
 	fn dispatch_bop(&mut self, cpu: &mut CpuState, bop_addr: u32) {
+		let pfn_ret = X86_PFN_RET_TRAMPOLINE.load(Ordering::Acquire);
+		if pfn_ret != 0 && bop_addr == pfn_ret {
+			// Return-value hook for GetWindowLongA/W(GWL_WNDPROC) and
+			// GetClassLongA/W(GCL_WNDPROC): retail x86 user32.dll reads PPC
+			// PFNs straight from shared gpsi without a syscall.
+			let thread = unsafe { &mut *self.thread };
+			if let Some(x86_pfn) = translate_ppc_user_pfn(cpu.regs[REG_EAX]) {
+				cpu.regs[REG_EAX] = x86_pfn;
+			}
+			if thread.pfn_ret_depth > 0 {
+				thread.pfn_ret_depth -= 1;
+				cpu.eip = thread.pfn_ret_stack[thread.pfn_ret_depth as usize];
+				return;
+			}
+		}
 		unsafe {
 			DbgPrint(
 				c"wowppc: unexpected BOP at %08lx\n".as_ptr().cast::<u8>(),
@@ -754,12 +844,40 @@ unsafe extern "C" fn sim_loop_body(raw_arg: *mut c_void) {
 		if unsafe { (*host_ptr).stop } {
 			return;
 		}
-		let force_t0 = unsafe {
-			let t = &mut *thread_ptr;
-			let f = t.force_interpret_one || (t.cpu.eflags & TF) != 0;
-			t.force_interpret_one = false;
-			f
+		let mut eip = unsafe { (*thread_ptr).cpu.eip };
+		if let Some(x86_pfn) = translate_ppc_user_pfn(eip) {
+			unsafe {
+				(*thread_ptr).cpu.eip = x86_pfn;
+			}
+			eip = x86_pfn;
+		}
+		let hooked_get_long = if let Some(want_idx) = get_long_wndproc_index(eip) {
+			unsafe {
+				let t = &mut *thread_ptr;
+				let esp = t.cpu.regs[REG_ESP];
+				let n_index = read_unaligned((esp + 8) as *const i32);
+				let tramp = X86_PFN_RET_TRAMPOLINE.load(Ordering::Acquire);
+				if n_index == want_idx
+					&& tramp != 0
+					&& (t.pfn_ret_depth as usize) < t.pfn_ret_stack.len()
+				{
+					let real_ret = read_unaligned(esp as *const u32);
+					t.pfn_ret_stack[t.pfn_ret_depth as usize] = real_ret;
+					t.pfn_ret_depth += 1;
+					write_unaligned(esp as *mut u32, tramp);
+				}
+			}
+			true
+		} else {
+			false
 		};
+		let force_t0 = hooked_get_long
+			|| unsafe {
+				let t = &mut *thread_ptr;
+				let f = t.force_interpret_one || (t.cpu.eflags & TF) != 0;
+				t.force_interpret_one = false;
+				f
+			};
 		let cache_opt = unsafe { (*core::ptr::addr_of_mut!(JIT_CACHE)).as_mut() };
 		if force_t0 || cache_opt.is_none() {
 			let outcome = unsafe { (*thread_ptr).cpu.step(&mut mem, &mut *host_ptr) };
@@ -773,7 +891,6 @@ unsafe extern "C" fn sim_loop_body(raw_arg: *mut c_void) {
 		}
 		let cache = cache_opt.unwrap();
 
-		let eip = unsafe { (*thread_ptr).cpu.eip };
 		unsafe {
 			lock_read_nt();
 		}
@@ -818,6 +935,11 @@ unsafe extern "C" fn sim_loop_body(raw_arg: *mut c_void) {
 				EXIT_CHAIN => {
 					let slot_idx = exit.payload as usize;
 					let target_eip = exit.next_eip;
+					if translate_ppc_user_pfn(target_eip).is_some()
+						|| get_long_wndproc_index(target_eip).is_some()
+					{
+						continue;
+					}
 					let existing = {
 						unsafe {
 							lock_read_nt();
@@ -1112,7 +1234,7 @@ unsafe fn alloc_exit_trampoline() -> Result<u32, i32> {
 	if st < 0 {
 		return Err(st);
 	}
-	const CODE: [u8; 20] = [
+	const CODE: [u8; 32] = [
 		0xFF, 0xD0, // call eax
 		0x50, // push eax (ExitStatus)
 		0x6A, 0xFF, // push -1 (NtCurrentProcess)
@@ -1121,10 +1243,14 @@ unsafe fn alloc_exit_trampoline() -> Result<u32, i32> {
 		0xB8, 0x01, 0x01, 0x00, 0x00, // mov eax, 0x0101 (NtTerminateProcess)
 		0xCD, 0x2E, // int 0x2e
 		0xEB, 0xFE, // jmp $
+		0x90, 0x90, 0x90, 0x90, // pad to +24
+		// +24: 8-byte BOP trampoline for translating PPC PFN return values.
+		0xC4, 0xC4, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
 	];
 	unsafe {
 		core::ptr::copy_nonoverlapping(CODE.as_ptr(), base.cast::<u8>(), CODE.len());
 	}
+	X86_PFN_RET_TRAMPOLINE.store((base as u32) + 24, Ordering::Release);
 	Ok(base as u32)
 }
 
@@ -1207,6 +1333,8 @@ unsafe fn enter_x86_ldr_init(
 		stack_base,
 		recovery: null_mut(),
 		force_interpret_one: false,
+		pfn_ret_stack: [0; 8],
+		pfn_ret_depth: 0,
 	});
 	thread.cpu.eip = X86_USER_APC_DISP.load(Ordering::Acquire);
 	let thread_ptr = &mut *thread as *mut WowPpcThread;
@@ -1544,21 +1672,8 @@ pub unsafe extern "C" fn WowPpcUserCallback(
 		}
 	}
 
-	// Lazily populate the 53 PPC -> x86 user32.dll PFN mappings on the first
-	// win32k callback (PEB->KernelCallbackTable is guaranteed inside
-	// user32.dll).
-	if !USER_PFNS_READY.load(Ordering::Acquire) {
-		let gpsi = GPSI_ADDR.load(Ordering::Acquire);
-		if gpsi != 0 {
-			let peb = unsafe { read_unaligned(teb.add(TEB_PEB_OFFSET).cast::<u32>()) } as *const u8;
-			let cb_table =
-				unsafe { read_unaligned(peb.add(PEB_KERNEL_CALLBACK_TABLE_OFFSET).cast::<u32>()) };
-			if cb_table != 0 {
-				unsafe {
-					capture_user32_pfns(gpsi, cb_table);
-				}
-			}
-		}
+	unsafe {
+		ensure_user32_pfns();
 	}
 
 	// Translate any PPC gpsi->apfnClient* window-proc pointers inside the
