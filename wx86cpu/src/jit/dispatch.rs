@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+//! Shared indirect transfer paths. r3 contains the actual guest target.
+//! All guest accesses, including the RET pop, have already succeeded.
+
+use super::{
+	EXIT_BUDGET, EXIT_DISPATCH, OFF_RETURNS, RETURN_SLOTS,
+	ppc::{PpcEmitter, R_BUDGET, R_CPU, R_DISPATCH, R_S0, R_S1, R_S2, R_S3, R_S4, R_S5},
+};
+
+pub(super) fn emit_probe(em: &mut PpcEmitter, bits: u32, predict: bool) {
+	let predict = predict && RETURN_SLOTS != 0;
+	em.addic_dot(R_BUDGET, R_BUDGET, -1);
+	let miss_budget = em.ble_placeholder();
+	if predict {
+		// Predict the native continuation by the low bits of the popped
+		// address. Validate the full guest PC for collisions, stack edits
+		// and nonlocal returns. Empty tags can never match their index.
+		em.rlwinm(R_S5, R_S0, 3, 29 - RETURN_SLOTS.ilog2() as u8, 28);
+		em.add(R_S5, R_CPU, R_S5);
+		em.lwz(R_S4, R_S5, OFF_RETURNS);
+		em.lwz(R_S3, R_S5, OFF_RETURNS + 4);
+		em.cmpw(R_S4, R_S0);
+		em.mtctr(R_S3);
+		em.beqctr();
+	}
+
+	// dispatch_index(eip) * size_of::<DispatchEntry>()
+	let mb = 32 - bits as u8 - 3;
+	em.srwi(R_S1, R_S0, 12);
+	em.xor(R_S1, R_S0, R_S1);
+	em.rlwinm(R_S1, R_S1, 3, mb, 28);
+	let probe = em.len();
+	em.add(R_S2, R_DISPATCH, R_S1);
+	em.lwz(R_S3, R_S2, 4);
+	em.lwz(R_S4, R_S2, 0);
+	em.cmpwi(R_S3, 0);
+	let miss_empty = em.beq_placeholder();
+	em.cmpw(R_S4, R_S0);
+	em.mtctr(R_S3);
+	if predict {
+		let collision = em.bne_placeholder();
+		em.stw(R_S0, R_S5, OFF_RETURNS);
+		em.stw(R_S3, R_S5, OFF_RETURNS + 4);
+		em.bctr();
+		em.patch_here(collision);
+	} else {
+		em.beqctr();
+	}
+
+	em.addi(R_S1, R_S1, 8);
+	em.rlwinm(R_S1, R_S1, 0, mb, 28);
+	em.b_to(probe);
+
+	em.patch_here(miss_budget);
+	em.li(R_S1, EXIT_BUDGET as i16);
+	em.li(R_S2, 0);
+	em.blr();
+	em.patch_here(miss_empty);
+	em.li(R_S1, EXIT_DISPATCH as i16);
+	em.li(R_S2, 0);
+	em.blr();
+}

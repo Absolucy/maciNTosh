@@ -673,6 +673,10 @@ impl PpcEmitter {
 		self.emit(Self::x_form(31, rs, 9, 0, 467, false));
 	}
 
+	pub fn mfctr(&mut self, rt: u8) {
+		self.emit(Self::x_form(31, rt, 9, 0, 339, false));
+	}
+
 	pub fn mtlr(&mut self, rs: u8) {
 		// mtspr LR (SPR 8 -> split field = 8 << 5)
 		self.emit(Self::x_form(31, rs, 8, 0, 467, false));
@@ -680,6 +684,10 @@ impl PpcEmitter {
 
 	pub fn bctr(&mut self) {
 		self.emit((19 << 26) | (20 << 21) | (528 << 1));
+	}
+
+	pub fn beqctr(&mut self) {
+		self.emit((19 << 26) | (u32::from(BO_TRUE) << 21) | (u32::from(CR0_EQ) << 16) | (528 << 1));
 	}
 
 	pub fn bctrl(&mut self) {

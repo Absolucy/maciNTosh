@@ -190,6 +190,10 @@ pub struct CpuState {
 	pub aot_cache_gen: u32,
 	pub aot_cache: [AotCacheSlot; AOT_CACHE_LEN],
 	x87_cache: [Option<X87Entry>; X87_CACHE_LEN],
+	// The cache emits the RET probe locally, so these offsets never
+	// escape into a sidecar or change the shared prefix.
+	pub(crate) return_generation: u32,
+	pub(crate) returns: [[u32; 2]; crate::jit::RETURN_SLOTS],
 }
 
 impl CpuState {
@@ -222,6 +226,8 @@ impl CpuState {
 			aot_cache_gen: 0,
 			aot_cache: [AotCacheSlot::EMPTY; AOT_CACHE_LEN],
 			x87_cache: [None; X87_CACHE_LEN],
+			return_generation: 0,
+			returns: crate::jit::EMPTY_RETURNS,
 		}
 	}
 

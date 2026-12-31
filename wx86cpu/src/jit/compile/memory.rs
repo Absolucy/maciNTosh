@@ -75,6 +75,26 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 	fn transfer(&mut self, ip: u32, base: u8, disp: i16, width: Width, transfer: Transfer) {
 		if width != Width::B8 {
 			self.em.andi_dot(R_S8, base, width.bytes() as u16 - 1);
+		}
+		self.transfer_after_alignment_test(ip, base, disp, width, transfer);
+	}
+
+	// The list walker can reuse CR0.EQ for the next field of the same
+	// node. Each load still has its own byte path and fault PCs.
+	pub(super) fn load_link_after_alignment_test(&mut self, ip: u32, node: u8, disp: i16) {
+		debug_assert_eq!(disp & 3, 0);
+		self.transfer_after_alignment_test(ip, node, disp, Width::B32, Transfer::Load(node));
+	}
+
+	fn transfer_after_alignment_test(
+		&mut self,
+		ip: u32,
+		base: u8,
+		disp: i16,
+		width: Width,
+		transfer: Transfer,
+	) {
+		if width != Width::B8 {
 			self.unaligned.push(Unaligned {
 				branch: self.em.bne_placeholder(),
 				ip,

@@ -23,6 +23,7 @@ class ReportTests(unittest.TestCase):
             *module(b"test.exe"), (b"AOT ", 0x400018, 8, 1), (b"TIME", 500, 0, 0),
             (b"JIT ", 0x400018, 16, 2), *module(b"next.dll"),
             (b"AOT ", 0x400018, 0, 3), (b"NAT ", 4096, 0, 5),
+            (b"RETN", 0, 40, 6), (b"INDR", 0, 48, 4),
             (b"CPU ", 500, 1000, 0), (b"STOP", 1000, 0, 1),
         ]
         with tempfile.TemporaryDirectory() as tmp:
@@ -35,7 +36,9 @@ class ReportTests(unittest.TestCase):
             with contextlib.redirect_stdout(output):
                 wpf.report(path, symbols, args)
         text = output.getvalue()
-        self.assertIn("10 sampled PCs", text)
+        self.assertIn("20 sampled PCs", text)
+        self.assertIn("RETN shared dispatch PPC+0x28", text)
+        self.assertIn("INDR shared dispatch PPC+0x30", text)
         self.assertIn("JIT test.exe+0x18 PPC+0x10", text)
         self.assertIn("AOT next.dll+0x18 PPC+0x0", text)
         self.assertNotIn("AOT test.exe", text)

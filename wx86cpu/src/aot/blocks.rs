@@ -8,7 +8,9 @@
 extern crate alloc;
 use crate::jit::{
 	FaultEntry,
-	compile::{CHAIN_SLOT_INSNS, ChainSlotDesc, CompiledBlockBuf},
+	compile::{
+		CHAIN_SLOT_INSNS, ChainSlotDesc, CompiledBlockBuf, DispatchFixup, LEGACY_SLOT_INSNS,
+	},
 	ppc::R_S8,
 };
 use alloc::vec::Vec;
@@ -185,8 +187,8 @@ impl BlockTable {
 	}
 }
 
-// Header: x86 byte count, PPC word count, fault, chain, helper and base
-// fixup counts (all u16). Then code words and four variable-length lists.
+// Header: tagged x86 byte count, optional dispatch fixup, PPC word count,
+// fault, chain, helper and base fixup counts (all u16). Then code and lists.
 fn decode(
 	mut bytes: &[u8],
 	entry_eip: u32,
@@ -194,7 +196,18 @@ fn decode(
 	delta: u32,
 	helpers: BlockHelpers,
 ) -> Option<CompiledBlockBuf> {
-	let len = half(&mut bytes)? as u32;
+	// v5 reserves the top two length bits for a terminal branch
+	// fixup. v4 lengths (at most 64 x86 instructions) always fit.
+	let header = half(&mut bytes)?;
+	let len = (header & 0x3fff) as u32;
+	let dispatch = match header >> 14 {
+		0 => None,
+		kind @ (1 | 2) => Some(DispatchFixup {
+			word: half(&mut bytes)?,
+			is_return: kind == 2,
+		}),
+		_ => return None,
+	};
 	let words = half(&mut bytes)?;
 	let nf = half(&mut bytes)?;
 	let nc = half(&mut bytes)?;
@@ -217,6 +230,11 @@ fn decode(
 		.copied()
 		.map(u32::from_le_bytes)
 		.collect();
+	if let Some(fixup) = dispatch
+		&& (nc != 0 || code.get(fixup.word) != Some(&0x6000_0000))
+	{
+		return None;
+	}
 	let mut faults = Vec::with_capacity(nf);
 	for _ in 0..nf {
 		let pc = half(&mut bytes)?;
@@ -232,7 +250,12 @@ fn decode(
 	let mut chain_slots = Vec::with_capacity(nc);
 	for _ in 0..nc {
 		let insn_offset = half(&mut bytes)?;
-		if insn_offset + CHAIN_SLOT_INSNS > words {
+		let slot_len = if *code.get(insn_offset)? == 0x6000_0000 {
+			LEGACY_SLOT_INSNS
+		} else {
+			CHAIN_SLOT_INSNS
+		};
+		if insn_offset + slot_len > words {
 			return None;
 		}
 		chain_slots.push(ChainSlotDesc {
@@ -269,6 +292,7 @@ fn decode(
 		code,
 		faults,
 		chain_slots,
+		dispatch,
 	})
 }
 
@@ -333,8 +357,14 @@ pub mod encode {
 	fn record(input: &OfflineBlock) -> Vec<u8> {
 		let b = &input.block;
 		let mut out = Vec::new();
+		let len = b.end_eip - b.entry_eip;
+		assert!(len < 0x4000);
+		let kind = b.dispatch.map_or(0, |f| if f.is_return { 2 } else { 1 });
+		out.extend_from_slice(&(len as u16 | kind << 14).to_le_bytes());
+		if let Some(fixup) = b.dispatch {
+			out.extend_from_slice(&(fixup.word as u16).to_le_bytes());
+		}
 		for n in [
-			(b.end_eip - b.entry_eip) as usize,
 			b.code.len(),
 			b.faults.len(),
 			b.chain_slots.len(),
@@ -430,6 +460,7 @@ mod tests {
 		em.code.resize(16, 0x6000_0000);
 		OfflineBlock {
 			block: CompiledBlockBuf {
+				dispatch: None,
 				entry_eip: ip,
 				end_eip: ip + 8,
 				code: em.code,

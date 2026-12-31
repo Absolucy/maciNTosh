@@ -2,6 +2,7 @@
 
 pub mod cache;
 pub mod compile;
+mod dispatch;
 pub mod ppc;
 #[cfg(any(
 	feature = "wowppc",
@@ -36,9 +37,28 @@ pub const DISPATCH_TABLE_BITS: u32 = if cfg!(feature = "wowppc") {
 pub const DISPATCH_TABLE_LEN: usize = 1 << DISPATCH_TABLE_BITS;
 pub const DISPATCH_TABLE_MASK: u32 = (DISPATCH_TABLE_LEN as u32) - 1;
 
-/// Number of chained block transitions executed before returning to the Rust
-/// dispatcher to poll `suspend_req` and keep `CpuSuspendThread` responsive.
-pub const BLOCK_BUDGET: u32 = 256;
+/// Transitions between safepoints. NT4 always returns to its dispatcher.
+pub const BLOCK_BUDGET: u32 = if cfg!(feature = "wowppc") { 1024 } else { 256 };
+/// Bound the time under the reader lock even without competing writers.
+pub const BUDGET_SLICES: u32 = 4;
+
+// NT4 has no shared return probe. The offline tool records a fixup and
+// the WOWPPC runtime supplies the native offsets at install time.
+pub(crate) const RETURN_SLOTS: usize = if cfg!(any(test, feature = "wowppc")) {
+	512
+} else {
+	0
+};
+/// Empty tags hash to a different slot, including a return to address zero.
+pub(crate) const EMPTY_RETURNS: [[u32; 2]; RETURN_SLOTS] = {
+	let mut entries = [[0; 2]; RETURN_SLOTS];
+	if let Some(first) = entries.first_mut() {
+		first[0] = 1;
+	}
+	entries
+};
+pub(crate) const OFF_RETURNS: i16 = offset_of!(CpuState, returns) as i16;
+const _: () = assert!(offset_of!(CpuState, returns) + RETURN_SLOTS * 8 <= 32768);
 
 /// Allow 256 bytes per block at half occupancy, well within the +/-32 MiB
 /// direct branch range. The block count and byte capacity are separate caps.
@@ -111,7 +131,8 @@ pub struct JitHelpers {
 	pub materialize_flags_code: u32,
 	/// Direct code address of the WOWPPC x87 block helper.
 	pub x87_code: u32,
-	/// Direct code address of the PowerXP 64-bit CAS user helper (`0xFFFFEC40`).
+	/// Direct code address of the PowerXP 64-bit CAS user helper
+	/// (`0xFFFFEC40`).
 	pub cmpxchg64_code: u32,
 }
 

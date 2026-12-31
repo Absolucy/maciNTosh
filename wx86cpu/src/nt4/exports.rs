@@ -666,8 +666,15 @@ unsafe fn run_jit(cpu: &mut CpuState, cache: &mut JitCache) {
 				profile::sample_eip(cpu.eip);
 			}
 			cpu.jit_in_code.store(1, Ordering::Release);
-			let exit =
-				unsafe { jit_enter_ppc(entry, cpu, cache.dispatch_table_ptr(), BLOCK_BUDGET) };
+			let exit = unsafe {
+				jit_enter_ppc(
+					entry,
+					cpu,
+					cache.dispatch_table_ptr(),
+					BLOCK_BUDGET,
+					core::ptr::null(),
+				)
+			};
 			cpu.jit_in_code.store(0, Ordering::Release);
 			JIT_LOCK.unlock_read();
 

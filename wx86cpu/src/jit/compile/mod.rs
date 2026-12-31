@@ -5,6 +5,7 @@ extern crate alloc;
 mod conditions;
 mod memory;
 mod scalar;
+mod walk;
 mod x87;
 
 use crate::{
@@ -20,12 +21,11 @@ use crate::{
 		LAZY_DEC16, LAZY_DEC32, LAZY_INC8, LAZY_INC16, LAZY_INC32, LAZY_LOGIC8, LAZY_LOGIC16,
 		LAZY_LOGIC32, LAZY_NONE, LAZY_SAR8, LAZY_SAR16, LAZY_SAR32, LAZY_SHL8, LAZY_SHL16,
 		LAZY_SHL32, LAZY_SHR8, LAZY_SHR16, LAZY_SHR32, LAZY_SUB8, LAZY_SUB16, LAZY_SUB32,
-		OFF_MXCSR, OFF_SCRATCH_F64, OFF_XMM, WOWPPC_DISPATCH_BITS,
+		OFF_MXCSR, OFF_SCRATCH_F64, OFF_XMM,
 		ppc::{
-			BO_FALSE, BranchFixup, CR0_EQ, PpcEmitter, R_BUDGET, R_CPU, R_DISPATCH, R_EAX, R_EBP,
-			R_EBX, R_ECX, R_EDI, R_EDX, R_EFLAGS, R_ESI, R_ESP, R_EXIT, R_FSBASE, R_LAZY_LHS,
-			R_LAZY_OP, R_LAZY_RES, R_LAZY_RHS, R_S0, R_S1, R_S2, R_S3, R_S4, R_S5, R_S6, R_S7,
-			R_S8, x86_gpr,
+			BO_FALSE, BranchFixup, CR0_EQ, PpcEmitter, R_CPU, R_EAX, R_EBP, R_EBX, R_ECX, R_EDI,
+			R_EDX, R_EFLAGS, R_ESI, R_ESP, R_EXIT, R_FSBASE, R_LAZY_LHS, R_LAZY_OP, R_LAZY_RES,
+			R_LAZY_RHS, R_S0, R_S1, R_S2, R_S3, R_S4, R_S5, R_S6, R_S7, R_S8, x86_gpr,
 		},
 	},
 	nt4::BOP_UNSIMULATE,
@@ -39,11 +39,17 @@ pub(crate) use x87::supports_x87;
 
 const MAX_BLOCK_INSNS: usize = 64;
 
-/// Fixed instruction count of a patchable direct branch chain slot.
-pub const CHAIN_SLOT_INSNS: usize = 10;
+/// v5 puts the unpatched slot ID in the first two words. Once linked,
+/// those words hold the budget test and direct branch. v4 and NT4 use
+/// three leading nops and put the ID at +6 instead.
+pub const CHAIN_SLOT_INSNS: usize = 7;
+pub const LEGACY_SLOT_INSNS: usize = 10;
 
-/// Instruction offset within a `ChainSlot` where `lis r5, hi(slot_id)` sits.
-pub const CHAIN_SLOT_ID_INSN: usize = 6;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DispatchFixup {
+	pub word: usize,
+	pub is_return: bool,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct ChainSlotDesc {
@@ -57,6 +63,7 @@ pub struct CompiledBlockBuf {
 	pub code: Vec<u32>,
 	pub faults: Vec<FaultEntry>,
 	pub chain_slots: Vec<ChainSlotDesc>,
+	pub dispatch: Option<DispatchFixup>,
 }
 
 pub enum CompileOutcome {
@@ -264,6 +271,7 @@ pub(crate) fn compile_for<T: BlockTarget>(
 		helpers,
 		faults: Vec::new(),
 		chain_slots: Vec::new(),
+		dispatch: None,
 		lazy: LazyState::Unknown,
 		live_cr: 0,
 		esp_aligned: false,
@@ -277,6 +285,13 @@ pub(crate) fn compile_for<T: BlockTarget>(
 		let ok = c.em.beq_placeholder();
 		c.emit_exit(entry_eip, EXIT_INTERPRET, 0);
 		c.em.patch_here(ok);
+	}
+
+	if T::WOWPPC
+		&& let [DecodedStep::Insn(cmp), DecodedStep::Insn(branch)] = steps.as_slice()
+		&& let Some(end) = c.try_list_walk(mem, cmp, branch)
+	{
+		return c.finish(entry_eip, end);
 	}
 
 	let mut terminated = false;
@@ -343,14 +358,7 @@ pub(crate) fn compile_for<T: BlockTarget>(
 		}
 	}
 
-	c.emit_unaligned_paths();
-	CompileOutcome::Block(CompiledBlockBuf {
-		entry_eip,
-		end_eip: cur_eip,
-		code: c.em.code,
-		faults: c.faults,
-		chain_slots: c.chain_slots,
-	})
+	c.finish(entry_eip, cur_eip)
 }
 
 #[cfg(any(
@@ -555,7 +563,8 @@ fn is_supported(instr: &Instruction) -> bool {
 		}
 		Mnemonic::Mul => op_width(instr, 0) == Width::B32,
 		Mnemonic::Div | Mnemonic::Idiv => {
-			instr.op0_kind() == OpKind::Register && op_width(instr, 0) == Width::B32
+			matches!(instr.op0_kind(), OpKind::Register | OpKind::Memory)
+				&& op_width(instr, 0) == Width::B32
 		}
 
 		Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc => {
@@ -989,6 +998,7 @@ struct BlockCompiler<'a, T> {
 	helpers: JitHelpers,
 	faults: Vec<FaultEntry>,
 	chain_slots: Vec<ChainSlotDesc>,
+	dispatch: Option<DispatchFixup>,
 	lazy: LazyState,
 	live_cr: u8,
 	esp_aligned: bool,
@@ -996,6 +1006,18 @@ struct BlockCompiler<'a, T> {
 }
 
 impl<T: BlockTarget> BlockCompiler<'_, T> {
+	fn finish(mut self, entry_eip: u32, end_eip: u32) -> CompileOutcome {
+		self.emit_unaligned_paths();
+		CompileOutcome::Block(CompiledBlockBuf {
+			entry_eip,
+			end_eip,
+			code: self.em.code,
+			faults: self.faults,
+			chain_slots: self.chain_slots,
+			dispatch: self.dispatch,
+		})
+	}
+
 	#[inline]
 	fn record_fault(&mut self, x86_eip: u32) {
 		self.faults.push(FaultEntry {
@@ -1084,11 +1106,11 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		} else {
 			self.em.li32(R_S2, payload);
 		}
-		self.em.mtctr(R_EXIT);
-		self.em.bctr();
+		// LR always points to the trampoline, including after helper calls.
+		self.em.blr();
 	}
 
-	/// Emits a fixed 10-instruction patchable direct-branch chain slot.
+	/// Emit a patchable direct-branch chain slot.
 	fn emit_chain_exit(&mut self, target_eip: u32) {
 		let insn_offset = self.em.len();
 		self.chain_slots.push(ChainSlotDesc {
@@ -1096,65 +1118,43 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			target_eip,
 		});
 		// +0..+2: decrement the budget, then bgt/nop or ble/b by distance.
-		self.em.nop();
-		self.em.nop();
+		if T::WOWPPC {
+			self.em.li32_fixed(R_S2, 0);
+		} else {
+			self.em.nop();
+			self.em.nop();
+		}
 		self.em.nop();
 		// +3..+4: target x86 EIP
 		self.target.rebase(self.em.len());
 		self.em.li32_fixed(R_S0, target_eip);
 		// +5: patched to `li r4, EXIT_BUDGET`
 		self.em.li(R_S1, EXIT_CHAIN as i16);
+		if T::WOWPPC {
+			self.em.blr();
+			debug_assert_eq!(self.em.len() - insn_offset, CHAIN_SLOT_INSNS);
+			return;
+		}
 		// +6..+7: patched with `slot_idx` when installed in JitCache
 		self.em.li32_fixed(R_S2, 0);
 		// +8..+9: return to trampoline
 		self.em.mtctr(R_EXIT);
 		self.em.bctr();
-		debug_assert_eq!(self.em.len() - insn_offset, CHAIN_SLOT_INSNS);
+		debug_assert_eq!(self.em.len() - insn_offset, LEGACY_SLOT_INSNS);
 	}
 
-	/// Probe JitCache's block index in place. Returning to the trampoline on
-	/// collisions would spill all guest registers on every trip around a loop.
-	fn emit_indirect_dispatch(&mut self, target_reg: u8) {
+	fn emit_indirect_dispatch(&mut self, target_reg: u8, is_return: bool) {
 		self.em.mr(R_S0, target_reg);
-		self.em.addic_dot(R_BUDGET, R_BUDGET, -1);
-		let miss_budget = self.em.ble_placeholder();
-		// dispatch_index(eip) * size_of::<DispatchEntry>()
-		let bits = if T::WOWPPC {
-			WOWPPC_DISPATCH_BITS
+		if T::WOWPPC {
+			// Each block has at most one terminal indirect transfer.
+			self.dispatch = Some(DispatchFixup {
+				word: self.em.len(),
+				is_return,
+			});
+			self.em.nop();
 		} else {
-			DISPATCH_TABLE_BITS
-		};
-		let mb = 32 - bits as u8 - 3;
-		self.em.srwi(R_S1, R_S0, 12);
-		self.em.xor(R_S1, R_S0, R_S1);
-		self.em.rlwinm(R_S1, R_S1, 3, mb, 28);
-		let probe = self.em.len();
-		self.em.add(R_S2, R_DISPATCH, R_S1);
-		self.em.lwz(R_S3, R_S2, 4);
-		self.em.lwz(R_S4, R_S2, 0);
-		self.em.cmpwi(R_S3, 0);
-		let miss_empty = self.em.beq_placeholder();
-		self.em.cmpw(R_S4, R_S0);
-		let collision = self.em.bne_placeholder();
-		self.em.mtctr(R_S3);
-		self.em.bctr();
-
-		self.em.patch_here(collision);
-		self.em.addi(R_S1, R_S1, 8);
-		self.em.rlwinm(R_S1, R_S1, 0, mb, 28);
-		self.em.b_to(probe);
-
-		self.em.patch_here(miss_budget);
-		self.em.li(R_S1, EXIT_BUDGET as i16);
-		self.em.li(R_S2, 0);
-		self.em.mtctr(R_EXIT);
-		self.em.bctr();
-
-		self.em.patch_here(miss_empty);
-		self.em.li(R_S1, EXIT_DISPATCH as i16);
-		self.em.li(R_S2, 0);
-		self.em.mtctr(R_EXIT);
-		self.em.bctr();
+			super::dispatch::emit_probe(&mut self.em, DISPATCH_TABLE_BITS, false);
+		}
 	}
 
 	// --- Operand helpers ---
@@ -1674,7 +1674,14 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 	/// of EAX. Tier 0 handles wide dividends and raises #DE at the original IP.
 	fn emit_div32(&mut self, instr: &Instruction) {
 		let signed = instr.mnemonic() == Mnemonic::Idiv;
-		let divisor = x86_gpr(reg_base_idx(instr.op0_register()).expect("DIV/IDIV r32"));
+		let divisor = if instr.op0_kind() == OpKind::Memory {
+			// Read before checking the dividend. A bad address takes priority
+			// over #DE, and the address may itself use EDX or EAX.
+			self.load_operand(instr, R_S2, R_S4, R_S7);
+			R_S2
+		} else {
+			x86_gpr(reg_base_idx(instr.op0_register()).expect("DIV/IDIV r32"))
+		};
 		if signed {
 			self.em.srawi(R_S0, R_EAX, 31);
 			self.em.cmpw(R_EDX, R_S0);
@@ -2673,7 +2680,7 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 					self.emit_chain_exit(instr.near_branch32());
 				} else {
 					self.emit_read_op(instr, 0, R_S0, R_S4);
-					self.emit_indirect_dispatch(R_S0);
+					self.emit_indirect_dispatch(R_S0, false);
 				}
 				true
 			}
@@ -2689,7 +2696,7 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 				if direct {
 					self.emit_chain_exit(instr.near_branch32());
 				} else {
-					self.emit_indirect_dispatch(R_S7);
+					self.emit_indirect_dispatch(R_S7, false);
 				}
 				true
 			}
@@ -2700,9 +2707,9 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 					0
 				};
 				self.record_fault(ip);
-				self.em.lwz(R_S7, R_ESP, 0);
+				self.em.lwz(R_S0, R_ESP, 0);
 				self.em.add_imm32(R_ESP, R_ESP, 4 + pop_imm);
-				self.emit_indirect_dispatch(R_S7);
+				self.emit_indirect_dispatch(R_S0, true);
 				true
 			}
 

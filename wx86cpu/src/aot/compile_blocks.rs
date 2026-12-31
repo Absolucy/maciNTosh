@@ -303,6 +303,31 @@ mod tests {
 	}
 
 	#[test]
+	fn shared_dispatch_fixups_survive_packing_and_rebasing() {
+		for (bytes, is_return) in [
+			(&[0xc3][..], true),
+			(&[0xff, 0xe0][..], false),
+			(&[0xff, 0x10][..], false),
+		] {
+			let block = compile_one(&image(bytes), ENTRY).unwrap();
+			let expected = block.block.dispatch.unwrap();
+			assert_eq!(expected.is_return, is_return);
+			let (bytes, _) = pack(&[block], BASE);
+			let mut table = unsafe { BlockTable::new(&bytes) }.unwrap();
+			let moved = BASE + 0x10000;
+			let packed = table
+				.lookup(ENTRY - BASE, moved, 0x10000, moved - BASE, BlockHelpers {
+					materialize_flags: 0,
+					x87: 0,
+					cmpxchg64: 0,
+				})
+				.unwrap();
+			assert_eq!(packed.dispatch, Some(expected));
+			assert_eq!(packed.code[expected.word], 0x6000_0000);
+		}
+	}
+
+	#[test]
 	fn skips_non_code_unsupported_instructions_and_unrecognized_relocations() {
 		let mut pe = image(&[0xB8, 1, 2, 3, 4, 0xC3]);
 		assert!(compile_one(&pe, ENTRY).is_some());
@@ -318,6 +343,27 @@ mod tests {
 		assert!(compile_one(&image(&[0xDD, 0x30]), ENTRY).is_none()); // fnsave
 		assert!(compile_one(&image(&[0x66, 0x72, 0x65]), ENTRY).is_none()); // jb rel16
 		assert!(compile_one(&image(&[0xA1, 0, 3, 0xFE, 0x7F]), ENTRY).is_none()); // x86 syscall gate
+	}
+
+	#[test]
+	fn list_walk_covers_its_tail_and_rejects_unhandled_relocations() {
+		let mut pe = image(&[
+			0x39, 0x30, // cmp [eax],esi
+			0x74, 10, // je done
+			0x8b, 0x80, 0x8c, 0, 0, 0, // mov eax,[eax+8ch]
+			0x85, 0xc0, // test eax,eax
+			0x75, 0xf2, // jne walk
+			0xc3,
+		]);
+		let compiled = compile_one(&pe, ENTRY).unwrap();
+		assert_eq!(compiled.block.end_eip, ENTRY + 14);
+		assert_eq!(compiled.block.chain_slots.len(), 1);
+		assert_eq!(compiled.block.chain_slots[0].target_eip, ENTRY + 14);
+		assert_eq!(compiled.rebases.len(), 2); // chain destination and budget retry
+		pe.highlow_relocs.insert(ENTRY + 6);
+		assert!(compile_one(&pe, ENTRY).is_none());
+		// The ordinary entry into the second block can still rebase the MOV.
+		assert!(compile_one(&pe, ENTRY + 4).is_some());
 	}
 
 	#[test]

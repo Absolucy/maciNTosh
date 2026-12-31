@@ -3,8 +3,9 @@
 extern crate alloc;
 
 use crate::jit::{
-	DISPATCH_TABLE_LEN, DispatchEntry, EXIT_BUDGET, FaultEntry,
-	compile::{CHAIN_SLOT_ID_INSN, CHAIN_SLOT_INSNS, CompiledBlockBuf},
+	DISPATCH_TABLE_LEN, DispatchEntry, EXIT_BUDGET, FaultEntry, WOWPPC_DISPATCH_BITS,
+	compile::{CHAIN_SLOT_INSNS, CompiledBlockBuf},
+	dispatch::emit_probe,
 	dispatch_index,
 	ppc::{BO_FALSE, BO_TRUE, CR0_GT, PpcEmitter, R_BUDGET, R_S1, R_S2},
 };
@@ -31,6 +32,11 @@ impl Default for MrswLock {
 }
 
 impl MrswLock {
+	#[cfg(all(feature = "wowppc", target_arch = "powerpc", target_os = "windows"))]
+	pub(crate) fn state_ptr(&self) -> *const u32 {
+		self.state.as_ptr()
+	}
+
 	#[must_use]
 	pub const fn new() -> Self {
 		Self {
@@ -108,6 +114,7 @@ pub struct JitCache {
 	code_cap_words: usize,
 	code_len_words: usize,
 	generation: u32,
+	indirect: [Option<usize>; 2],
 	dispatch: Box<[DispatchEntry; DISPATCH_TABLE_LEN]>,
 	blocks: Vec<BlockRecord>,
 	chain_slots: Vec<ChainSlotRecord>,
@@ -133,6 +140,7 @@ impl JitCache {
 			code_cap_words: cap_words,
 			code_len_words: 0,
 			generation: 1,
+			indirect: [None; 2],
 			dispatch,
 			blocks: Vec::with_capacity(512),
 			chain_slots: Vec::with_capacity(512),
@@ -197,6 +205,15 @@ impl JitCache {
 		(entry.ppc_entry != 0).then_some(entry.ppc_entry)
 	}
 
+	/// Only installed targets can populate the per-thread return predictor.
+	/// Check under the reader lock before entering any chain.
+	pub fn prepare_returns(&self, cpu: &mut crate::cpu::CpuState) {
+		if self.generation != cpu.return_generation {
+			cpu.returns = super::EMPTY_RETURNS;
+			cpu.return_generation = self.generation;
+		}
+	}
+
 	/// Resets the entire translation cache, invalidating all blocks, chain
 	/// slots, fault entries, and dispatch entries.
 	pub fn flush_all(&mut self) {
@@ -217,6 +234,7 @@ impl JitCache {
 			}
 		}
 		self.code_len_words = 0;
+		self.indirect = [None; 2];
 		self.blocks.clear();
 		self.chain_slots.clear();
 		self.faults.clear();
@@ -264,20 +282,48 @@ impl JitCache {
 		_from_aot: bool,
 		flush_icache: impl FnOnce(*const u32, usize),
 	) -> Option<u32> {
-		let padded_len = buf.code.len() + (buf.code.len() & 1);
-		if padded_len > self.code_cap_words {
-			return None;
-		}
 		if let Some(existing) = self.lookup(buf.entry_eip) {
 			return Some(existing);
 		}
-		if self.code_len_words + padded_len > self.code_cap_words || self.blocks.len() >= MAX_BLOCKS
-		{
+		let padded_len = buf.code.len().next_multiple_of(2);
+		let mut reset = self.blocks.len() >= MAX_BLOCKS
+			|| self.code_len_words + padded_len > self.code_cap_words;
+		let mut stub = None;
+		if let Some(fixup) = buf.dispatch {
+			if fixup.word >= buf.code.len() {
+				return None;
+			}
+			if reset || self.indirect[fixup.is_return as usize].is_none() {
+				let mut em = PpcEmitter::new();
+				emit_probe(&mut em, WOWPPC_DISPATCH_BITS, fixup.is_return);
+				if em.len() & 1 != 0 {
+					em.nop();
+				}
+				reset |= self.code_len_words + em.len() + padded_len > self.code_cap_words;
+				stub = Some(em.code);
+			}
+		}
+		let needed = padded_len + stub.as_ref().map_or(0, Vec::len);
+		if needed > self.code_cap_words {
+			return None;
+		}
+		if reset {
 			#[cfg(feature = "hw-profile")]
 			crate::wowppc::profile::FULL.inc();
 			self.flush_all();
 		}
-
+		let flush_start = unsafe { self.code_base.add(self.code_len_words) };
+		if let (Some(code), Some(fixup)) = (stub, buf.dispatch) {
+			unsafe {
+				core::ptr::copy_nonoverlapping(code.as_ptr(), flush_start, code.len());
+			}
+			self.indirect[fixup.is_return as usize] = Some(self.code_len_words);
+			#[cfg(feature = "hw-profile")]
+			if let Some(profile) = self.profile.as_mut() {
+				profile.stub(code.len() * 4, fixup.is_return);
+			}
+			self.code_len_words += code.len();
+		}
 		let start_word = self.code_len_words;
 		let ppc_entry = self.code_base_va.wrapping_add((start_word * 4) as u32);
 		let dst_ptr = unsafe { self.code_base.add(start_word) };
@@ -287,11 +333,22 @@ impl JitCache {
 			dst[buf.code.len()] = 0x6000_0000;
 		}
 
-		// Assign chain slot indices and patch `lis`/`ori r5, slot_idx` in
-		// place.
+		if let Some(fixup) = buf.dispatch {
+			let target = self.indirect[fixup.is_return as usize]?;
+			let delta = (target as i32 - (start_word + fixup.word) as i32) * 4;
+			dst[fixup.word] = PpcEmitter::encode_b(delta);
+		}
+
+		// Legacy blocks begin with three nops. Compact exits put their ID
+		// in the two words that become the countdown and branch on linking.
 		for desc in buf.chain_slots {
 			let slot_idx = self.chain_slots.len() as u32;
-			let id_pos = desc.insn_offset + CHAIN_SLOT_ID_INSN;
+			let id_pos = desc.insn_offset
+				+ if dst[desc.insn_offset] == 0x6000_0000 {
+					6
+				} else {
+					0
+				};
 			dst[id_pos] = (15 << 26) | (u32::from(R_S2) << 21) | ((slot_idx >> 16) & 0xFFFF);
 			dst[id_pos + 1] = (24 << 26)
 				| (u32::from(R_S2) << 21)
@@ -326,7 +383,7 @@ impl JitCache {
 			profile.installed(buf.entry_eip, padded_len * 4, _from_aot);
 		}
 		self.code_len_words += padded_len;
-		flush_icache(dst_ptr, padded_len * 4);
+		flush_icache(flush_start, needed * 4);
 		Some(ppc_entry)
 	}
 
@@ -401,16 +458,17 @@ impl JitCache {
 #[cfg(test)]
 mod tests {
 	use super::JitCache;
-	use crate::jit::compile::{CHAIN_SLOT_INSNS, ChainSlotDesc, CompiledBlockBuf};
+	use crate::jit::compile::{ChainSlotDesc, CompiledBlockBuf, LEGACY_SLOT_INSNS};
 
-	fn patch(displacement: i32) -> [u32; CHAIN_SLOT_INSNS] {
+	fn patch(displacement: i32) -> [u32; LEGACY_SLOT_INSNS] {
 		const BASE: u32 = 0x7000_0000;
 		const TARGET: u32 = 0x1234_5678;
-		let mut code = [0u32; CHAIN_SLOT_INSNS];
+		let mut code = [0u32; LEGACY_SLOT_INSNS];
 		let mut cache = JitCache::new(code.as_mut_ptr(), BASE, code.len());
-		let mut slot = vec![0x6000_0000; CHAIN_SLOT_INSNS];
+		let mut slot = vec![0x6000_0000; LEGACY_SLOT_INSNS];
 		slot[3..6].copy_from_slice(&[0x3C60_1234, 0x6063_5678, 0x3880_0002]);
 		let block = CompiledBlockBuf {
+			dispatch: None,
 			entry_eip: 0x1000,
 			end_eip: 0x1005,
 			code: slot,

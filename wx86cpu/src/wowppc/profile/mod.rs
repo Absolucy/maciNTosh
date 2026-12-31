@@ -101,7 +101,7 @@ impl Batch {
 struct Block {
 	eip: u32,
 	start: usize,
-	aot: bool,
+	tag: [u8; 4],
 }
 
 #[derive(Default)]
@@ -127,7 +127,16 @@ impl Recording {
 		self.blocks.push(Block {
 			eip,
 			start: self.used,
-			aot,
+			tag: if aot { *b"AOT " } else { *b"JIT " },
+		});
+		self.used += bytes / BUCKET;
+	}
+
+	pub fn stub(&mut self, bytes: usize, is_return: bool) {
+		self.blocks.push(Block {
+			eip: 0,
+			start: self.used,
+			tag: if is_return { *b"RETN" } else { *b"INDR" },
 		});
 		self.used += bytes / BUCKET;
 	}
@@ -141,7 +150,7 @@ impl Recording {
 			}
 			let block = &self.blocks[self.blocks.partition_point(|b| b.start <= i) - 1];
 			self.batch.push(
-				if block.aot { b"AOT " } else { b"JIT " },
+				&block.tag,
 				block.eip,
 				((i - block.start) * BUCKET) as u32,
 				slot.swap(0, Relaxed),
@@ -227,6 +236,26 @@ impl Recording {
 mod tests {
 	use super::Recording;
 	use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+	#[test]
+	fn shared_probes_have_their_own_pc_buckets() {
+		let mut p = Recording {
+			cache: (0..6).map(|_| AtomicU32::new(0)).collect(),
+			..Recording::default()
+		};
+		p.stub(16, true);
+		p.stub(16, false);
+		p.installed(0x1234, 16, true);
+		for i in [1, 3, 5] {
+			p.cache[i].store(2, Relaxed);
+		}
+		let rows = p.snapshot(1, None, None, false);
+		assert_eq!(rows[..3], [
+			[u32::from_le_bytes(*b"RETN"), 0, 8, 2],
+			[u32::from_le_bytes(*b"INDR"), 0, 8, 2],
+			[u32::from_le_bytes(*b"AOT "), 0x1234, 8, 2],
+		]);
+	}
 
 	#[test]
 	fn separates_linked_blocks_and_reused_addresses() {

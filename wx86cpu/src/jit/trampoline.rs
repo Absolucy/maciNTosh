@@ -71,6 +71,7 @@ unsafe extern "C" {
 		dispatch: *const DispatchEntry,
 		budget: u32,
 		out: *mut RawExit,
+		writer_state: *const u32,
 	);
 }
 
@@ -111,6 +112,10 @@ global_asm!(
 	"stw 31, 140(1)",
 	".Ljit_prolog_end:",
 	"stw 7, 64(1)",
+	// Slots above the ABI parameter save area, below the saved GPRs.
+	"stw 8, 56(1)",
+	"li 0, {slices}",
+	"stw 0, 60(1)",
 	"mtctr 3",
 	"mr 22, 4",
 	"mr 30, 5",
@@ -134,6 +139,38 @@ global_asm!(
 	"mflr 31",
 	"addi 31, 31, 12",
 	"bctrl",
+	// Budget exits already have the next guest PC in r3 and an exact
+	// lazy tuple. Reuse it while we still own the reader lock. A writer,
+	// suspension request, collision or periodic full poll ends the chain.
+	"cmpwi 4, {budget_exit}",
+	"bne .Ljit_spill",
+	"lwz 8, 56(1)",
+	"cmpwi 8, 0",
+	"beq .Ljit_spill",
+	"lwz 9, 60(1)",
+	"lwz 10, 0(8)",
+	"lwz 11, {off_suspend}(22)",
+	"addic. 9, 9, -1",
+	"ble .Ljit_spill",
+	"cmpwi 10, 0", // high bit set if a writer is waiting
+	"blt .Ljit_spill",
+	"cmpwi 11, 0",
+	"bne .Ljit_spill",
+	"srwi 6, 3, 12",
+	"xor 6, 6, 3",
+	"rlwinm 6, 6, 3, {slot_mask}, 28",
+	"add 6, 30, 6",
+	"lwz 7, 0(6)",
+	"lwz 8, 4(6)",
+	"cmpw 7, 3",
+	"bne .Ljit_spill",
+	"cmpwi 8, 0",
+	"beq .Ljit_spill",
+	"stw 9, 60(1)",
+	"li 29, {slice}",
+	"mtctr 8",
+	"bctr",
+	".Ljit_spill:",
 	"stw 14, {off_r0}(22)",
 	"stw 15, {off_r1}(22)",
 	"stw 16, {off_r2}(22)",
@@ -182,6 +219,11 @@ global_asm!(
 	".long 0",
 	".long .Ljit_prolog_end",
 	".text",
+	off_suspend = const core::mem::offset_of!(CpuState, suspend_req),
+	budget_exit = const super::EXIT_BUDGET,
+	slice = const super::BLOCK_BUDGET,
+	slices = const super::BUDGET_SLICES,
+	slot_mask = const 32 - super::DISPATCH_TABLE_BITS - 3,
 	off_r0 = const OFF_REGS,
 	off_r1 = const OFF_REGS + 4,
 	off_r2 = const OFF_REGS + 8,
@@ -202,6 +244,7 @@ pub unsafe fn jit_enter_ppc(
 	cpu: &mut CpuState,
 	dispatch: *const DispatchEntry,
 	budget: u32,
+	writer_state: *const u32,
 ) -> JitExit {
 	let mut raw = RawExit::default();
 	unsafe {
@@ -211,6 +254,7 @@ pub unsafe fn jit_enter_ppc(
 			dispatch,
 			budget,
 			&mut raw,
+			writer_state,
 		);
 	}
 	cpu.eflags = materialize_flags(

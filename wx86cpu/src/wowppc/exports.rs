@@ -1220,9 +1220,17 @@ unsafe extern "C" fn sim_loop_body(raw_arg: *mut c_void) {
 					continue;
 				}
 
+				cache.prepare_returns(cpu);
 				cpu.jit_in_code.store(IN_JIT, Ordering::Release);
-				let exit =
-					unsafe { jit_enter_ppc(entry, cpu, cache.dispatch_table_ptr(), BLOCK_BUDGET) };
+				let exit = unsafe {
+					jit_enter_ppc(
+						entry,
+						cpu,
+						cache.dispatch_table_ptr(),
+						BLOCK_BUDGET,
+						JIT_LOCK.state_ptr(),
+					)
+				};
 				cpu.jit_in_code.store(0, Ordering::Release);
 				JIT_LOCK.unlock_read();
 				#[cfg(feature = "hw-profile")]

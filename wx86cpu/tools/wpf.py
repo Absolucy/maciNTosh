@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 ROW = struct.Struct("<4sIII")
-TIERS = ("AOT", "JIT", "NAT")
+TIERS = ("AOT", "JIT", "NAT", "RETN", "INDR")
 EXITS = ("dispatch", "budget", "chain", "interpret", "BOP", "unsimulate")
 TIMES = {"PTIM": "image probes", "ATIM": "packed lookup", "JTIM": "compile", "ITIM": "install"}
 HERE = Path(__file__).resolve().parent
@@ -201,7 +201,7 @@ def report(path, symbols, args):
     cpu = None
     by_module = collections.Counter()
     if args.timeline:
-        print("   end(s)     AOT     JIT  native   installs   flushes   fallbacks")
+        print("   end(s)     AOT     JIT  native  return indirect  installs   flushes   fallbacks")
     for stamp, dropped, rows in batches:
         elapsed = (stamp - origin) / hz
         interval = collections.Counter()
@@ -224,6 +224,9 @@ def report(path, symbols, args):
                     block = guest(modules, a)
                     hotspots[f"{tag} {block}{offset}"] += n
                     by_module[f"{tag} {block.split('+0x')[0]}"] += n
+                elif tag in ("RETN", "INDR"):
+                    offset = f" PPC+0x{b:x}" if args.offsets else ""
+                    hotspots[f"{tag} shared dispatch{offset}"] += n
                 elif tag == "NAT":
                     hotspots[f"NAT {symbols.lookup(a)}"] += n
                 elif tag == "SITE":
@@ -236,6 +239,7 @@ def report(path, symbols, args):
             stats.update(interval)
             if args.timeline:
                 print(f"{elapsed:9.2f} {interval['AOT']:7} {interval['JIT']:7} {interval['NAT']:7} "
+                      f"{interval['RETN']:7} {interval['INDR']:8} "
                       f"{interval['AINS'] + interval['JINS']:10} {interval['FLSH']:9} {interval['FALL']:11}")
     print(f"Image {guest(modules, exe)}  last checkpoint {elapsed:.3f}s")
     if cpu is not None:

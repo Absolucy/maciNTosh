@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 mod comparisons;
+mod dispatch;
 mod lazy;
 mod scalar;
 mod transfers;
+mod walk;
 mod x87;
 
 use crate::{
@@ -195,7 +197,7 @@ impl PpcVm {
 		dispatch: &[DispatchEntry],
 		addr: u32,
 	) -> Option<u32> {
-		if (VM_CPU_VA..VM_CPU_VA + 0x1000).contains(&addr) {
+		if (VM_CPU_VA..VM_CPU_VA + 0x8000).contains(&addr) {
 			let off = (addr - VM_CPU_VA) as i16;
 			return Some(read_cpu_u32(cpu, off));
 		}
@@ -261,7 +263,7 @@ impl PpcVm {
 		if self.read_only == Some(addr) {
 			return false;
 		}
-		if (VM_CPU_VA..VM_CPU_VA + 0x1000).contains(&addr) {
+		if (VM_CPU_VA..VM_CPU_VA + 0x8000).contains(&addr) {
 			let off = (addr - VM_CPU_VA) as i16;
 			write_cpu_u32(cpu, off, val);
 			return true;
@@ -478,7 +480,12 @@ impl PpcVm {
 						}
 						150 => {} // isync
 						528 => {
-							// bctr / bctrl
+							// bctr / bctrl / beqctr
+							let bo = (insn >> 21) & 31;
+							let bi = (insn >> 16) & 31;
+							if bo & 16 == 0 && ((self.cr >> (31 - bi)) & 1) != ((bo >> 3) & 1) {
+								continue;
+							}
 							let target = self.ctr;
 							if lk {
 								self.lr = cur_pc.wrapping_add(4);
@@ -607,6 +614,7 @@ impl PpcVm {
 								self.set_cr0_signed(self.gpr[ra] as i32, 0);
 							}
 						}
+						339 if ra == 9 && rb == 0 => self.gpr[rt] = self.ctr,
 						444 => {
 							self.gpr[ra] = self.gpr[rt] | self.gpr[rb];
 							if rc {
@@ -809,7 +817,15 @@ fn ppc_mask(mb: u32, me: u32) -> u32 {
 	}
 }
 
+fn return_word(off: i16) -> Option<(usize, usize)> {
+	let index = (off - super::OFF_RETURNS) as usize / 4;
+	(index < 2 * super::RETURN_SLOTS).then_some((index / 2, index % 2))
+}
+
 fn read_cpu_u32(cpu: &CpuState, off: i16) -> u32 {
+	if let Some((slot, word)) = return_word(off) {
+		return cpu.returns[slot][word];
+	}
 	if (OFF_REGS..OFF_REGS + 32).contains(&off) {
 		return cpu.regs[((off - OFF_REGS) / 4) as usize];
 	}
@@ -859,6 +875,10 @@ fn read_cpu_u32(cpu: &CpuState, off: i16) -> u32 {
 }
 
 fn write_cpu_u32(cpu: &mut CpuState, off: i16, val: u32) {
+	if let Some((slot, word)) = return_word(off) {
+		cpu.returns[slot][word] = val;
+		return;
+	}
 	if (OFF_REGS..OFF_REGS + 32).contains(&off) {
 		cpu.regs[((off - OFF_REGS) / 4) as usize] = val;
 		return;
@@ -948,6 +968,7 @@ fn run_jit_vm(
 			continue;
 		}
 		let cur_gen = cache.generation();
+		cache.prepare_returns(&mut cpu);
 		let ppc_entry = match cache.lookup(cpu.eip) {
 			Some(p) => p,
 			None => match compile_block(&mem, cpu.eip, helpers) {
@@ -1068,12 +1089,12 @@ fn jit_alu_flags_shifts_and_partial_regs() {
 
 #[test]
 fn jit_loop_chaining_calls_and_indirect_ret() {
-	// Computes sum(1..=300) using a function called in a loop (exceeds
-	// BLOCK_BUDGET=256 to verify budget expiry + branch chaining + CALL/RET
+	// Computes sum(1..=2048) using a function called in a loop (exceeds
+	// both block budgets to verify budget expiry + branch chaining + CALL/RET
 	// indirect dispatch table).
 	//
 	// 0x1000: xor eax, eax          ; 31 C0
-	// 0x1002: mov ecx, 300          ; B9 2C 01 00 00
+	// 0x1002: mov ecx, 2048         ; B9 00 08 00 00
 	// 0x1007: call +9 (0x1015)      ; E8 09 00 00 00
 	// 0x100C: dec ecx               ; 49
 	// 0x100D: cmp ecx, 0            ; 83 F9 00
@@ -1085,7 +1106,7 @@ fn jit_loop_chaining_calls_and_indirect_ret() {
 	// 0x1018: nop; nop; nop         ; 90 90 90
 	// 0x101B: (BOP 0xFE appended)
 	let code: &[u8] = &[
-		0x31, 0xC0, 0xB9, 0x2C, 0x01, 0x00, 0x00, 0xE8, 0x09, 0x00, 0x00, 0x00, 0x49, 0x83, 0xF9,
+		0x31, 0xC0, 0xB9, 0x00, 0x08, 0x00, 0x00, 0xE8, 0x09, 0x00, 0x00, 0x00, 0x49, 0x83, 0xF9,
 		0x00, 0x7F, 0xF5, 0xEB, 0x07, 0x90, 0x01, 0xC8, 0xC3, 0x90, 0x90, 0x90,
 	];
 	assert_matches_interp(code, |_, _| {});
@@ -1333,6 +1354,7 @@ fn jit_cache_install_pads_to_8_bytes_and_flush_clears_old_code() {
 	let mut cache = JitCache::new(buf.as_mut_ptr(), 0x2000_0000, buf.len());
 
 	let block = crate::jit::compile::CompiledBlockBuf {
+		dispatch: None,
 		entry_eip: 0x1000,
 		end_eip: 0x1005,
 		code: vec![0x3860_0001, 0x3880_0002, 0x4E80_0420], // 3 words (odd)
