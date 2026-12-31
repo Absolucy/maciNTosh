@@ -274,7 +274,7 @@ fn decode(
 pub mod encode {
 	use super::MAX_CHUNK;
 	use crate::aot::{
-		AOT_FLAG_BLOCKS, AOT_FLAG_RELOCATABLE, AOT_FLAG_WOWPPC, AOT_MAGIC, AOT_VERSION,
+		AOT_FLAG_BLOCKS, AOT_FLAG_RELOCATABLE, AOT_FLAG_WOWPPC, AOT_MAGIC, BLOCK_VERSION,
 		cfg::DiscoveredProgram,
 		compile_blocks::{OfflineBlock, compile_blocks},
 		lift::ShardedLiftOutput,
@@ -298,8 +298,8 @@ pub mod encode {
 		writeln!(
 			ir,
 			"@Wx86AotHeader = dllexport constant {{ [10 x i32], ptr }} {{ [10 x i32] [i32 \
-			 {AOT_MAGIC}, i32 {AOT_VERSION}, i32 {}, i32 {}, i32 {}, i32 {}, i32 {}, i32 {}, i32 \
-			 {}, i32 {flags}], ptr @blocks }}",
+			 {AOT_MAGIC}, i32 {BLOCK_VERSION}, i32 {}, i32 {}, i32 {}, i32 {}, i32 {}, i32 {}, \
+			 i32 {}, i32 {flags}], ptr @blocks }}",
 			fp.image_base,
 			fp.size_of_image,
 			fp.time_date_stamp,

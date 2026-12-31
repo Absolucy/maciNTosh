@@ -2,6 +2,8 @@
 
 use crate::{
 	aot::pe::PeImage,
+	cpu::fpu::is_x87_store,
+	jit::compile::supports_x87,
 	nt4::{BOP_UNSIMULATE, BOPFL_ENDCODE},
 };
 use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKind, Register};
@@ -477,6 +479,7 @@ fn has_fs_write(instr: &Instruction) -> bool {
 	instr.segment_prefix() == Register::FS
 		&& instr.op_count() > 0
 		&& instr.op0_kind() == OpKind::Memory
+		&& (!supports_x87(instr) || is_x87_store(instr.mnemonic()))
 		&& !matches!(
 			instr.mnemonic(),
 			Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Push | Mnemonic::Jmp | Mnemonic::Call
@@ -516,7 +519,7 @@ fn is_block_terminator(m: Mnemonic) -> bool {
 	)
 }
 
-fn decode_one(pe: &PeImage, ip: u32) -> Option<CfgStep> {
+fn decode_one<const BLOCKS: bool>(pe: &PeImage, ip: u32) -> Option<CfgStep> {
 	let slice = pe.read_va_slice(ip, 15);
 	if slice.is_empty() {
 		return None;
@@ -536,7 +539,7 @@ fn decode_one(pe: &PeImage, ip: u32) -> Option<CfgStep> {
 	if instr.is_invalid() {
 		return None;
 	}
-	if is_lifted_insn(&instr) {
+	if is_lifted_insn(&instr) || (BLOCKS && supports_x87(&instr)) {
 		Some(CfgStep::Insn(instr))
 	} else {
 		Some(CfgStep::Unsupported {
@@ -551,6 +554,18 @@ fn decode_one(pe: &PeImage, ip: u32) -> Option<CfgStep> {
 /// (x86 SEH frame installation) are omitted so they run on Tier 1 JIT.
 #[must_use]
 pub fn discover_program(pe: &PeImage, skip_seh: bool) -> DiscoveredProgram {
+	discover_program_for::<false>(pe, skip_seh)
+}
+
+/// Keep consecutive x87 operations in one WOWPPC block. Using LLVM's
+/// unsupported-instruction boundaries here would also compile a copy of
+/// every suffix of the run, each starting one instruction later.
+#[must_use]
+pub fn discover_block_program(pe: &PeImage, skip_seh: bool) -> DiscoveredProgram {
+	discover_program_for::<true>(pe, skip_seh)
+}
+
+fn discover_program_for<const BLOCKS: bool>(pe: &PeImage, skip_seh: bool) -> DiscoveredProgram {
 	let mut confirmed_seeds: VecDeque<u32> = VecDeque::new();
 	let mut speculative_seeds: VecDeque<u32> = VecDeque::new();
 	let mut seen_funcs: BTreeSet<u32> = BTreeSet::new();
@@ -601,7 +616,7 @@ pub fn discover_program(pe: &PeImage, skip_seh: bool) -> DiscoveredProgram {
 
 		let mut extra_calls = Vec::new();
 		let mut extra_spec = Vec::new();
-		match discover_one_function(
+		match discover_one_function::<BLOCKS>(
 			pe,
 			func_entry,
 			confirmed,
@@ -681,9 +696,28 @@ pub fn discover_raw_function(
 	entry_eip: u32,
 	extra_func_entries: &BTreeSet<u32>,
 ) -> CfgFunction {
+	let pe = raw_image(code_base, code, entry_eip);
+	let mut calls = Vec::new();
+	let mut spec = Vec::new();
+	let empty_covered = BTreeSet::new();
+	match discover_one_function::<false>(
+		&pe,
+		entry_eip,
+		true,
+		extra_func_entries,
+		&empty_covered,
+		&mut calls,
+		&mut spec,
+	) {
+		FuncDiscovery::Ok(f) => f,
+		FuncDiscovery::RejectSpeculative => unreachable!(),
+	}
+}
+
+fn raw_image(code_base: u32, code: &[u8], entry_eip: u32) -> PeImage {
 	let mut fake_image = vec![0u8; (code_base as usize) + code.len()];
 	fake_image[code_base as usize..code_base as usize + code.len()].copy_from_slice(code);
-	let pe = PeImage {
+	PeImage {
 		image_base: 0,
 		size_of_image: fake_image.len() as u32,
 		entry_point: Some(entry_eip),
@@ -702,25 +736,10 @@ pub fn discover_raw_function(
 			code_hash: 0,
 		},
 		image: fake_image,
-	};
-	let mut calls = Vec::new();
-	let mut spec = Vec::new();
-	let empty_covered = BTreeSet::new();
-	match discover_one_function(
-		&pe,
-		entry_eip,
-		true,
-		extra_func_entries,
-		&empty_covered,
-		&mut calls,
-		&mut spec,
-	) {
-		FuncDiscovery::Ok(f) => f,
-		FuncDiscovery::RejectSpeculative => unreachable!(),
 	}
 }
 
-fn discover_one_function(
+fn discover_one_function<const BLOCKS: bool>(
 	pe: &PeImage,
 	func_entry: u32,
 	confirmed: bool,
@@ -757,7 +776,7 @@ fn discover_one_function(
 			&& (confirmed || !covered_ips.contains(&ip))
 			&& insns.len() < MAX_FUNC_INSNS
 		{
-			let Some(step) = decode_one(pe, ip) else {
+			let Some(step) = decode_one::<BLOCKS>(pe, ip) else {
 				if !confirmed {
 					return FuncDiscovery::RejectSpeculative;
 				}
@@ -960,10 +979,7 @@ fn discover_one_function(
 		});
 	}
 
-	// Only keep resume EIPs that correspond to actual blocks starting with a
-	// lifted instruction or BOP (skipping `Unsupported`-only resume points so
-	// Tier 0 runs consecutive x87/REP/DIV instructions without bouncing in and
-	// out of AOT doing zero work).
+	// Skip resume points that would immediately fall back to the interpreter.
 	resume_eips.retain(|eip| {
 		blocks
 			.get(eip)
@@ -1011,6 +1027,44 @@ fn collect_code_hints(pe: &PeImage, instr: &Instruction, out_spec: &mut Vec<u32>
 				break;
 			}
 			out_spec.push(t);
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{CfgStep, discover_block_program, discover_program, raw_image};
+
+	#[test]
+	fn only_block_discovery_keeps_x87_runs_together() {
+		let code = [
+			0xD9, 0xE8, // fld1
+			0xDC, 0x03, // fadd qword [ebx]
+			0xD9, 0x1B, // fstp dword [ebx]
+			0x0F, 0xA2, // cpuid (interpreter)
+			0xD9, 0xEE, // fldz
+			0xC3, // ret
+		];
+		let pe = raw_image(0x1000, &code, 0x1000);
+		let packed = discover_block_program(&pe, false);
+		let func = &packed.functions[&0x1000];
+		assert_eq!(func.blocks.len(), 2);
+		assert_eq!(func.resume_eips, [0x1000, 0x1008].into());
+		assert!(matches!(
+			func.blocks[&0x1000].steps.last(),
+			Some(CfgStep::Unsupported { ip: 0x1006, .. })
+		));
+
+		let llvm = discover_program(&pe, false);
+		assert_eq!(llvm.functions[&0x1000].resume_eips, [0x100A].into());
+	}
+
+	#[test]
+	fn skip_seh_distinguishes_x87_loads_and_stores() {
+		for (modrm, skipped) in [(0x03, 0), (0x1B, 1)] {
+			// fld / fstp dword fs:[ebx]
+			let pe = raw_image(0x1000, &[0x64, 0xD9, modrm, 0xC3], 0x1000);
+			assert_eq!(discover_block_program(&pe, true).skipped_seh, skipped);
 		}
 	}
 }

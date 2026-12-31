@@ -109,6 +109,8 @@ pub struct JitExit {
 pub struct JitHelpers {
 	/// Direct code address of `jit_materialize_flags` (shares our DLL's TOC).
 	pub materialize_flags_code: u32,
+	/// Direct code address of the WOWPPC x87 block helper.
+	pub x87_code: u32,
 }
 
 /// NT 4.0 PowerPC `CONTEXT` layout (`winnt.h`, 464 bytes).

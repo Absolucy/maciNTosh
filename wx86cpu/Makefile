@@ -2,7 +2,7 @@ LLVM_BIN ?= /opt/llvm-ppc-nt/bin
 export LLVM_BIN
 LIBTOOL := $(LLVM_BIN)/llvm-lib
 PPC := powerpcle-pc-windows-msvc
-RUST_SOURCES := $(wildcard src/*.rs src/*/*.rs src/jit/compile/*.rs src/wowppc/profile/*.rs)
+RUST_SOURCES := $(wildcard src/*.rs src/*/*.rs src/cpu/fpu/*.rs src/jit/compile/*.rs src/wowppc/profile/*.rs)
 OUT_DLL := target/$(PPC)/release/wx86cpu.dll
 
 .PHONY: all wowppc wowppc-profile test clean

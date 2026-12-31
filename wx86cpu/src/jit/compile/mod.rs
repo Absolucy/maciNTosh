@@ -5,13 +5,14 @@ extern crate alloc;
 mod conditions;
 mod memory;
 mod scalar;
+mod x87;
 
 use crate::{
 	cpu::{
 		Memory, REG_EAX, REG_EBP, REG_EBX, REG_ECX, REG_EDI, REG_EDX, REG_ESI, REG_ESP,
 		alu::Width,
 		flags::{AF, ARITH_MASK, CF, DF, OF, PF, RESERVED1, SF, USER_WRITABLE_MASK, ZF},
-		fpu::{FCOMP32, FLD32, FNSTSW_AX},
+		fpu::block,
 	},
 	jit::{
 		DISPATCH_TABLE_BITS, EXIT_BOP, EXIT_BUDGET, EXIT_CHAIN, EXIT_DISPATCH, EXIT_INTERPRET,
@@ -34,6 +35,7 @@ use iced_x86::{
 	Code, Decoder, DecoderError, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKind,
 	Register,
 };
+pub(crate) use x87::supports_x87;
 
 const MAX_BLOCK_INSNS: usize = 64;
 
@@ -120,7 +122,7 @@ pub(crate) fn compile_for<T: BlockTarget>(
 
 	// Don't allocate a block or decode twice on a pure x87 fallback.
 	let first_byte = mem.read_u8(entry_eip);
-	if !T::OFFLINE && matches!(first_byte, 0x9B | 0xD8..=0xDF) {
+	if !T::WOWPPC && matches!(first_byte, 0x9B | 0xD8..=0xDF) {
 		return CompileOutcome::InterpretOne;
 	}
 
@@ -177,9 +179,7 @@ pub(crate) fn compile_for<T: BlockTarget>(
 			decoder.decode_out(&mut instr);
 		}
 
-		if instr.is_invalid()
-			|| !(is_supported(&instr) || T::OFFLINE && x87_helper(&instr).is_some())
-		{
+		if instr.is_invalid() || !(is_supported(&instr) || T::WOWPPC && supports_x87(&instr)) {
 			if steps.is_empty() {
 				return CompileOutcome::InterpretOne;
 			}
@@ -291,6 +291,14 @@ pub(crate) fn compile_for<T: BlockTarget>(
 				break;
 			}
 			DecodedStep::Insn(ref insn) => {
+				if T::WOWPPC
+					&& insn.mnemonic() == Mnemonic::Fld
+					&& let Some(DecodedStep::Insn(next)) = steps.get(i + 1)
+					&& c.try_x87_pair(insn, next)
+				{
+					i += 2;
+					continue;
+				}
 				if insn.mnemonic() == Mnemonic::Mov
 					&& let Some(extra) =
 						c.try_copy_mask(insn, &steps[i + 1..], &flags_needed[i + 1..])
@@ -375,27 +383,6 @@ pub(super) fn translate_shared_data(instr: &mut Instruction) -> bool {
 	}
 	instr.set_memory_displacement32(0xFFFF_E000 | offset as u32);
 	true
-}
-
-/// VC6 frequently tests a float with FLD, FCOMP, FNSTSW AX. Keep the
-/// guest registers pinned through the exact x87 operations.
-fn x87_helper(instr: &Instruction) -> Option<u32> {
-	if instr.has_lock_prefix() || instr.has_rep_prefix() || instr.has_repne_prefix() {
-		return None;
-	}
-	match instr.mnemonic() {
-		Mnemonic::Fld | Mnemonic::Fcomp
-			if instr.op0_kind() == OpKind::Memory && instr.memory_size() == MemorySize::Float32 =>
-		{
-			Some(if instr.mnemonic() == Mnemonic::Fld {
-				FLD32
-			} else {
-				FCOMP32
-			})
-		}
-		Mnemonic::Fnstsw if instr.op0_register() == Register::AX => Some(FNSTSW_AX),
-		_ => None,
-	}
 }
 
 /// Only the plain 32-bit address forms. The MOVSW operand-size prefix
@@ -781,6 +768,8 @@ fn flag_usage(instr: &Instruction) -> (u32, u32) {
 		Mnemonic::Lahf | Mnemonic::Pushfd => (ARITH_MASK, 0),
 		Mnemonic::Sahf => (0, CF | PF | AF | ZF | SF),
 		Mnemonic::Popfd => (0, ARITH_MASK),
+		m if block::reads_flags(m) => (CF | ZF | PF, 0),
+		m if block::writes_flags(m) => (0, ARITH_MASK),
 		Mnemonic::Loope | Mnemonic::Loopne => (ZF, 0),
 		_ => {
 			if let Some(cc) = jcc_code(m)
@@ -1742,25 +1731,8 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		let ip = instr.ip32();
 		let next_eip = instr.next_ip32();
 
-		if T::OFFLINE
-			&& let Some(op) = x87_helper(instr)
-		{
-			if op != FNSTSW_AX {
-				self.emit_linear_addr(instr, R_S2, R_S7);
-				self.emit_load_mem(ip, R_S2, Width::B32, R_S3);
-				self.emit_guest_address(R_S4, ip);
-			}
-			self.em.mr(R_S0, R_CPU);
-			self.em.li(R_S1, op as i16);
-			self.target.helper(self.em.len());
-			self.em.li32_fixed(R_S8, 1);
-			self.em.mtctr(R_S8);
-			self.em.bctrl();
-			self.live_cr = 0;
-			self.em.mtlr(R_EXIT);
-			if op == FNSTSW_AX {
-				self.emit_write_reg(Register::AX, R_S0);
-			}
+		if T::WOWPPC && block::supported(m) {
+			self.emit_x87(instr);
 			return false;
 		}
 

@@ -627,23 +627,6 @@ extern "C" fn aot_read_shared(addr: u32, bytes: u32) -> u64 {
 	}
 }
 
-/// Only FLD/FCOMP m32 and FNSTSW AX have packed x87 code. Do not take
-/// the writer lock and inflate a chunk for every other interpreter exit.
-fn interpreter_only(mem: &NativeMemory, eip: u32, packed: bool) -> bool {
-	match mem.read_u8(eip) {
-		op @ (0xD8 | 0xD9 | 0xDF) if packed => {
-			let modrm = mem.read_u8(eip.wrapping_add(1));
-			match op {
-				0xD8 => modrm >= 0xC0 || modrm & 0x38 != 0x18,
-				0xD9 => modrm >= 0xC0 || modrm & 0x38 != 0,
-				_ => modrm != 0xE0,
-			}
-		}
-		0x9B | 0xD8..=0xDF => true,
-		_ => false,
-	}
-}
-
 struct NativeMemory;
 
 #[inline(always)]
@@ -923,10 +906,11 @@ unsafe extern "C" fn sim_loop_body(raw_arg: *mut c_void) {
 	let mut mem = NativeMemory;
 	let helpers = JitHelpers {
 		materialize_flags_code: materialize_flags_code_addr(),
+		x87_code: unsafe { *(crate::cpu::fpu::block::execute as *const () as *const u32) },
 	};
 	let block_helpers = crate::aot::blocks::BlockHelpers {
 		materialize_flags: helpers.materialize_flags_code,
-		x87: unsafe { *(crate::cpu::fpu::block_x87 as *const () as *const u32) },
+		x87: helpers.x87_code,
 	};
 
 	// Delay patching a direct JIT exit until the normal dispatcher has
@@ -1076,7 +1060,6 @@ unsafe extern "C" fn sim_loop_body(raw_arg: *mut c_void) {
 				}
 
 				// Fetch guest bytes outside the lock: an invalid EIP can fault.
-				// Skip the cold lookup for opcodes without a native block.
 				let compile = || {
 					#[cfg(feature = "hw-profile")]
 					let before = ticks();
@@ -1092,7 +1075,7 @@ unsafe extern "C" fn sim_loop_body(raw_arg: *mut c_void) {
 					result
 				};
 				let mut from_aot = false;
-				let block = if !have_jit || interpreter_only(&mem, eip, packed) {
+				let block = if !have_jit {
 					CompileOutcome::InterpretOne
 				} else if packed {
 					#[cfg(feature = "hw-profile")]

@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 
 pub struct OfflineBlock {
 	pub block: CompiledBlockBuf,
-	/// Word offsets of `lis/ori` pairs for the live flag helper.
+	/// Word offsets of `lis/ori` pairs for runtime helpers.
 	pub helpers: Vec<u16>,
 	/// Word offsets of `lis/addis` instructions with guest VA high halves.
 	pub rebases: Vec<u16>,
@@ -140,7 +140,12 @@ pub fn compile_blocks(pe: &PeImage, prog: &DiscoveredProgram) -> Vec<OfflineBloc
 mod tests {
 	use super::{compile_blocks, compile_one};
 	use crate::{
-		aot::{PeFingerprint, cfg::discover_program, pe::PeImage},
+		aot::{
+			PeFingerprint,
+			blocks::{BlockHelpers, BlockTable, encode::pack},
+			cfg::{discover_block_program, discover_program},
+			pe::PeImage,
+		},
 		jit::{
 			JitHelpers,
 			compile::{CompileOutcome, Live, compile_for},
@@ -223,6 +228,7 @@ mod tests {
 				block.entry_eip.wrapping_add(DELTA),
 				JitHelpers {
 					materialize_flags_code: HELPER,
+					x87_code: HELPER,
 				},
 				&mut Live::<true>,
 			) else {
@@ -244,6 +250,56 @@ mod tests {
 	}
 
 	#[test]
+	fn relocated_x87_faults_operands_and_fip_match_live_codegen() {
+		const MOVED: u32 = 0x0300_0000;
+		let mut pe = image(&[
+			0xd9, 0x05, 0x04, 0xa2, 0, 0x15, // fld dword [0x1500a204]
+			0xd8, 0x0d, 0x08, 0xa2, 0, 0x15, // fmul dword [0x1500a208]
+			0xd9, 0xfa, // fsqrt
+			0xdd, 0x1d, 0x0c, 0xa2, 0, 0x15, // fstp qword [0x1500a20c]
+			0xcc,
+		]);
+		pe.highlow_relocs = [2, 8, 16].map(|at| ENTRY + at).into();
+		let blocks = compile_blocks(&pe, &discover_block_program(&pe, false));
+		let (blob, count) = pack(&blocks, BASE);
+		assert_eq!(count, 1);
+		let helpers = BlockHelpers {
+			materialize_flags: 0x60101234,
+			x87: 0x60105678,
+		};
+		let mut table = unsafe { BlockTable::new(&blob) }.unwrap();
+		let rva = ENTRY - BASE;
+		let packed = table
+			.lookup(
+				rva,
+				MOVED,
+				pe.size_of_image,
+				MOVED.wrapping_sub(BASE),
+				helpers,
+			)
+			.unwrap();
+
+		pe.image_base = MOVED;
+		for &va in &pe.highlow_relocs {
+			pe.image[(va - BASE + 3) as usize] = (MOVED >> 24) as u8;
+		}
+		let CompileOutcome::Block(live) = compile_for(
+			&pe,
+			MOVED + rva,
+			JitHelpers {
+				materialize_flags_code: helpers.materialize_flags,
+				x87_code: helpers.x87,
+			},
+			&mut Live::<true>,
+		) else {
+			panic!("expected live block")
+		};
+		assert_eq!(packed.end_eip, MOVED + rva + 20);
+		assert_eq!(packed.code, live.code);
+		assert_eq!(packed.faults, live.faults);
+	}
+
+	#[test]
 	fn skips_non_code_unsupported_instructions_and_unrecognized_relocations() {
 		let mut pe = image(&[0xB8, 1, 2, 3, 4, 0xC3]);
 		assert!(compile_one(&pe, ENTRY).is_some());
@@ -255,7 +311,8 @@ mod tests {
 		pe.highlow_relocs.clear();
 		pe.exec_ranges[0].1 -= 1;
 		assert!(compile_one(&pe, ENTRY).is_none());
-		assert!(compile_one(&image(&[0xD9, 0xE8]), ENTRY).is_none()); // fld1
+		assert!(compile_one(&image(&[0xD9, 0xE8, 0xC3]), ENTRY).is_some()); // fld1
+		assert!(compile_one(&image(&[0xDD, 0x30]), ENTRY).is_none()); // fnsave
 		assert!(compile_one(&image(&[0x66, 0x72, 0x65]), ENTRY).is_none()); // jb rel16
 		assert!(compile_one(&image(&[0xA1, 0, 3, 0xFE, 0x7F]), ENTRY).is_none()); // x86 syscall gate
 	}

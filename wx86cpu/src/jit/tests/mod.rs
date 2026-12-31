@@ -4,6 +4,7 @@ mod comparisons;
 mod lazy;
 mod scalar;
 mod transfers;
+mod x87;
 
 use crate::{
 	cpu::{BopHost, CpuState, Memory, REG_EAX, REG_ESP, StepOutcome, flags::TF},
@@ -112,6 +113,7 @@ struct PpcVm {
 	read_only: Option<u32>,
 	pc: u32,
 	insns_executed: u64,
+	x87_calls: u32,
 }
 
 enum VmStop {
@@ -168,10 +170,14 @@ impl PpcVm {
 	fn read_mem_u16<M: Memory>(
 		&self,
 		mem: &M,
-		_cpu: &CpuState,
-		_dispatch: &[DispatchEntry],
+		cpu: &CpuState,
+		dispatch: &[DispatchEntry],
 		addr: u32,
 	) -> Option<u16> {
+		if addr >= VM_CPU_VA {
+			let word = self.read_mem_u32(mem, cpu, dispatch, addr & !3)?;
+			return Some((word >> ((addr & 2) * 8)) as u16);
+		}
 		if (0x000F_0000..0x5000_0000).contains(&addr) {
 			None
 		} else {
@@ -206,7 +212,13 @@ impl PpcVm {
 		}
 	}
 
-	fn write_mem_u8<M: Memory>(&self, mem: &mut M, addr: u32, val: u8) -> bool {
+	fn write_mem_u8<M: Memory>(&self, mem: &mut M, cpu: &mut CpuState, addr: u32, val: u8) -> bool {
+		if addr >= VM_CPU_VA {
+			let old = read_cpu_u32(cpu, ((addr - VM_CPU_VA) & !3) as i16);
+			let shift = (addr & 3) * 8;
+			let new = (old & !(u32::from(u8::MAX) << shift)) | (u32::from(val) << shift);
+			return self.write_mem_u32(mem, cpu, addr & !3, new);
+		}
 		if (0x000F_0000..0x5000_0000).contains(&addr) {
 			false
 		} else {
@@ -215,7 +227,19 @@ impl PpcVm {
 		}
 	}
 
-	fn write_mem_u16<M: Memory>(&self, mem: &mut M, addr: u32, val: u16) -> bool {
+	fn write_mem_u16<M: Memory>(
+		&self,
+		mem: &mut M,
+		cpu: &mut CpuState,
+		addr: u32,
+		val: u16,
+	) -> bool {
+		if addr >= VM_CPU_VA {
+			let old = read_cpu_u32(cpu, ((addr - VM_CPU_VA) & !3) as i16);
+			let shift = (addr & 3) * 8;
+			let new = (old & !(u32::from(u16::MAX) << shift)) | (u32::from(val) << shift);
+			return self.write_mem_u32(mem, cpu, addr & !3, new);
+		}
 		if (0x000F_0000..0x5000_0000).contains(&addr) {
 			false
 		} else {
@@ -293,12 +317,15 @@ impl PpcVm {
 			if self.pc == VM_HELPER_MAT_FLAGS_VA || self.pc == VM_X87_VA {
 				self.gpr[3] = if self.pc == VM_X87_VA {
 					assert_eq!(self.gpr[3], VM_CPU_VA);
-					crate::cpu::fpu::block_x87(
+					self.x87_calls += 1;
+					crate::cpu::fpu::block::execute(
 						cpu,
 						self.gpr[4],
 						self.gpr[5],
 						self.gpr[6],
 						self.gpr[7],
+						self.gpr[8],
+						self.gpr[9],
 					)
 				} else {
 					materialize_flags(
@@ -606,7 +633,7 @@ impl PpcVm {
 				38 => {
 					// stb
 					let addr = ra0.wrapping_add(simm as u32);
-					if !self.write_mem_u8(mem, addr, self.gpr[rt] as u8) {
+					if !self.write_mem_u8(mem, cpu, addr, self.gpr[rt] as u8) {
 						return VmStop::Fault { iar: cur_pc };
 					}
 				}
@@ -623,7 +650,7 @@ impl PpcVm {
 					// sth (enforce PPC32 LE natural 2-byte alignment)
 					let addr = ra0.wrapping_add(simm as u32);
 					assert_eq!(addr & 1, 0, "unaligned sth at {addr:#x}");
-					if !self.write_mem_u16(mem, addr, self.gpr[rt] as u16) {
+					if !self.write_mem_u16(mem, cpu, addr, self.gpr[rt] as u16) {
 						return VmStop::Fault { iar: cur_pc };
 					}
 				}
@@ -761,7 +788,28 @@ fn read_cpu_u32(cpu: &CpuState, off: i16) -> u32 {
 		let lane = (rel % 16) / 4;
 		return (cpu.xmm[reg] >> (lane * 32)) as u32;
 	}
-	panic!("unexpected CpuState read offset {off}");
+	// Offsets in the block v3 prefix. Model initialized fields only.
+	match off {
+		184 => cpu.tsc as u32,
+		188 => (cpu.tsc >> 32) as u32,
+		192..=200 => cpu.jit_x87_store[((off - 192) / 4) as usize],
+		204 => u32::from(cpu.cs) | u32::from(cpu.ds) << 16,
+		240..=364 => {
+			let pos = (off - 240) as usize;
+			(cpu.fpu.regs[pos / 16] >> (8 * (pos % 16))) as u32
+		}
+		368 | 372 => {
+			let pos = (off - 368) as usize;
+			u32::from_le_bytes(cpu.fpu.tags[pos..pos + 4].try_into().unwrap())
+		}
+		376 => u32::from(cpu.fpu.cw) | u32::from(cpu.fpu.sw_flags) << 16,
+		380 => u32::from(cpu.fpu.top),
+		384 => cpu.fpu.fip,
+		388 => u32::from(cpu.fpu.fcs) | u32::from(cpu.fpu.fop) << 16,
+		392 => cpu.fpu.fdp,
+		396 => u32::from(cpu.fpu.fds),
+		_ => panic!("unexpected CpuState read offset {off}"),
+	}
 }
 
 fn write_cpu_u32(cpu: &mut CpuState, off: i16, val: u32) {
@@ -794,7 +842,33 @@ fn write_cpu_u32(cpu: &mut CpuState, off: i16, val: u32) {
 		cpu.xmm[reg] = (cpu.xmm[reg] & !(0xFFFF_FFFFu128 << shift)) | (u128::from(val) << shift);
 		return;
 	}
-	panic!("unexpected CpuState write offset {off}");
+	match off {
+		184 => cpu.tsc = cpu.tsc & !0xffff_ffff | u64::from(val),
+		188 => cpu.tsc = cpu.tsc & 0xffff_ffff | u64::from(val) << 32,
+		240..=364 => {
+			let pos = (off - 240) as usize;
+			let word = &mut cpu.fpu.regs[pos / 16];
+			let shift = 8 * (pos % 16);
+			*word = (*word & !(0xffff_ffffu128 << shift)) | (u128::from(val) << shift);
+		}
+		368 | 372 => {
+			let pos = (off - 368) as usize;
+			cpu.fpu.tags[pos..pos + 4].copy_from_slice(&val.to_le_bytes());
+		}
+		376 => {
+			cpu.fpu.cw = val as u16;
+			cpu.fpu.sw_flags = (val >> 16) as u16;
+		}
+		380 => cpu.fpu.top = val as u8,
+		384 => cpu.fpu.fip = val,
+		388 => {
+			cpu.fpu.fcs = val as u16;
+			cpu.fpu.fop = (val >> 16) as u16;
+		}
+		392 => cpu.fpu.fdp = val,
+		396 => cpu.fpu.fds = val as u16,
+		_ => panic!("unexpected CpuState write offset {off}"),
+	}
 }
 
 fn run_jit_vm(
@@ -815,6 +889,7 @@ fn run_jit_vm(
 	let mut cache = JitCache::new(code_buf.as_mut_ptr(), VM_CODE_VA, code_buf.len());
 	let helpers = JitHelpers {
 		materialize_flags_code: VM_HELPER_MAT_FLAGS_VA,
+		x87_code: VM_X87_VA,
 	};
 	let mut vm = PpcVm::default();
 
@@ -1006,11 +1081,11 @@ fn jit_sse_sse2_scalar_fp_and_mxcsr_fallback() {
 
 #[test]
 fn jit_mixed_x87_bop_and_interpreter_fallback() {
-	// Interleaves JIT integer code, exact 80-bit x87 fallback (fld1, faddp,
-	// fistp), and a Wx86 BOP dispatch.
+	// Interleave integer code, x87 (compiled on XP, interpreted on NT4)
+	// and a Wx86 BOP dispatch.
 	let code: &[u8] = &[
 		0xB8, 0x07, 0x00, 0x00, 0x00, // mov eax, 7
-		0xD9, 0xE8, // fld1 (Tier 0 x87)
+		0xD9, 0xE8, // fld1
 		0xD9, 0xE8, // fld1
 		0xDE, 0xC1, // faddp st(1), st(0) -> 2.0
 		0xDB, 0x1D, 0x00, 0x20, 0x00, 0x00, // fistp dword ptr [0x2000] -> 2
@@ -1042,6 +1117,7 @@ fn jit_seh_fault_rollback_reconstructs_exact_eip_gprs_and_eflags() {
 	let mut cache = JitCache::new(code_buf.as_mut_ptr(), VM_CODE_VA, code_buf.len());
 	let helpers = JitHelpers {
 		materialize_flags_code: VM_HELPER_MAT_FLAGS_VA,
+		x87_code: VM_X87_VA,
 	};
 	let CompileOutcome::Block(buf) = compile_block(&mem, CODE_BASE, helpers) else {
 		panic!("expected JIT block");
@@ -1105,6 +1181,7 @@ fn jit_flush_range_only_invalidates_overlapping_blocks() {
 	let mut cache = JitCache::new(code_buf.as_mut_ptr(), VM_CODE_VA, code_buf.len());
 	let helpers = JitHelpers {
 		materialize_flags_code: VM_HELPER_MAT_FLAGS_VA,
+		x87_code: VM_X87_VA,
 	};
 	let CompileOutcome::Block(buf) = compile_block(&mem, CODE_BASE, helpers) else {
 		panic!("expected JIT block");
@@ -1356,6 +1433,7 @@ fn compile_both(code: &[u8]) -> [CompiledBlockBuf; 2] {
 	let offline = offline_block(&mut mem, code);
 	let CompileOutcome::Block(live) = compile_block(&mem, CODE_BASE, JitHelpers {
 		materialize_flags_code: VM_HELPER_MAT_FLAGS_VA,
+		x87_code: VM_X87_VA,
 	}) else {
 		panic!("expected native block");
 	};
@@ -1874,7 +1952,7 @@ fn packed_x87_compare_matches_interpreter_and_retains_fault_state() {
 		panic!("expected native x87 block")
 	};
 	assert_eq!(block.end_eip, CODE_BASE + 8);
-	assert_eq!(target.0.len(), 3);
+	assert_eq!(target.0.len(), 2);
 	let (bytes, count) = pack(
 		&[OfflineBlock {
 			block,

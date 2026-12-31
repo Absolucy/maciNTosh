@@ -13,7 +13,7 @@ use std::{
 	thread,
 };
 use wx86cpu::aot::{
-	cfg::discover_program,
+	cfg::{discover_block_program, discover_program},
 	lift::{TargetMode, lift_program_sharded},
 	pe::PeImage,
 };
@@ -98,13 +98,17 @@ fn main() -> Result<()> {
 	let raw =
 		fs::read(&cli.input).wrap_err_with(|| format!("failed to read {}", cli.input.display()))?;
 	let pe = PeImage::parse(&raw).map_err(|e| color_eyre::eyre::eyre!(e))?;
-	let prog = discover_program(&pe, cli.skip_seh);
+	let packed = cli.wowppc && !cli.llvm_functions;
+	let prog = if packed {
+		discover_block_program(&pe, cli.skip_seh)
+	} else {
+		discover_program(&pe, cli.skip_seh)
+	};
 	let (mode, subsystem) = if cli.wowppc {
 		(TargetMode::WowPpc, "/subsystem:native,5.01")
 	} else {
 		(TargetMode::Ppc32Nt, "/subsystem:windows,4.00")
 	};
-	let packed = cli.wowppc && !cli.llvm_functions;
 	let lifted = if packed {
 		wx86cpu::aot::blocks::encode::emit(&pe, &prog)
 	} else {

@@ -1,16 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+pub(crate) mod block;
+mod convert;
+#[cfg(any(test, feature = "wowppc"))]
+mod fast;
+#[cfg(any(test, feature = "wowppc"))]
+mod sqrt;
+
 use crate::{
 	cpu::{
 		CpuState, Memory,
-		flags::{CF, PF, ZF},
+		flags::{ARITH_MASK, CF, PF, ZF},
 	},
 	nt4::FloatingSaveArea,
 };
 use iced_x86::{Instruction, MemorySize, Mnemonic, OpKind, Register};
 use rustc_apfloat::{
 	Category, Float, FloatConvert, IEK_INF, IEK_NAN, IEK_ZERO, Round, Status,
-	ieee::{Double, Single, X87DoubleExtended},
+	ieee::{Double, IeeeFloat, Semantics, Single, X87DoubleExtended},
 };
 
 pub const TAG_VALID: u8 = 0;
@@ -46,6 +53,7 @@ const X87_LN2_BITS: u128 = 0x3FFE_B172_17F7_D1CF_79AC;
 /// Exact 80-bit x87 FPU state. Physical slots `regs[0..8]` store raw 80-bit
 /// patterns in their low 80 bits so MMX registers (`mm0..mm7`) alias the low 64
 /// bits directly.
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FpuState {
 	pub regs: [u128; 8],
@@ -59,6 +67,14 @@ pub struct FpuState {
 	pub fdp: u32,
 	pub fds: u16,
 	pub cr0_npx_state: u32,
+}
+
+// PC narrows the significand but retains the 15-bit exponent. This matters
+// at both ends of the range, especially half-way through a subnormal ulp.
+struct Precision<const P: usize>;
+impl<const P: usize> Semantics for Precision<P> {
+	const EXP_BITS: usize = 15;
+	const BITS: usize = Self::EXP_BITS + P;
 }
 
 impl FpuState {
@@ -251,48 +267,57 @@ impl FpuState {
 
 	#[inline]
 	fn record_status(&mut self, status: Status) {
+		self.sw_flags |= Self::status_bits(status);
+	}
+
+	#[inline]
+	fn status_bits(status: Status) -> u16 {
+		let mut bits = 0;
 		if status.contains(Status::INVALID_OP) {
-			self.sw_flags |= SW_IE;
+			bits |= SW_IE;
 		}
 		if status.contains(Status::DIV_BY_ZERO) {
-			self.sw_flags |= SW_ZE;
+			bits |= SW_ZE;
 		}
 		if status.contains(Status::OVERFLOW) {
-			self.sw_flags |= SW_OE;
+			bits |= SW_OE;
 		}
 		if status.contains(Status::UNDERFLOW) {
-			self.sw_flags |= SW_UE;
+			bits |= SW_UE;
 		}
 		if status.contains(Status::INEXACT) {
-			self.sw_flags |= SW_PE;
+			bits |= SW_PE;
+		}
+		bits
+	}
+
+	fn checked_bits(&mut self, st: u8) -> u128 {
+		if self.check_non_empty(st) {
+			self.st_bits(st)
+		} else {
+			X87_INDEFINITE_BITS
 		}
 	}
 
 	fn apply_pc(&mut self, val: X87DoubleExtended, round: Round) -> X87DoubleExtended {
-		let pc = self.precision_control();
-		if pc == 3 || pc == 1 || !val.is_finite_non_zero() {
+		if !val.is_finite_non_zero() {
 			return val;
 		}
-		// Scale to [1, 2) before rounding to Single/Double so x87's 15-bit
-		// exponent range stays intact even under 24-bit or 53-bit precision
-		// control.
-		let exp = val.ilogb();
-		let scaled = val.scalbn(-exp);
-		let mut loses = false;
-		let rounded = if pc == 0 {
-			let s = scaled.convert_r(round, &mut loses);
-			self.record_status(s.status);
-			let back: rustc_apfloat::StatusAnd<X87DoubleExtended> =
-				Single::convert_r(s.value, round, &mut false);
-			back.value
-		} else {
-			let d = scaled.convert_r(round, &mut loses);
-			self.record_status(d.status);
-			let back: rustc_apfloat::StatusAnd<X87DoubleExtended> =
-				Double::convert_r(d.value, round, &mut false);
-			back.value
-		};
-		rounded.scalbn_r(exp, round)
+		match self.precision_control() {
+			0 => self.narrow::<24>(val, round),
+			2 => self.narrow::<53>(val, round),
+			_ => val,
+		}
+	}
+
+	fn narrow<const P: usize>(
+		&mut self,
+		val: X87DoubleExtended,
+		round: Round,
+	) -> X87DoubleExtended {
+		let r: rustc_apfloat::StatusAnd<IeeeFloat<Precision<P>>> = val.convert_r(round, &mut false);
+		self.record_status(r.status);
+		r.value.convert(&mut false).value
 	}
 
 	fn check_non_empty(&mut self, st: u8) -> bool {
@@ -471,7 +496,14 @@ fn x87_to_f64(v: X87DoubleExtended, round: Round) -> (u64, Status) {
 }
 
 /// Bit-exact IEEE-754 80-bit extended square root for all 4 rounding modes.
-fn x87_sqrt(x: X87DoubleExtended, round: Round) -> (X87DoubleExtended, Status) {
+fn x87_sqrt<const COMPILED: bool>(fpu: &mut FpuState) -> (X87DoubleExtended, Status) {
+	let x = fpu.st(0);
+	let pc = fpu.precision_control();
+	let round = fpu.rounding_mode();
+	fpu.sw_flags &= !SW_C1;
+	if x.is_denormal() {
+		fpu.sw_flags |= SW_DE;
+	}
 	match x.category() {
 		Category::NaN => {
 			let status = if x.is_signaling() {
@@ -514,22 +546,42 @@ fn x87_sqrt(x: X87DoubleExtended, round: Round) -> (X87DoubleExtended, Status) {
 			// 2^64). Since `(q + 1/2)^2 = q^2 + q + 1/4` is never an integer,
 			// there is no exact tie: `rem > q` iff the true root exceeds `q +
 			// 1/2`.
+			#[cfg(any(test, feature = "wowppc"))]
+			let mut q = if COMPILED {
+				sqrt::root(rad)
+			} else {
+				rad.isqrt() as u64
+			};
+			#[cfg(not(any(test, feature = "wowppc")))]
 			let mut q = rad.isqrt() as u64;
 			let rem = rad - u128::from(q) * u128::from(q);
-			let status = if rem == 0 {
+			let unit = match pc {
+				0 => 1 << 40,
+				2 => 1 << 11,
+				_ => 1,
+			};
+			let tail = q & (unit - 1);
+			q -= tail;
+			let status = if rem == 0 && tail == 0 {
 				Status::OK
 			} else {
 				let round_up = match round {
-					Round::NearestTiesToEven | Round::NearestTiesToAway => rem > u128::from(q),
+					Round::NearestTiesToEven | Round::NearestTiesToAway if unit == 1 => {
+						rem > u128::from(q)
+					}
+					Round::NearestTiesToEven | Round::NearestTiesToAway => {
+						tail > unit / 2 || (tail == unit / 2 && (rem != 0 || q & unit != 0))
+					}
 					Round::TowardPositive => true,
 					Round::TowardNegative | Round::TowardZero => false,
 				};
 				if round_up {
-					if q == u64::MAX {
+					fpu.sw_flags |= SW_C1;
+					if q.checked_add(unit).is_none() {
 						q = 1u64 << 63;
 						out_exp += 1;
 					} else {
-						q += 1;
+						q += unit;
 					}
 				}
 				Status::INEXACT
@@ -553,44 +605,35 @@ fn write_tbyte<M: Memory>(mem: &mut M, addr: u32, bits: u128) {
 	mem.write_bytes(addr, &bytes[..10]);
 }
 
-// Block helper ABI. Memory operations are emitted at their original fault
-// sites, so the helper only touches the CPU. Pinned GPRs remain live.
-pub(crate) const FLD32: u32 = 0;
-pub(crate) const FCOMP32: u32 = 1;
-pub(crate) const FNSTSW_AX: u32 = 2;
+pub(crate) fn is_x87_store(m: Mnemonic) -> bool {
+	matches!(
+		m,
+		Mnemonic::Fst
+			| Mnemonic::Fstp
+			| Mnemonic::Fstpnce
+			| Mnemonic::Fist
+			| Mnemonic::Fistp
+			| Mnemonic::Fisttp
+			| Mnemonic::Fnstsw
+			| Mnemonic::Fnstcw
+	)
+}
 
-#[cfg(any(
-	test,
-	all(feature = "wowppc", target_arch = "powerpc", target_os = "windows")
-))]
-pub(crate) extern "C" fn block_x87(
-	cpu: &mut CpuState,
-	op: u32,
-	addr: u32,
-	bits: u32,
-	ip: u32,
-) -> u32 {
-	cpu.tsc = cpu.tsc.wrapping_add(1);
-	if op == FNSTSW_AX {
-		return u32::from(cpu.fpu.status_word());
-	}
-	let (bits, status) = f32_to_x87_bits(bits);
-	cpu.fpu.record_status(status);
-	if op == FLD32 {
-		cpu.fpu.push_bits(bits);
-	} else {
-		if cpu.fpu.check_non_empty(0) {
-			cpu.set_cmp_cc(cpu.fpu.st(0), X87DoubleExtended::from_bits(bits), false);
+pub(crate) fn stack_operands(instr: &Instruction) -> (u8, u8) {
+	let index = |r| {
+		if (Register::ST0..=Register::ST7).contains(&r) {
+			st_index(r)
 		} else {
-			cpu.fpu.set_cc(true, true, false, true);
+			0
 		}
-		cpu.fpu.pop();
-	}
-	cpu.fpu.fip = ip;
-	cpu.fpu.fcs = cpu.cs;
-	cpu.fpu.fdp = addr;
-	cpu.fpu.fds = cpu.ds;
-	0
+	};
+	let dst = index(instr.op0_register());
+	let src = match instr.op_count() {
+		0 => 1, // FCOMPP and FUCOMPP
+		1 => dst,
+		_ => index(instr.op1_register()),
+	};
+	(dst, src)
 }
 
 impl CpuState {
@@ -624,26 +667,6 @@ impl CpuState {
 					mem.write_u16(addr, sw);
 				}
 			}
-			Mnemonic::Fincstp => {
-				self.fpu.top = self.fpu.top.wrapping_add(1) & 7;
-				self.fpu.sw_flags &= !SW_C1;
-			}
-			Mnemonic::Fdecstp => {
-				self.fpu.top = self.fpu.top.wrapping_sub(1) & 7;
-				self.fpu.sw_flags &= !SW_C1;
-			}
-			Mnemonic::Ffree => {
-				let i = st_index(instr.op0_register());
-				let p = self.fpu.phys(i);
-				self.fpu.tags[p] = TAG_EMPTY;
-			}
-			Mnemonic::Ffreep => {
-				let i = st_index(instr.op0_register());
-				let p = self.fpu.phys(i);
-				self.fpu.tags[p] = TAG_EMPTY;
-				self.fpu.pop();
-			}
-
 			// Environment / state save & restore
 			Mnemonic::Fstenv | Mnemonic::Fnstenv => {
 				let addr = self.linear_addr(instr);
@@ -689,47 +712,6 @@ impl CpuState {
 				self.exec_fxrstor(mem, addr);
 			}
 
-			// Loads
-			Mnemonic::Fld => {
-				if instr.op0_kind() == OpKind::Register {
-					let i = st_index(instr.op0_register());
-					if !self.fpu.check_non_empty(i) {
-						self.fpu.push_bits(X87_INDEFINITE_BITS);
-					} else {
-						let bits = self.fpu.st_bits(i);
-						self.fpu.push_bits(bits);
-					}
-				} else {
-					let addr = self.linear_addr(instr);
-					match instr.memory_size() {
-						MemorySize::Float32 => {
-							let (bits, st) = f32_to_x87_bits(mem.read_u32(addr));
-							self.fpu.record_status(st);
-							self.fpu.push_bits(bits);
-						}
-						MemorySize::Float64 => {
-							let (v, st) = f64_to_x87(mem.read_u64(addr));
-							self.fpu.record_status(st);
-							self.fpu.push(v);
-						}
-						_ => {
-							let bits = read_tbyte(mem, addr);
-							self.fpu.push_bits(bits);
-						}
-					}
-				}
-			}
-			Mnemonic::Fild => {
-				let addr = self.linear_addr(instr);
-				let bits = match instr.memory_size() {
-					MemorySize::Int16 => i32_to_x87_bits(i32::from(mem.read_u16(addr) as i16)),
-					MemorySize::Int32 => i32_to_x87_bits(mem.read_u32(addr) as i32),
-					_ => X87DoubleExtended::from_i128(i128::from(mem.read_u64(addr) as i64))
-						.value
-						.to_bits(),
-				};
-				self.fpu.push_bits(bits);
-			}
 			Mnemonic::Fbld => {
 				let addr = self.linear_addr(instr);
 				let mut bytes = [0u8; 10];
@@ -746,116 +728,18 @@ impl CpuState {
 				self.fpu.push(v);
 			}
 
-			// Constants
-			Mnemonic::Fld1 => self.fpu.push_bits(X87_ONE_BITS),
-			Mnemonic::Fldz => self.fpu.push_bits(0),
-			Mnemonic::Fldpi => self.fpu.push_bits(X87_PI_BITS),
-			Mnemonic::Fldl2t => self.fpu.push_bits(X87_L2T_BITS),
-			Mnemonic::Fldl2e => self.fpu.push_bits(X87_L2E_BITS),
-			Mnemonic::Fldlg2 => self.fpu.push_bits(X87_LG2_BITS),
-			Mnemonic::Fldln2 => self.fpu.push_bits(X87_LN2_BITS),
-
-			// Stores
-			Mnemonic::Fst | Mnemonic::Fstp | Mnemonic::Fstpnce => {
-				let pop = m != Mnemonic::Fst;
-				let round = self.fpu.rounding_mode();
-				if instr.op0_kind() == OpKind::Register {
-					let i = st_index(instr.op0_register());
-					let bits = if self.fpu.check_non_empty(0) {
-						self.fpu.st_bits(0)
-					} else {
-						X87_INDEFINITE_BITS
-					};
-					self.fpu.set_st_bits(i, bits);
-				} else {
-					let addr = self.linear_addr(instr);
-					let raw = if self.fpu.check_non_empty(0) {
-						self.fpu.st_bits(0)
-					} else {
-						X87_INDEFINITE_BITS
-					};
-					match instr.memory_size() {
-						MemorySize::Float32 => {
-							let (bits, st) = x87_bits_to_f32(raw, round);
-							self.fpu.record_status(st);
-							mem.write_u32(addr, bits);
-						}
-						MemorySize::Float64 => {
-							let (bits, st) = x87_to_f64(X87DoubleExtended::from_bits(raw), round);
-							self.fpu.record_status(st);
-							mem.write_u64(addr, bits);
-						}
-						_ => write_tbyte(mem, addr, raw),
-					}
-				}
-				if pop {
-					self.fpu.pop();
-				}
-			}
-			Mnemonic::Fist | Mnemonic::Fistp | Mnemonic::Fisttp => {
-				let pop = m != Mnemonic::Fist;
-				let round = if m == Mnemonic::Fisttp {
-					Round::TowardZero
-				} else {
-					self.fpu.rounding_mode()
-				};
+			m if instr.op0_kind() == OpKind::Memory && is_x87_store(m) => {
 				let addr = self.linear_addr(instr);
-				let empty = !self.fpu.check_non_empty(0);
-				let val = self.fpu.st(0);
-				match instr.memory_size() {
-					MemorySize::Int16 => {
-						let out = if empty || !val.is_finite() {
-							self.fpu.sw_flags |= SW_IE;
-							i16::MIN as u16
-						} else {
-							let mut exact = true;
-							let r = val.to_i128_r(16, round, &mut exact);
-							if r.status.contains(Status::INVALID_OP) {
-								self.fpu.sw_flags |= SW_IE;
-								i16::MIN as u16
-							} else {
-								self.fpu.record_status(r.status);
-								r.value as i16 as u16
-							}
-						};
-						mem.write_u16(addr, out);
-					}
-					MemorySize::Int32 => {
-						let out = if empty || !val.is_finite() {
-							self.fpu.sw_flags |= SW_IE;
-							i32::MIN as u32
-						} else {
-							let mut exact = true;
-							let r = val.to_i128_r(32, round, &mut exact);
-							if r.status.contains(Status::INVALID_OP) {
-								self.fpu.sw_flags |= SW_IE;
-								i32::MIN as u32
-							} else {
-								self.fpu.record_status(r.status);
-								r.value as i32 as u32
-							}
-						};
-						mem.write_u32(addr, out);
-					}
-					_ => {
-						let out = if empty || !val.is_finite() {
-							self.fpu.sw_flags |= SW_IE;
-							i64::MIN as u64
-						} else {
-							let mut exact = true;
-							let r = val.to_i128_r(64, round, &mut exact);
-							if r.status.contains(Status::INVALID_OP) {
-								self.fpu.sw_flags |= SW_IE;
-								i64::MIN as u64
-							} else {
-								self.fpu.record_status(r.status);
-								r.value as i64 as u64
-							}
-						};
-						mem.write_u64(addr, out);
-					}
+				let size = instr.memory_size();
+				let (bits, sw) = self.fpu.store_bits(size, m == Mnemonic::Fisttp);
+				match size {
+					MemorySize::Int16 => mem.write_u16(addr, bits as u16),
+					MemorySize::Int32 | MemorySize::Float32 => mem.write_u32(addr, bits as u32),
+					MemorySize::Int64 | MemorySize::Float64 => mem.write_u64(addr, bits as u64),
+					_ => write_tbyte(mem, addr, bits),
 				}
-				if pop {
+				self.fpu.sw_flags = sw;
+				if !matches!(m, Mnemonic::Fst | Mnemonic::Fist) {
 					self.fpu.pop();
 				}
 			}
@@ -895,15 +779,120 @@ impl CpuState {
 				self.fpu.pop();
 			}
 
+			_ => {
+				// Only read memory for supported arithmetic/compare/load
+				// opcodes. This entry is also probed before the SIMD
+				// interpreter.
+				let input = if instr.op0_kind() == OpKind::Memory {
+					if !block::reads_number(m) {
+						return false;
+					}
+					let addr = self.linear_addr(instr);
+					let size = instr.memory_size();
+					let raw = match size {
+						MemorySize::Int16 => u128::from(mem.read_u16(addr)),
+						MemorySize::Int32 | MemorySize::Float32 => u128::from(mem.read_u32(addr)),
+						MemorySize::Int64 | MemorySize::Float64 => u128::from(mem.read_u64(addr)),
+						_ => read_tbyte(mem, addr),
+					};
+					Some(self.fpu.load_bits(size, raw))
+				} else {
+					None
+				};
+				let (dst, src) = stack_operands(instr);
+				if !self.exec_x87_data::<false>(m, dst, src, input) {
+					return false;
+				}
+			}
+		}
+
+		// Record last FPU instruction/data pointers for non-control FPU ops.
+		if !matches!(
+			m,
+			Mnemonic::Wait
+				| Mnemonic::Finit
+				| Mnemonic::Fninit
+				| Mnemonic::Fclex
+				| Mnemonic::Fnclex
+				| Mnemonic::Fldcw
+				| Mnemonic::Fstcw
+				| Mnemonic::Fnstcw
+				| Mnemonic::Fstsw
+				| Mnemonic::Fnstsw
+				| Mnemonic::Fstenv
+				| Mnemonic::Fnstenv
+				| Mnemonic::Fldenv
+				| Mnemonic::Fsave
+				| Mnemonic::Fnsave
+				| Mnemonic::Frstor
+				| Mnemonic::Fxsave
+				| Mnemonic::Fxrstor
+		) {
+			self.fpu.fip = self.eip;
+			self.fpu.fcs = self.cs;
+			if instr.op_count() > 0 && instr.op0_kind() == OpKind::Memory {
+				self.fpu.fdp = self.linear_addr(instr);
+				self.fpu.fds = self.ds;
+			}
+		}
+
+		self.eip = next_eip;
+		true
+	}
+
+	// All memory accesses are outside this routine. Both tiers use the same
+	// stack semantics, including the aliasing of ST(i) before a push/pop.
+	fn exec_x87_data<const COMPILED: bool>(
+		&mut self,
+		m: Mnemonic,
+		dst: u8,
+		src: u8,
+		input: Option<u128>,
+	) -> bool {
+		match m {
+			Mnemonic::Fincstp => {
+				self.fpu.top = self.fpu.top.wrapping_add(1) & 7;
+				self.fpu.sw_flags &= !SW_C1;
+			}
+			Mnemonic::Fdecstp => {
+				self.fpu.top = self.fpu.top.wrapping_sub(1) & 7;
+				self.fpu.sw_flags &= !SW_C1;
+			}
+			Mnemonic::Ffree => {
+				let p = self.fpu.phys(dst);
+				self.fpu.tags[p] = TAG_EMPTY;
+			}
+			Mnemonic::Ffreep => {
+				let p = self.fpu.phys(dst);
+				self.fpu.tags[p] = TAG_EMPTY;
+				self.fpu.pop();
+			}
+
+			Mnemonic::Fld | Mnemonic::Fild => {
+				let bits = input.unwrap_or_else(|| self.fpu.checked_bits(dst));
+				self.fpu.push_bits(bits);
+			}
+			Mnemonic::Fst | Mnemonic::Fstp | Mnemonic::Fstpnce => {
+				let bits = self.fpu.checked_bits(0);
+				self.fpu.sw_flags &= !SW_C1;
+				self.fpu.set_st_bits(dst, bits);
+				if m != Mnemonic::Fst {
+					self.fpu.pop();
+				}
+			}
+			// Constants
+			Mnemonic::Fld1 => self.fpu.push_bits(X87_ONE_BITS),
+			Mnemonic::Fldz => self.fpu.push_bits(0),
+			Mnemonic::Fldpi => self.fpu.push_bits(X87_PI_BITS),
+			Mnemonic::Fldl2t => self.fpu.push_bits(X87_L2T_BITS),
+			Mnemonic::Fldl2e => self.fpu.push_bits(X87_L2E_BITS),
+			Mnemonic::Fldlg2 => self.fpu.push_bits(X87_LG2_BITS),
+			Mnemonic::Fldln2 => self.fpu.push_bits(X87_LN2_BITS),
+
 			// Exchange & conditional move
 			Mnemonic::Fxch => {
-				let i = if instr.op_count() >= 2 {
-					st_index(instr.op1_register())
-				} else {
-					1
-				};
 				let p0 = self.fpu.phys(0);
-				let pi = self.fpu.phys(i);
+				let pi = self.fpu.phys(src);
 				self.fpu.regs.swap(p0, pi);
 				self.fpu.tags.swap(p0, pi);
 				self.fpu.sw_flags &= !SW_C1;
@@ -928,34 +917,65 @@ impl CpuState {
 					_ => unreachable!(),
 				};
 				if cond {
-					let i = st_index(instr.op1_register());
-					if self.fpu.check_non_empty(i) {
-						let bits = self.fpu.st_bits(i);
-						self.fpu.set_st_bits(0, bits);
-					} else {
-						self.fpu.set_st_bits(0, X87_INDEFINITE_BITS);
-					}
+					let bits = self.fpu.checked_bits(src);
+					self.fpu.set_st_bits(0, bits);
 				}
 			}
 
 			// Binary arithmetic
 			Mnemonic::Fadd | Mnemonic::Faddp | Mnemonic::Fiadd => {
-				self.exec_fpu_binop(instr, mem, FpuBinOp::Add, m == Mnemonic::Faddp);
+				self.exec_fpu_binop::<COMPILED>(
+					dst,
+					src,
+					input,
+					FpuBinOp::Add,
+					m == Mnemonic::Faddp,
+				);
 			}
 			Mnemonic::Fsub | Mnemonic::Fsubp | Mnemonic::Fisub => {
-				self.exec_fpu_binop(instr, mem, FpuBinOp::Sub, m == Mnemonic::Fsubp);
+				self.exec_fpu_binop::<COMPILED>(
+					dst,
+					src,
+					input,
+					FpuBinOp::Sub,
+					m == Mnemonic::Fsubp,
+				);
 			}
 			Mnemonic::Fsubr | Mnemonic::Fsubrp | Mnemonic::Fisubr => {
-				self.exec_fpu_binop(instr, mem, FpuBinOp::SubR, m == Mnemonic::Fsubrp);
+				self.exec_fpu_binop::<COMPILED>(
+					dst,
+					src,
+					input,
+					FpuBinOp::SubR,
+					m == Mnemonic::Fsubrp,
+				);
 			}
 			Mnemonic::Fmul | Mnemonic::Fmulp | Mnemonic::Fimul => {
-				self.exec_fpu_binop(instr, mem, FpuBinOp::Mul, m == Mnemonic::Fmulp);
+				self.exec_fpu_binop::<COMPILED>(
+					dst,
+					src,
+					input,
+					FpuBinOp::Mul,
+					m == Mnemonic::Fmulp,
+				);
 			}
 			Mnemonic::Fdiv | Mnemonic::Fdivp | Mnemonic::Fidiv => {
-				self.exec_fpu_binop(instr, mem, FpuBinOp::Div, m == Mnemonic::Fdivp);
+				self.exec_fpu_binop::<COMPILED>(
+					dst,
+					src,
+					input,
+					FpuBinOp::Div,
+					m == Mnemonic::Fdivp,
+				);
 			}
 			Mnemonic::Fdivr | Mnemonic::Fdivrp | Mnemonic::Fidivr => {
-				self.exec_fpu_binop(instr, mem, FpuBinOp::DivR, m == Mnemonic::Fdivrp);
+				self.exec_fpu_binop::<COMPILED>(
+					dst,
+					src,
+					input,
+					FpuBinOp::DivR,
+					m == Mnemonic::Fdivrp,
+				);
 			}
 
 			// Unary & special arithmetic
@@ -975,10 +995,8 @@ impl CpuState {
 			}
 			Mnemonic::Fsqrt => {
 				if self.fpu.check_non_empty(0) {
-					let round = self.fpu.rounding_mode();
-					let (val, st) = x87_sqrt(self.fpu.st(0), round);
+					let (val, st) = x87_sqrt::<COMPILED>(&mut self.fpu);
 					self.fpu.record_status(st);
-					let val = self.fpu.apply_pc(val, round);
 					self.fpu.set_st(0, val);
 				} else {
 					self.fpu.set_st_bits(0, X87_INDEFINITE_BITS);
@@ -987,7 +1005,17 @@ impl CpuState {
 			Mnemonic::Frndint => {
 				if self.fpu.check_non_empty(0) {
 					let round = self.fpu.rounding_mode();
-					let res = self.fpu.st(0).round_to_integral(round);
+					let value = self.fpu.st(0);
+					if value.is_denormal() {
+						self.fpu.sw_flags |= SW_DE;
+					}
+					let res = value.round_to_integral(round);
+					self.fpu.sw_flags &= !SW_C1;
+					if res.status.contains(Status::INEXACT)
+						&& res.value.to_bits() > self.fpu.st_bits(0)
+					{
+						self.fpu.sw_flags |= SW_C1;
+					}
 					self.fpu.record_status(res.status);
 					self.fpu.set_st(0, res.value);
 				} else {
@@ -1016,10 +1044,10 @@ impl CpuState {
 			| Mnemonic::Fucompp
 			| Mnemonic::Ficom
 			| Mnemonic::Ficomp => {
-				self.exec_fcom(instr, mem);
+				self.exec_fcom(m, src, input);
 			}
 			Mnemonic::Fcomi | Mnemonic::Fcomip | Mnemonic::Fucomi | Mnemonic::Fucomip => {
-				let i = st_index(instr.op1_register());
+				let i = src;
 				let quiet = matches!(m, Mnemonic::Fucomi | Mnemonic::Fucomip);
 				self.exec_fcomi(i, quiet);
 				if matches!(m, Mnemonic::Fcomip | Mnemonic::Fucomip) {
@@ -1104,103 +1132,73 @@ impl CpuState {
 			_ => return false,
 		}
 
-		// Record last FPU instruction/data pointers for non-control FPU ops.
-		if !matches!(
-			m,
-			Mnemonic::Wait
-				| Mnemonic::Finit
-				| Mnemonic::Fninit
-				| Mnemonic::Fclex
-				| Mnemonic::Fnclex
-				| Mnemonic::Fldcw
-				| Mnemonic::Fstcw
-				| Mnemonic::Fnstcw
-				| Mnemonic::Fstsw
-				| Mnemonic::Fnstsw
-				| Mnemonic::Fstenv
-				| Mnemonic::Fnstenv
-				| Mnemonic::Fldenv
-				| Mnemonic::Fsave
-				| Mnemonic::Fnsave
-				| Mnemonic::Frstor
-				| Mnemonic::Fxsave
-				| Mnemonic::Fxrstor
-		) {
-			self.fpu.fip = self.eip;
-			self.fpu.fcs = self.cs;
-			if instr.op_count() > 0 && instr.op0_kind() == OpKind::Memory {
-				self.fpu.fdp = self.linear_addr(instr);
-				self.fpu.fds = self.ds;
-			}
-		}
-
-		self.eip = next_eip;
 		true
 	}
 
-	fn read_fpu_mem_src<M: Memory>(&mut self, instr: &Instruction, mem: &M) -> X87DoubleExtended {
-		let addr = self.linear_addr(instr);
-		match instr.memory_size() {
-			MemorySize::Float32 => {
-				let (bits, st) = f32_to_x87_bits(mem.read_u32(addr));
-				self.fpu.record_status(st);
-				X87DoubleExtended::from_bits(bits)
+	fn exec_fpu_binop<const COMPILED: bool>(
+		&mut self,
+		dst: u8,
+		src: u8,
+		input: Option<u128>,
+		op: FpuBinOp,
+		pop: bool,
+	) {
+		self.fpu.sw_flags &= !SW_C1;
+		let a = self.fpu.checked_bits(dst);
+		let b = input.unwrap_or_else(|| self.fpu.checked_bits(src));
+		#[cfg(any(test, feature = "wowppc"))]
+		if COMPILED && let Some((bits, status)) = fast::binary(a, b, op, self.fpu.cw) {
+			self.fpu.sw_flags |= status;
+			self.fpu.set_st_bits(dst, bits);
+			if pop {
+				self.fpu.pop();
 			}
-			MemorySize::Float64 => {
-				let (v, st) = f64_to_x87(mem.read_u64(addr));
-				self.fpu.record_status(st);
-				v
-			}
-			MemorySize::Int16 => {
-				X87DoubleExtended::from_i128(i128::from(mem.read_u16(addr) as i16)).value
-			}
-			MemorySize::Int32 => {
-				X87DoubleExtended::from_i128(i128::from(mem.read_u32(addr) as i32)).value
-			}
-			_ => X87DoubleExtended::from_bits(read_tbyte(mem, addr)),
+			return;
 		}
-	}
-
-	fn exec_fpu_binop<M: Memory>(&mut self, instr: &Instruction, mem: &M, op: FpuBinOp, pop: bool) {
 		let round = self.fpu.rounding_mode();
-		let (dst_idx, lhs, rhs) = if instr.op_count() == 1 {
-			let rhs = self.read_fpu_mem_src(instr, mem);
-			let ok = self.fpu.check_non_empty(0);
-			let lhs = if ok {
-				self.fpu.st(0)
-			} else {
-				X87DoubleExtended::from_bits(X87_INDEFINITE_BITS)
-			};
-			(0u8, lhs, rhs)
-		} else {
-			let dst = st_index(instr.op0_register());
-			let src = st_index(instr.op1_register());
-			let ok0 = self.fpu.check_non_empty(dst);
-			let ok1 = self.fpu.check_non_empty(src);
-			let lhs = if ok0 {
-				self.fpu.st(dst)
-			} else {
-				X87DoubleExtended::from_bits(X87_INDEFINITE_BITS)
-			};
-			let rhs = if ok1 {
-				self.fpu.st(src)
-			} else {
-				X87DoubleExtended::from_bits(X87_INDEFINITE_BITS)
-			};
-			(dst, lhs, rhs)
+		let lhs = X87DoubleExtended::from_bits(a);
+		let rhs = X87DoubleExtended::from_bits(b);
+		if lhs.is_denormal() || rhs.is_denormal() {
+			self.fpu.sw_flags |= SW_DE;
+		}
+		// For narrower precision, truncate then jam the sticky bit before
+		// apply_pc. Rounding twice to nearest can create a spurious tie.
+		let jam =
+			matches!(self.fpu.precision_control(), 0 | 2) && round == Round::NearestTiesToEven;
+		let intermediate = if jam { Round::TowardZero } else { round };
+		let calculate = |mode| match op {
+			FpuBinOp::Add => lhs.add_r(rhs, mode),
+			FpuBinOp::Sub => lhs.sub_r(rhs, mode),
+			FpuBinOp::SubR => rhs.sub_r(lhs, mode),
+			FpuBinOp::Mul => lhs.mul_r(rhs, mode),
+			FpuBinOp::Div => lhs.div_r(rhs, mode),
+			FpuBinOp::DivR => rhs.div_r(lhs, mode),
 		};
-
-		let res = match op {
-			FpuBinOp::Add => lhs.add_r(rhs, round),
-			FpuBinOp::Sub => lhs.sub_r(rhs, round),
-			FpuBinOp::SubR => rhs.sub_r(lhs, round),
-			FpuBinOp::Mul => lhs.mul_r(rhs, round),
-			FpuBinOp::Div => lhs.div_r(rhs, round),
-			FpuBinOp::DivR => rhs.div_r(lhs, round),
-		};
+		let res = calculate(intermediate);
 		self.fpu.record_status(res.status);
-		let out = self.fpu.apply_pc(res.value, round);
-		self.fpu.set_st(dst_idx, out);
+		let value = if res.status.contains(Status::INVALID_OP) && !lhs.is_nan() && !rhs.is_nan() {
+			X87DoubleExtended::from_bits(X87_INDEFINITE_BITS)
+		} else if jam && res.status.contains(Status::INEXACT) && res.value.is_finite_non_zero() {
+			X87DoubleExtended::from_bits(res.value.to_bits() | 1)
+		} else {
+			res.value
+		};
+		let out = self.fpu.apply_pc(value, round);
+		// C1 means the rounded magnitude increased. At reduced precision
+		// the intermediate already supplies the truncated significand.
+		if !out.is_nan() && (res.status.contains(Status::INEXACT) || out != value) {
+			let up = match round {
+				Round::TowardPositive => !out.is_negative(),
+				Round::TowardNegative => out.is_negative(),
+				Round::TowardZero => false,
+				_ if jam => out.to_bits() > res.value.to_bits(),
+				_ => out.to_bits() > calculate(Round::TowardZero).value.to_bits(),
+			};
+			if up {
+				self.fpu.sw_flags |= SW_C1;
+			}
+		}
+		self.fpu.set_st(dst, out);
 		if pop {
 			self.fpu.pop();
 		}
@@ -1214,6 +1212,9 @@ impl CpuState {
 			self.fpu.set_cc(true, true, false, true);
 			return;
 		}
+		if a.is_denormal() || b.is_denormal() {
+			self.fpu.sw_flags |= SW_DE;
+		}
 		match a.partial_cmp(&b) {
 			Some(core::cmp::Ordering::Greater) => self.fpu.set_cc(false, false, false, false),
 			Some(core::cmp::Ordering::Less) => self.fpu.set_cc(false, false, false, true),
@@ -1222,8 +1223,7 @@ impl CpuState {
 		}
 	}
 
-	fn exec_fcom<M: Memory>(&mut self, instr: &Instruction, mem: &M) {
-		let m = instr.mnemonic();
+	fn exec_fcom(&mut self, m: Mnemonic, src: u8, input: Option<u128>) {
 		let quiet = matches!(m, Mnemonic::Fucom | Mnemonic::Fucomp | Mnemonic::Fucompp);
 		let pops = match m {
 			Mnemonic::Fcompp | Mnemonic::Fucompp => 2,
@@ -1231,25 +1231,12 @@ impl CpuState {
 			_ => 0,
 		};
 
-		let b_opt = if instr.op_count() == 0 {
-			if self.fpu.check_non_empty(1) {
-				Some(self.fpu.st(1))
-			} else {
-				None
-			}
-		} else if instr.op0_kind() == OpKind::Memory {
-			Some(self.read_fpu_mem_src(instr, mem))
+		let b_opt = if let Some(bits) = input {
+			Some(X87DoubleExtended::from_bits(bits))
+		} else if self.fpu.check_non_empty(src) {
+			Some(self.fpu.st(src))
 		} else {
-			let idx = if instr.op_count() >= 2 {
-				st_index(instr.op1_register())
-			} else {
-				st_index(instr.op0_register())
-			};
-			if self.fpu.check_non_empty(idx) {
-				Some(self.fpu.st(idx))
-			} else {
-				None
-			}
+			None
 		};
 
 		let a_ok = self.fpu.check_non_empty(0);
@@ -1266,7 +1253,7 @@ impl CpuState {
 	}
 
 	fn exec_fcomi(&mut self, i: u8, quiet: bool) {
-		self.eflags &= !(CF | PF | ZF);
+		self.eflags &= !ARITH_MASK;
 		self.fpu.sw_flags &= !SW_C1;
 		if !self.fpu.check_non_empty(0) || !self.fpu.check_non_empty(i) {
 			self.eflags |= CF | PF | ZF;
@@ -1280,6 +1267,9 @@ impl CpuState {
 			}
 			self.eflags |= CF | PF | ZF;
 			return;
+		}
+		if a.is_denormal() || b.is_denormal() {
+			self.fpu.sw_flags |= SW_DE;
 		}
 		match a.partial_cmp(&b) {
 			Some(core::cmp::Ordering::Greater) => {}
