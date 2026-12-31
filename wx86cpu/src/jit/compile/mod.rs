@@ -61,6 +61,10 @@ pub struct CompiledBlockBuf {
 	pub entry_eip: u32,
 	pub end_eip: u32,
 	pub code: Vec<u32>,
+	/// Word index where out-of-line cold exits and unaligned byte stubs start
+	/// (`<= code.len()`). `JitCache` splits `code[cold_offset..]` onto cold
+	/// pages when large enough for 32 KiB super-chunks.
+	pub cold_offset: usize,
 	pub faults: Vec<FaultEntry>,
 	pub chain_slots: Vec<ChainSlotDesc>,
 	pub dispatch: Option<DispatchFixup>,
@@ -274,7 +278,8 @@ pub(crate) fn compile_for<T: BlockTarget>(
 		dispatch: None,
 		lazy: LazyState::Unknown,
 		live_cr: 0,
-		esp_aligned: false,
+		aligned_gprs: 0,
+		cold_exits: Vec::new(),
 		unaligned: Vec::new(),
 	};
 
@@ -282,9 +287,8 @@ pub(crate) fn compile_for<T: BlockTarget>(
 		// Bail to Tier 0 if non-default MXCSR rounding, FTZ, or DAZ is active.
 		c.em.lwz(R_S0, R_CPU, OFF_MXCSR);
 		c.em.andi_dot(R_S0, R_S0, 0xE040);
-		let ok = c.em.beq_placeholder();
-		c.emit_exit(entry_eip, EXIT_INTERPRET, 0);
-		c.em.patch_here(ok);
+		let bail = c.em.bne_placeholder();
+		c.branch_to_cold_exit(bail, entry_eip, EXIT_INTERPRET);
 	}
 
 	if T::WOWPPC
@@ -770,13 +774,14 @@ fn flag_usage(instr: &Instruction) -> (u32, u32) {
 		Mnemonic::Inc | Mnemonic::Dec => (0, ARITH_MASK & !CF),
 		Mnemonic::Shl | Mnemonic::Sal | Mnemonic::Shr | Mnemonic::Sar => {
 			// Variable shift by CL may have count == 0 (leaves flags
-			// untouched).
+			// untouched); non-zero shifts overwrite all arithmetic flags
+			// (clearing undefined AF).
 			if instr.op1_kind() == OpKind::Register {
-				(ARITH_MASK, CF | OF | SF | ZF | PF)
+				(ARITH_MASK, ARITH_MASK)
 			} else if (instr.immediate8() & 0x1F) == 0 {
 				(0, 0)
 			} else {
-				(0, CF | OF | SF | ZF | PF)
+				(0, ARITH_MASK)
 			}
 		}
 		Mnemonic::Rol | Mnemonic::Ror => {
@@ -788,7 +793,7 @@ fn flag_usage(instr: &Instruction) -> (u32, u32) {
 				(0, CF | OF)
 			}
 		}
-		Mnemonic::Imul | Mnemonic::Mul => (0, CF | OF),
+		Mnemonic::Imul | Mnemonic::Mul => (0, ARITH_MASK),
 		Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc => (0, CF),
 		Mnemonic::Bsf | Mnemonic::Bsr | Mnemonic::Cmpxchg8b => (0, ZF),
 		Mnemonic::Clc | Mnemonic::Stc => (0, CF),
@@ -992,6 +997,12 @@ fn cmovcc_code(m: Mnemonic) -> Option<u8> {
 	})
 }
 
+struct ColdExit {
+	branch: BranchFixup,
+	ip: u32,
+	reason: u32,
+}
+
 struct BlockCompiler<'a, T> {
 	em: PpcEmitter,
 	target: &'a mut T,
@@ -1001,17 +1012,86 @@ struct BlockCompiler<'a, T> {
 	dispatch: Option<DispatchFixup>,
 	lazy: LazyState,
 	live_cr: u8,
-	esp_aligned: bool,
+	/// Bitmask of 32-bit x86 GPRs (`1 << REG_*`) proven 4-byte aligned on all
+	/// paths reaching the current instruction.
+	aligned_gprs: u8,
+	cold_exits: Vec<ColdExit>,
 	unaligned: Vec<memory::Unaligned>,
 }
 
+fn imm32_operand(instr: &Instruction, idx: u32) -> Option<u32> {
+	match instr.op_kind(idx) {
+		OpKind::Immediate8to32 => Some(instr.immediate8to32() as u32),
+		OpKind::Immediate32 => Some(instr.immediate32()),
+		_ => None,
+	}
+}
+
+fn uses_aligned_esp_slot(instr: &Instruction) -> bool {
+	if matches!(
+		instr.mnemonic(),
+		Mnemonic::Lea | Mnemonic::Pushad | Mnemonic::Popad
+	) || instr.has_rep_prefix()
+		|| instr.has_repne_prefix()
+		|| single_movs(instr).is_some()
+	{
+		return false;
+	}
+	(0..instr.op_count()).any(|idx| instr.op_kind(idx) == OpKind::Memory)
+		&& instr.memory_base() == Register::ESP
+		&& instr.memory_index() == Register::None
+		&& instr.memory_segment() != Register::FS
+		&& instr.memory_displ_size() != 2
+		&& mem_width(instr.memory_size()) == Width::B32
+		&& i16::try_from(instr.memory_displacement32() as i32).is_ok_and(|disp| (disp & 3) == 0)
+}
+
 impl<T: BlockTarget> BlockCompiler<'_, T> {
+	#[inline]
+	fn is_gpr_aligned(&self, idx: usize) -> bool {
+		(self.aligned_gprs & (1 << idx)) != 0
+	}
+
+	#[inline]
+	fn set_gpr_aligned(&mut self, idx: usize, aligned: bool) {
+		if aligned {
+			self.aligned_gprs |= 1 << idx;
+		} else {
+			self.aligned_gprs &= !(1 << idx);
+		}
+	}
+
+	fn branch_to_cold_exit(&mut self, branch: BranchFixup, ip: u32, reason: u32) {
+		self.cold_exits.push(ColdExit { branch, ip, reason });
+	}
+
+	fn emit_cold_exits(&mut self) {
+		let exits = core::mem::take(&mut self.cold_exits);
+		let mut emitted: Vec<(u32, u32, usize)> = Vec::new();
+		for exit in exits {
+			if let Some(&(_, _, target)) = emitted
+				.iter()
+				.find(|&&(ip, reason, _)| ip == exit.ip && reason == exit.reason)
+			{
+				self.em.patch_to(exit.branch, target);
+			} else {
+				let target = self.em.len();
+				self.em.patch_here(exit.branch);
+				self.emit_exit(exit.ip, exit.reason, 0);
+				emitted.push((exit.ip, exit.reason, target));
+			}
+		}
+	}
+
 	fn finish(mut self, entry_eip: u32, end_eip: u32) -> CompileOutcome {
+		let cold_offset = self.em.len();
+		self.emit_cold_exits();
 		self.emit_unaligned_paths();
 		CompileOutcome::Block(CompiledBlockBuf {
 			entry_eip,
 			end_eip,
 			code: self.em.code,
+			cold_offset,
 			faults: self.faults,
 			chain_slots: self.chain_slots,
 			dispatch: self.dispatch,
@@ -1455,13 +1535,15 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		if need_flags != 0 && matches!(m, Mnemonic::Inc | Mnemonic::Dec) {
 			self.ensure_carry();
 		}
+		let aligned = self.is_linear_addr_aligned(instr, Width::B32);
 		self.emit_linear_addr(instr, R_S7, R_S6);
-		// Hardware `lwarx`/`stwcx.` requires 4-byte alignment; fall back to
-		// Tier 0 if an unaligned atomic ever occurs.
-		self.em.andi_dot(R_S3, R_S7, 3);
-		let aligned = self.em.beq_placeholder();
-		self.emit_exit(ip, EXIT_INTERPRET, 0);
-		self.em.patch_here(aligned);
+		if !aligned {
+			// Hardware `lwarx`/`stwcx.` requires 4-byte alignment; fall back to
+			// Tier 0 if an unaligned atomic ever occurs.
+			self.em.andi_dot(R_S3, R_S7, 3);
+			let unaligned = self.em.bne_placeholder();
+			self.branch_to_cold_exit(unaligned, ip, EXIT_INTERPRET);
+		}
 
 		let xchg_reg = if m == Mnemonic::Xchg {
 			if instr.op0_kind() == OpKind::Register {
@@ -1611,9 +1693,8 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			self.em.andi_dot(R_S1, if source { R_S1 } else { R_EDI }, 3);
 			self.em.or_dot(R_S0, R_S0, R_S1);
 		}
-		let forward = self.em.beq_placeholder();
-		self.emit_exit(ip, EXIT_INTERPRET, 0);
-		self.em.patch_here(forward);
+		let bail = self.em.bne_placeholder();
+		self.branch_to_cold_exit(bail, ip, EXIT_INTERPRET);
 
 		// strlen starts with ECX = -1. Bound work without rejecting large
 		// counts or reading past the terminator.
@@ -1688,24 +1769,20 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		} else {
 			self.em.cmpwi(R_EDX, 0);
 		}
+		let ip = instr.ip32();
 		let wide = self.em.bne_placeholder();
-		let overflow = if signed {
+		self.branch_to_cold_exit(wide, ip, EXIT_INTERPRET);
+		if signed {
 			// Both terms are zero only for i32::MIN / -1.
 			self.em.xoris(R_S0, R_EAX, 0x8000);
 			self.em.addi(R_S1, divisor, 1);
 			self.em.or_dot(R_S0, R_S0, R_S1);
-			Some(self.em.beq_placeholder())
-		} else {
-			None
-		};
-		self.em.cmpwi(divisor, 0);
-		let valid = self.em.bne_placeholder();
-		self.em.patch_here(wide);
-		if let Some(overflow) = overflow {
-			self.em.patch_here(overflow);
+			let overflow = self.em.beq_placeholder();
+			self.branch_to_cold_exit(overflow, ip, EXIT_INTERPRET);
 		}
-		self.emit_exit(instr.ip32(), EXIT_INTERPRET, 0);
-		self.em.patch_here(valid);
+		self.em.cmpwi(divisor, 0);
+		let div_zero = self.em.beq_placeholder();
+		self.branch_to_cold_exit(div_zero, ip, EXIT_INTERPRET);
 
 		// The divisor may alias either output. Keep EAX intact through
 		// remainder calculation and leave the guest's lazy flags untouched.
@@ -1723,9 +1800,8 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 	/// A misaligned stack restarts the whole instruction in the interpreter.
 	fn guard_stack_alignment(&mut self, ip: u32, base: u8) {
 		self.em.andi_dot(R_S8, base, 3);
-		let aligned = self.em.beq_placeholder();
-		self.emit_exit(ip, EXIT_INTERPRET, 0);
-		self.em.patch_here(aligned);
+		let unaligned = self.em.bne_placeholder();
+		self.branch_to_cold_exit(unaligned, ip, EXIT_INTERPRET);
 	}
 
 	fn emit_push32(&mut self, ip: u32, src: u8) {
@@ -1735,66 +1811,274 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		self.em.addi(R_ESP, R_ESP, -4);
 	}
 
-	/// Fold aligned stack arguments and relocated globals into PPC D-form
-	/// loads and stores. A faulting load leaves its destination untouched.
-	fn try_direct_transfer(&mut self, instr: &Instruction) -> bool {
-		let ip = instr.ip32();
-		let disp = instr.memory_displacement32();
-		if instr.memory_index() != Register::None
-			|| instr.memory_segment() == Register::FS
-			|| !matches!(instr.memory_size(), MemorySize::UInt32 | MemorySize::Int32)
-			|| disp & 3 != 0
-		{
-			return false;
+	fn update_aligned_gprs(&mut self, instr: &Instruction) {
+		let m = instr.mnemonic();
+		if instr.has_rep_prefix() || instr.has_repne_prefix() {
+			self.set_gpr_aligned(REG_ECX, false);
+			self.set_gpr_aligned(REG_EDI, false);
+			if matches!(m, Mnemonic::Movsb | Mnemonic::Movsd | Mnemonic::Cmpsb) {
+				self.set_gpr_aligned(REG_ESI, false);
+			}
+			return;
 		}
-
-		let base = match (
-			instr.memory_base(),
-			self.target.relocated(ip, OpKind::Memory),
-		) {
-			(Register::ESP, false) if i16::try_from(disp as i32).is_ok() => {
-				// Share the guard when copying arguments onto the outgoing
-				// stack.
-				if !self.esp_aligned {
-					self.guard_stack_alignment(ip, R_ESP);
-					self.esp_aligned = true;
+		if let Some(width) = single_movs(instr) {
+			if width != Width::B32 {
+				self.set_gpr_aligned(REG_ESI, false);
+				self.set_gpr_aligned(REG_EDI, false);
+			}
+			return;
+		}
+		match m {
+			Mnemonic::Nop
+			| Mnemonic::Pause
+			| Mnemonic::Cmp
+			| Mnemonic::Test
+			| Mnemonic::Clc
+			| Mnemonic::Stc
+			| Mnemonic::Cmc
+			| Mnemonic::Cld
+			| Mnemonic::Std
+			| Mnemonic::Sahf
+			| Mnemonic::Bt
+			| Mnemonic::Push
+			| Mnemonic::Pushfd
+			| Mnemonic::Pushad
+			| Mnemonic::Movss
+			| Mnemonic::Movsd
+			| Mnemonic::Addss
+			| Mnemonic::Subss
+			| Mnemonic::Mulss
+			| Mnemonic::Divss
+			| Mnemonic::Addsd
+			| Mnemonic::Subsd
+			| Mnemonic::Mulsd
+			| Mnemonic::Divsd
+			| Mnemonic::Ucomiss
+			| Mnemonic::Comiss
+			| Mnemonic::Ucomisd
+			| Mnemonic::Comisd
+			| Mnemonic::Cvtss2sd
+			| Mnemonic::Cvtsd2ss
+			| Mnemonic::Cvtsi2ss
+			| Mnemonic::Cvtsi2sd
+			| Mnemonic::Movaps
+			| Mnemonic::Movups
+			| Mnemonic::Movapd
+			| Mnemonic::Movupd
+			| Mnemonic::Movdqa
+			| Mnemonic::Movdqu
+			| Mnemonic::Movq
+			| Mnemonic::Xorps
+			| Mnemonic::Xorpd
+			| Mnemonic::Pxor
+			| Mnemonic::Andps
+			| Mnemonic::Andpd
+			| Mnemonic::Pand
+			| Mnemonic::Orps
+			| Mnemonic::Orpd
+			| Mnemonic::Por => {}
+			Mnemonic::Fnstsw => {
+				if instr.op0_kind() == OpKind::Register {
+					self.set_gpr_aligned(REG_EAX, false);
 				}
-				R_ESP
 			}
-			(Register::None, true) if instr.mnemonic() == Mnemonic::Mov => {
-				// The loader changes only the high half. Account for the signed
-				// displacement in lwz/stw even when the low half is >= 0x8000.
-				self.target.rebase(self.em.len());
-				self.em.lis(R_S4, (disp.wrapping_add(0x8000) >> 16) as i16);
-				R_S4
+			_ if block::supported(m) => {}
+			Mnemonic::Pop => {
+				if let Some(dst) = reg_base_idx(instr.op0_register()) {
+					self.set_gpr_aligned(dst, false);
+				}
 			}
-			_ => return false,
-		};
-		if instr.mnemonic() == Mnemonic::Push {
-			self.record_fault(ip);
-			self.em.lwz(R_S0, R_ESP, disp as i16);
-			self.emit_push32(ip, R_S0);
-		} else if instr.op0_kind() == OpKind::Memory {
-			let src = if instr.op1_kind() == OpKind::Register {
-				x86_gpr(reg_base_idx(instr.op1_register()).expect("MOV r/m32, r32"))
-			} else {
-				self.emit_read_op(instr, 1, R_S0, R_S4);
-				R_S0
-			};
-			self.record_fault(ip);
-			self.em.stw(src, base, disp as i16);
-		} else {
-			let dst = x86_gpr(reg_base_idx(instr.op0_register()).expect("MOV r32, r/m32"));
-			self.record_fault(ip);
-			self.em.lwz(dst, base, disp as i16);
-			self.esp_aligned &= dst != R_ESP;
+			Mnemonic::Popad => {
+				self.aligned_gprs &= 1 << REG_ESP;
+			}
+			Mnemonic::Leave => {
+				self.set_gpr_aligned(REG_ESP, true);
+				self.set_gpr_aligned(REG_EBP, false);
+			}
+			Mnemonic::Cbw | Mnemonic::Cwde | Mnemonic::Lahf | Mnemonic::Cmpxchg => {
+				self.set_gpr_aligned(REG_EAX, false);
+			}
+			Mnemonic::Cwd | Mnemonic::Cdq => {
+				self.set_gpr_aligned(REG_EDX, false);
+			}
+			Mnemonic::Mul | Mnemonic::Div | Mnemonic::Idiv | Mnemonic::Cmpxchg8b => {
+				self.set_gpr_aligned(REG_EAX, false);
+				self.set_gpr_aligned(REG_EDX, false);
+			}
+			Mnemonic::Imul if instr.op_count() == 1 => {
+				self.set_gpr_aligned(REG_EAX, false);
+				self.set_gpr_aligned(REG_EDX, false);
+			}
+			Mnemonic::Xadd => {
+				if let Some(idx) = reg_base_idx(instr.op1_register()) {
+					self.set_gpr_aligned(idx, false);
+				}
+			}
+			Mnemonic::Xchg => {
+				if instr.op0_kind() == OpKind::Register && instr.op1_kind() == OpKind::Register {
+					if let (Some(a), Some(b)) = (
+						reg_base_idx(instr.op0_register()),
+						reg_base_idx(instr.op1_register()),
+					) {
+						if reg_width(instr.op0_register()) == Width::B32 {
+							let al_a = self.is_gpr_aligned(a);
+							let al_b = self.is_gpr_aligned(b);
+							self.set_gpr_aligned(a, al_b);
+							self.set_gpr_aligned(b, al_a);
+						} else {
+							self.set_gpr_aligned(a, false);
+							self.set_gpr_aligned(b, false);
+						}
+					}
+				} else {
+					for idx in 0..2 {
+						if instr.op_kind(idx) == OpKind::Register
+							&& let Some(reg) = reg_base_idx(instr.op_register(idx))
+						{
+							self.set_gpr_aligned(reg, false);
+						}
+					}
+				}
+			}
+			Mnemonic::Mov => {
+				if instr.op0_kind() == OpKind::Register
+					&& let Some(dst) = reg_base_idx(instr.op0_register())
+				{
+					let aligned = reg_width(instr.op0_register()) == Width::B32
+						&& match instr.op1_kind() {
+							OpKind::Register => reg_base_idx(instr.op1_register())
+								.is_some_and(|src| self.is_gpr_aligned(src)),
+							OpKind::Immediate8to32 | OpKind::Immediate32 => {
+								imm32_operand(instr, 1).is_some_and(|imm| (imm & 3) == 0)
+							}
+							_ => false,
+						};
+					self.set_gpr_aligned(dst, aligned);
+				}
+			}
+			Mnemonic::Lea => {
+				if instr.op0_kind() == OpKind::Register
+					&& let Some(dst) = reg_base_idx(instr.op0_register())
+				{
+					let aligned = reg_width(instr.op0_register()) == Width::B32
+						&& self.is_linear_addr_aligned(instr, Width::B32);
+					self.set_gpr_aligned(dst, aligned);
+				}
+			}
+			Mnemonic::Add | Mnemonic::Sub => {
+				if instr.op0_kind() == OpKind::Register
+					&& let Some(dst) = reg_base_idx(instr.op0_register())
+				{
+					let aligned = reg_width(instr.op0_register()) == Width::B32
+						&& ((m == Mnemonic::Sub
+							&& instr.op1_kind() == OpKind::Register
+							&& instr.op0_register() == instr.op1_register())
+							|| (self.is_gpr_aligned(dst)
+								&& ((instr.op1_kind() == OpKind::Register
+									&& reg_base_idx(instr.op1_register())
+										.is_some_and(|src| self.is_gpr_aligned(src)))
+									|| imm32_operand(instr, 1).is_some_and(|imm| (imm & 3) == 0))));
+					self.set_gpr_aligned(dst, aligned);
+				}
+			}
+			Mnemonic::And => {
+				if instr.op0_kind() == OpKind::Register
+					&& let Some(dst) = reg_base_idx(instr.op0_register())
+				{
+					let aligned = reg_width(instr.op0_register()) == Width::B32
+						&& (self.is_gpr_aligned(dst)
+							|| (instr.op1_kind() == OpKind::Register
+								&& reg_base_idx(instr.op1_register())
+									.is_some_and(|src| self.is_gpr_aligned(src)))
+							|| imm32_operand(instr, 1).is_some_and(|imm| (imm & 3) == 0));
+					self.set_gpr_aligned(dst, aligned);
+				}
+			}
+			Mnemonic::Xor => {
+				if instr.op0_kind() == OpKind::Register
+					&& let Some(dst) = reg_base_idx(instr.op0_register())
+				{
+					let aligned = reg_width(instr.op0_register()) == Width::B32
+						&& instr.op1_kind() == OpKind::Register
+						&& instr.op0_register() == instr.op1_register();
+					self.set_gpr_aligned(dst, aligned);
+				}
+			}
+			Mnemonic::Shl | Mnemonic::Sal => {
+				if instr.op0_kind() == OpKind::Register
+					&& let Some(dst) = reg_base_idx(instr.op0_register())
+				{
+					if reg_width(instr.op0_register()) == Width::B32
+						&& instr.op1_kind() != OpKind::Register
+					{
+						if (instr.immediate8() & 0x1F) >= 2 {
+							self.set_gpr_aligned(dst, true);
+						}
+					} else {
+						self.set_gpr_aligned(dst, false);
+					}
+				}
+			}
+			Mnemonic::Movzx
+			| Mnemonic::Movsx
+			| Mnemonic::Bswap
+			| Mnemonic::Adc
+			| Mnemonic::Sbb
+			| Mnemonic::Or
+			| Mnemonic::Inc
+			| Mnemonic::Dec
+			| Mnemonic::Neg
+			| Mnemonic::Not
+			| Mnemonic::Shr
+			| Mnemonic::Sar
+			| Mnemonic::Rol
+			| Mnemonic::Ror
+			| Mnemonic::Imul
+			| Mnemonic::Bts
+			| Mnemonic::Btr
+			| Mnemonic::Btc
+			| Mnemonic::Bsf
+			| Mnemonic::Bsr
+			| Mnemonic::Cvttss2si
+			| Mnemonic::Cvttsd2si
+			| Mnemonic::Movd => {
+				if instr.op0_kind() == OpKind::Register
+					&& let Some(dst) = reg_base_idx(instr.op0_register())
+				{
+					self.set_gpr_aligned(dst, false);
+				}
+			}
+			_ if setcc_code(m).is_some() => {
+				if instr.op0_kind() == OpKind::Register
+					&& let Some(dst) = reg_base_idx(instr.op0_register())
+				{
+					self.set_gpr_aligned(dst, false);
+				}
+			}
+			_ if cmovcc_code(m).is_some() => {
+				if let Some(dst) = reg_base_idx(instr.op0_register()) {
+					let aligned = self.is_gpr_aligned(dst)
+						&& instr.op1_kind() == OpKind::Register
+						&& reg_base_idx(instr.op1_register())
+							.is_some_and(|src| self.is_gpr_aligned(src));
+					self.set_gpr_aligned(dst, aligned);
+				}
+			}
+			_ => self.aligned_gprs = 0,
 		}
-		true
 	}
 
 	/// Emits PPC instructions for a single supported x86 instruction.
 	/// Returns `true` if the instruction terminated the basic block.
 	fn emit_insn(&mut self, instr: &Instruction, need_flags: u32) -> bool {
+		let terminated = self.emit_insn_body(instr, need_flags);
+		if !terminated {
+			self.update_aligned_gprs(instr);
+		}
+		terminated
+	}
+
+	fn emit_insn_body(&mut self, instr: &Instruction, need_flags: u32) -> bool {
 		let m = instr.mnemonic();
 		let ip = instr.ip32();
 		let next_eip = instr.next_ip32();
@@ -1804,14 +2088,8 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			return false;
 		}
 
-		if T::OFFLINE
-			&& matches!(m, Mnemonic::Mov | Mnemonic::Push)
-			&& self.try_direct_transfer(instr)
-		{
-			return false;
-		}
-
-		// POP ESP replaces the pointer. LEAVE derives its new ESP from EBP.
+		// Guard ESP/EBP once per block before stack ops or aligned `[esp+4*k]`
+		// accesses so subsequent stack and frame slots skip unaligned stubs.
 		match m {
 			Mnemonic::Push
 			| Mnemonic::Pop
@@ -1819,21 +2097,25 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			| Mnemonic::Popfd
 			| Mnemonic::Call
 			| Mnemonic::Ret => {
-				if !self.esp_aligned {
+				if !self.is_gpr_aligned(REG_ESP) {
 					self.guard_stack_alignment(ip, R_ESP);
+					self.set_gpr_aligned(REG_ESP, true);
 				}
-				self.esp_aligned = m != Mnemonic::Pop || instr.op0_register() != Register::ESP;
 			}
 			Mnemonic::Leave => {
-				self.guard_stack_alignment(ip, R_EBP);
-				self.esp_aligned = true;
-			}
-			Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsx | Mnemonic::Lea if T::OFFLINE => {
-				if matches!(instr.op0_register(), Register::ESP | Register::SP) {
-					self.esp_aligned = false;
+				if !self.is_gpr_aligned(REG_EBP) {
+					self.guard_stack_alignment(ip, R_EBP);
+					self.set_gpr_aligned(REG_EBP, true);
 				}
 			}
-			_ => self.esp_aligned = false,
+			_ if uses_aligned_esp_slot(instr)
+				&& !self.target.relocated(ip, OpKind::Memory)
+				&& !self.is_gpr_aligned(REG_ESP) =>
+			{
+				self.guard_stack_alignment(ip, R_ESP);
+				self.set_gpr_aligned(REG_ESP, true);
+			}
+			_ => {}
 		}
 
 		if instr.has_rep_prefix() || instr.has_repne_prefix() {
@@ -1844,8 +2126,10 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		if let Some(width) = single_movs(instr) {
 			// XP's CRT interleaves single MOVSDs and pushes. Neither
 			// pointer advances until both memory accesses have succeeded.
-			self.emit_load_mem(ip, R_ESI, width, R_S0);
-			self.emit_store_mem(ip, R_EDI, width, R_S0);
+			let src_aligned = self.is_gpr_aligned(REG_ESI);
+			let dst_aligned = self.is_gpr_aligned(REG_EDI);
+			self.emit_load_mem(ip, R_ESI, width, R_S0, src_aligned);
+			self.emit_store_mem(ip, R_EDI, width, R_S0, dst_aligned);
 			// delta = size - (DF ? 2 * size : 0)
 			let bit = (width.bytes() * 2).trailing_zeros() as u8;
 			let shift = 32 - DF.trailing_zeros() as u8 + bit;
@@ -1883,6 +2167,15 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 				// intact until the entire operand has been fetched.
 				let dst = x86_gpr(reg_base_idx(instr.op0_register()).expect("MOV to GPR"));
 				self.load_operand(instr, dst, R_S4, R_S0);
+				false
+			}
+			Mnemonic::Mov
+				if instr.op0_kind() == OpKind::Memory
+					&& instr.op1_kind() == OpKind::Register
+					&& !is_high_byte(instr.op1_register()) =>
+			{
+				let src = x86_gpr(reg_base_idx(instr.op1_register()).expect("MOV from GPR"));
+				self.store_operand(instr, src, R_S4, R_S5);
 				false
 			}
 			Mnemonic::Mov | Mnemonic::Movzx => {
@@ -1953,13 +2246,14 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 				}
 				let is_sub = matches!(m, Mnemonic::Sub | Mnemonic::Sbb);
 				let w = op_width(instr, 0);
-				let is_mem = instr.op0_kind() == OpKind::Memory;
-				if is_mem {
-					self.emit_linear_addr(instr, R_S7, R_S6);
-					self.emit_load_mem(ip, R_S7, w, R_S0);
+				let mem_loc = if instr.op0_kind() == OpKind::Memory {
+					let (base, disp, aligned) = self.memory_address(instr, R_S7, R_S6);
+					self.load_at(ip, base, disp, w, R_S0, aligned);
+					Some((base, disp, aligned))
 				} else {
 					self.emit_read_reg(instr.op0_register(), R_S0);
-				}
+					None
+				};
 				self.emit_read_op(instr, 1, R_S1, R_S5);
 				self.emit_mask_width(R_S0, R_S0, w);
 				self.emit_mask_width(R_S1, R_S1, w);
@@ -1979,8 +2273,8 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 				}
 				self.emit_mask_width(R_S2, R_S2, w);
 
-				if is_mem {
-					self.emit_store_mem(ip, R_S7, w, R_S2);
+				if let Some((base, disp, aligned)) = mem_loc {
+					self.store_at(ip, base, disp, w, R_S2, aligned);
 				} else {
 					self.emit_write_reg(instr.op0_register(), R_S2);
 				}
@@ -2033,18 +2327,19 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 				if need_flags != 0 {
 					self.ensure_carry();
 				}
-				let is_mem = instr.op0_kind() == OpKind::Memory;
-				if is_mem {
-					self.emit_linear_addr(instr, R_S7, R_S6);
-					self.emit_load_mem(ip, R_S7, w, R_S0);
+				let mem_loc = if instr.op0_kind() == OpKind::Memory {
+					let (base, disp, aligned) = self.memory_address(instr, R_S7, R_S6);
+					self.load_at(ip, base, disp, w, R_S0, aligned);
+					Some((base, disp, aligned))
 				} else {
 					self.emit_read_reg(instr.op0_register(), R_S0);
-				}
+					None
+				};
 				self.emit_mask_width(R_S0, R_S0, w);
 				self.em.addi(R_S2, R_S0, if is_dec { -1 } else { 1 });
 				self.emit_mask_width(R_S2, R_S2, w);
-				if is_mem {
-					self.emit_store_mem(ip, R_S7, w, R_S2);
+				if let Some((base, disp, aligned)) = mem_loc {
+					self.store_at(ip, base, disp, w, R_S2, aligned);
 				} else {
 					self.emit_write_reg(instr.op0_register(), R_S2);
 				}
@@ -2064,18 +2359,19 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			}
 			Mnemonic::Neg => {
 				let w = op_width(instr, 0);
-				let is_mem = instr.op0_kind() == OpKind::Memory;
-				if is_mem {
-					self.emit_linear_addr(instr, R_S7, R_S6);
-					self.emit_load_mem(ip, R_S7, w, R_S1);
+				let mem_loc = if instr.op0_kind() == OpKind::Memory {
+					let (base, disp, aligned) = self.memory_address(instr, R_S7, R_S6);
+					self.load_at(ip, base, disp, w, R_S1, aligned);
+					Some((base, disp, aligned))
 				} else {
 					self.emit_read_reg(instr.op0_register(), R_S1);
-				}
+					None
+				};
 				self.emit_mask_width(R_S1, R_S1, w);
 				self.em.neg(R_S2, R_S1);
 				self.emit_mask_width(R_S2, R_S2, w);
-				if is_mem {
-					self.emit_store_mem(ip, R_S7, w, R_S2);
+				if let Some((base, disp, aligned)) = mem_loc {
+					self.store_at(ip, base, disp, w, R_S2, aligned);
 				} else {
 					self.emit_write_reg(instr.op0_register(), R_S2);
 				}
@@ -2092,17 +2388,18 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			}
 			Mnemonic::Not => {
 				let w = op_width(instr, 0);
-				let is_mem = instr.op0_kind() == OpKind::Memory;
-				if is_mem {
-					self.emit_linear_addr(instr, R_S7, R_S6);
-					self.emit_load_mem(ip, R_S7, w, R_S0);
+				let mem_loc = if instr.op0_kind() == OpKind::Memory {
+					let (base, disp, aligned) = self.memory_address(instr, R_S7, R_S6);
+					self.load_at(ip, base, disp, w, R_S0, aligned);
+					Some((base, disp, aligned))
 				} else {
 					self.emit_read_reg(instr.op0_register(), R_S0);
-				}
+					None
+				};
 				self.em.not(R_S2, R_S0);
 				self.emit_mask_width(R_S2, R_S2, w);
-				if is_mem {
-					self.emit_store_mem(ip, R_S7, w, R_S2);
+				if let Some((base, disp, aligned)) = mem_loc {
+					self.store_at(ip, base, disp, w, R_S2, aligned);
 				} else {
 					self.emit_write_reg(instr.op0_register(), R_S2);
 				}
@@ -2110,13 +2407,14 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			}
 			Mnemonic::And | Mnemonic::Or | Mnemonic::Xor => {
 				let w = op_width(instr, 0);
-				let is_mem = instr.op0_kind() == OpKind::Memory;
-				if is_mem {
-					self.emit_linear_addr(instr, R_S7, R_S6);
-					self.emit_load_mem(ip, R_S7, w, R_S0);
+				let mem_loc = if instr.op0_kind() == OpKind::Memory {
+					let (base, disp, aligned) = self.memory_address(instr, R_S7, R_S6);
+					self.load_at(ip, base, disp, w, R_S0, aligned);
+					Some((base, disp, aligned))
 				} else {
 					self.emit_read_reg(instr.op0_register(), R_S0);
-				}
+					None
+				};
 				self.emit_read_op(instr, 1, R_S1, R_S5);
 				match m {
 					Mnemonic::And => self.em.and(R_S2, R_S0, R_S1),
@@ -2125,8 +2423,8 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 					_ => unreachable!(),
 				}
 				self.emit_mask_width(R_S2, R_S2, w);
-				if is_mem {
-					self.emit_store_mem(ip, R_S7, w, R_S2);
+				if let Some((base, disp, aligned)) = mem_loc {
+					self.store_at(ip, base, disp, w, R_S2, aligned);
 				} else {
 					self.emit_write_reg(instr.op0_register(), R_S2);
 				}
@@ -2173,18 +2471,14 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 				if !is_var && imm_cnt == 0 {
 					return false;
 				}
-				if need_flags != 0 {
-					// Shifts preserve AF (and preserve everything when CL & 31
-					// == 0).
-					self.materialize_flags_if_needed();
-				}
-				let is_mem = instr.op0_kind() == OpKind::Memory;
-				if is_mem {
-					self.emit_linear_addr(instr, R_S7, R_S6);
-					self.emit_load_mem(ip, R_S7, w, R_S0);
+				let mem_loc = if instr.op0_kind() == OpKind::Memory {
+					let (base, disp, aligned) = self.memory_address(instr, R_S7, R_S6);
+					self.load_at(ip, base, disp, w, R_S0, aligned);
+					Some((base, disp, aligned))
 				} else {
 					self.emit_read_reg(instr.op0_register(), R_S0);
-				}
+					None
+				};
 				self.emit_mask_width(R_S0, R_S0, w);
 
 				let skip_zero = if is_var {
@@ -2211,8 +2505,8 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 					_ => unreachable!(),
 				}
 
-				if is_mem {
-					self.emit_store_mem(ip, R_S7, w, R_S2);
+				if let Some((base, disp, aligned)) = mem_loc {
+					self.store_at(ip, base, disp, w, R_S2, aligned);
 				} else {
 					self.emit_write_reg(instr.op0_register(), R_S2);
 				}
@@ -2233,8 +2527,8 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 				}
 				if let Some(fixup) = skip_zero {
 					self.em.patch_here(fixup);
-					// When count == 0 at runtime, R_LAZY_OP stays LAZY_NONE
-					// while non-zero sets Dirty, so post-join state is Unknown.
+					// Count == 0 leaves the incoming lazy tuple intact while
+					// non-zero replaces it, so the post-join state is Unknown.
 					if need_flags != 0 {
 						self.lazy = LazyState::Unknown;
 					}
@@ -2250,13 +2544,14 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 				if need_flags != 0 {
 					self.materialize_flags_if_needed();
 				}
-				let is_mem = instr.op0_kind() == OpKind::Memory;
-				if is_mem {
-					self.emit_linear_addr(instr, R_S7, R_S6);
-					self.emit_load_mem(ip, R_S7, Width::B32, R_S0);
+				let mem_loc = if instr.op0_kind() == OpKind::Memory {
+					let (base, disp, aligned) = self.memory_address(instr, R_S7, R_S6);
+					self.load_at(ip, base, disp, Width::B32, R_S0, aligned);
+					Some((base, disp, aligned))
 				} else {
 					self.emit_read_reg(instr.op0_register(), R_S0);
-				}
+					None
+				};
 				let skip_zero = if is_var {
 					self.em.andi_dot(R_S1, R_ECX, 0x1F);
 					Some(self.em.beq_placeholder())
@@ -2270,8 +2565,8 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 					self.em.subfic(R_S3, R_S1, 32);
 					self.em.rlwnm(R_S2, R_S0, R_S3, 0, 31);
 				}
-				if is_mem {
-					self.emit_store_mem(ip, R_S7, Width::B32, R_S2);
+				if let Some((base, disp, aligned)) = mem_loc {
+					self.store_at(ip, base, disp, Width::B32, R_S2, aligned);
 				} else {
 					self.emit_write_reg(instr.op0_register(), R_S2);
 				}
@@ -2305,40 +2600,44 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 				false
 			}
 			Mnemonic::Mul => {
-				if need_flags != 0 {
-					self.materialize_flags_if_needed();
-				}
 				self.emit_read_op(instr, 0, R_S0, R_S4);
 				self.em.mulhwu(R_S1, R_EAX, R_S0);
 				self.em.mullw(R_EAX, R_EAX, R_S0);
 				self.em.mr(R_EDX, R_S1);
 				if need_flags != 0 {
-					self.em.li32(R_S2, !(CF | OF));
+					self.em.li32(R_S2, !ARITH_MASK);
 					self.em.and(R_EFLAGS, R_EFLAGS, R_S2);
 					self.em.cmpwi(R_EDX, 0);
 					let no_ovf = self.em.beq_placeholder();
 					self.em.ori(R_EFLAGS, R_EFLAGS, (CF | OF) as u16);
 					self.em.patch_here(no_ovf);
+					if self.lazy != LazyState::Clean {
+						self.em.li(R_LAZY_OP, LAZY_NONE as i16);
+					}
+					self.lazy = LazyState::Clean;
+					self.live_cr = 0;
 				}
 				false
 			}
 			Mnemonic::Imul => {
-				if need_flags != 0 {
-					self.materialize_flags_if_needed();
-				}
 				if instr.op_count() == 1 {
 					self.emit_read_op(instr, 0, R_S0, R_S4);
 					self.em.mulhw(R_S1, R_EAX, R_S0);
 					self.em.mullw(R_EAX, R_EAX, R_S0);
 					self.em.mr(R_EDX, R_S1);
 					if need_flags != 0 {
-						self.em.li32(R_S2, !(CF | OF));
+						self.em.li32(R_S2, !ARITH_MASK);
 						self.em.and(R_EFLAGS, R_EFLAGS, R_S2);
 						self.em.srawi(R_S3, R_EAX, 31);
 						self.em.cmpw(R_EDX, R_S3);
 						let no_ovf = self.em.beq_placeholder();
 						self.em.ori(R_EFLAGS, R_EFLAGS, (CF | OF) as u16);
 						self.em.patch_here(no_ovf);
+						if self.lazy != LazyState::Clean {
+							self.em.li(R_LAZY_OP, LAZY_NONE as i16);
+						}
+						self.lazy = LazyState::Clean;
+						self.live_cr = 0;
 					}
 				} else {
 					let (a_idx, b_idx) = if instr.op_count() == 2 {
@@ -2354,13 +2653,18 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 					}
 					self.emit_write_op(instr, 0, R_S2, R_S4, R_S5);
 					if need_flags != 0 {
-						self.em.li32(R_S4, !(CF | OF));
+						self.em.li32(R_S4, !ARITH_MASK);
 						self.em.and(R_EFLAGS, R_EFLAGS, R_S4);
 						self.em.srawi(R_S5, R_S2, 31);
 						self.em.cmpw(R_S3, R_S5);
 						let no_ovf = self.em.beq_placeholder();
 						self.em.ori(R_EFLAGS, R_EFLAGS, (CF | OF) as u16);
 						self.em.patch_here(no_ovf);
+						if self.lazy != LazyState::Clean {
+							self.em.li(R_LAZY_OP, LAZY_NONE as i16);
+						}
+						self.lazy = LazyState::Clean;
+						self.live_cr = 0;
 					}
 				}
 				false
@@ -2372,6 +2676,7 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 					self.materialize_flags_if_needed();
 				}
 				if instr.op0_kind() == OpKind::Memory {
+					let aligned = self.is_linear_addr_aligned(instr, Width::B32);
 					self.emit_linear_addr(instr, R_S7, R_S6);
 					self.emit_read_op(instr, 1, R_S0, R_S4);
 					if instr.op1_kind() == OpKind::Register {
@@ -2381,7 +2686,7 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 						self.em.add(R_S7, R_S7, R_S3);
 					}
 					self.em.andi_dot(R_S0, R_S0, 31);
-					self.emit_load_mem(ip, R_S7, Width::B32, R_S1);
+					self.emit_load_mem(ip, R_S7, Width::B32, R_S1, aligned);
 					if need_flags != 0 {
 						// Do not expose the new CF until a possible store
 						// succeeds.
@@ -2396,7 +2701,7 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 							Mnemonic::Btc => self.em.xor(R_S1, R_S1, R_S2),
 							_ => unreachable!(),
 						}
-						self.emit_store_mem(ip, R_S7, Width::B32, R_S1);
+						self.emit_store_mem(ip, R_S7, Width::B32, R_S1, aligned);
 					}
 					if need_flags != 0 {
 						self.em.rlwimi(R_EFLAGS, R_S3, 0, 31, 31);
@@ -2542,11 +2847,11 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			}
 			Mnemonic::Pushad => {
 				// Store all 8 regs before modifying ESP so any fault is clean.
+				let aligned = self.is_gpr_aligned(REG_ESP);
 				let order = [R_EAX, R_ECX, R_EDX, R_EBX, R_ESP, R_EBP, R_ESI, R_EDI];
 				for (i, &r) in order.iter().enumerate() {
 					let off = -(((i + 1) * 4) as i16);
-					self.em.addi(R_S0, R_ESP, off);
-					self.emit_store_mem(ip, R_S0, Width::B32, r);
+					self.store_at(ip, R_ESP, off, Width::B32, r, aligned);
 				}
 				self.em.addi(R_ESP, R_ESP, -32);
 				false
@@ -2556,6 +2861,7 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 				// +12). Checking the top and bottom addresses first isn't
 				// needed if we load into scratch regs or commit only after all
 				// 7 loads succeed.
+				let aligned = self.is_gpr_aligned(REG_ESP);
 				let offs = [
 					(0i16, R_S0),
 					(4, R_S1),
@@ -2566,8 +2872,7 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 					(28, R_S6),
 				];
 				for &(off, dst) in &offs {
-					self.em.addi(R_S7, R_ESP, off);
-					self.emit_load_mem(ip, R_S7, Width::B32, dst);
+					self.load_at(ip, R_ESP, off, Width::B32, dst, aligned);
 				}
 				self.em.mr(R_EDI, R_S0);
 				self.em.mr(R_ESI, R_S1);
@@ -2717,12 +3022,12 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			// ---
 			Mnemonic::Movss => {
 				if instr.op0_kind() == OpKind::Memory {
-					self.emit_linear_addr(instr, R_S7, R_S4);
 					self.em.lwz(R_S0, R_CPU, xmm_off(instr.op1_register()));
-					self.emit_store_mem(ip, R_S7, Width::B32, R_S0);
+					let (base, disp, aligned) = self.memory_address(instr, R_S7, R_S4);
+					self.store_at(ip, base, disp, Width::B32, R_S0, aligned);
 				} else if instr.op1_kind() == OpKind::Memory {
-					self.emit_linear_addr(instr, R_S7, R_S4);
-					self.emit_load_mem(ip, R_S7, Width::B32, R_S0);
+					let (base, disp, aligned) = self.memory_address(instr, R_S7, R_S4);
+					self.load_at(ip, base, disp, Width::B32, R_S0, aligned);
 					let off = xmm_off(instr.op0_register());
 					self.em.li(R_S1, 0);
 					self.em.stw(R_S0, R_CPU, off);
@@ -2739,18 +3044,20 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			}
 			Mnemonic::Movsd => {
 				if instr.op0_kind() == OpKind::Memory {
+					let aligned = self.is_linear_addr_aligned(instr, Width::B32);
 					self.emit_linear_addr(instr, R_S7, R_S4);
 					let src = xmm_off(instr.op1_register());
 					self.em.lwz(R_S0, R_CPU, src);
 					self.em.lwz(R_S1, R_CPU, src + 4);
-					self.emit_store_mem(ip, R_S7, Width::B32, R_S0);
+					self.emit_store_mem(ip, R_S7, Width::B32, R_S0, aligned);
 					self.em.addi(R_S6, R_S7, 4);
-					self.emit_store_mem(ip, R_S6, Width::B32, R_S1);
+					self.emit_store_mem(ip, R_S6, Width::B32, R_S1, aligned);
 				} else if instr.op1_kind() == OpKind::Memory {
+					let aligned = self.is_linear_addr_aligned(instr, Width::B32);
 					self.emit_linear_addr(instr, R_S7, R_S4);
-					self.emit_load_mem(ip, R_S7, Width::B32, R_S0);
+					self.emit_load_mem(ip, R_S7, Width::B32, R_S0, aligned);
 					self.em.addi(R_S6, R_S7, 4);
-					self.emit_load_mem(ip, R_S6, Width::B32, R_S1);
+					self.emit_load_mem(ip, R_S6, Width::B32, R_S1, aligned);
 					let dst = xmm_off(instr.op0_register());
 					self.em.li(R_S2, 0);
 					self.em.stw(R_S0, R_CPU, dst);
@@ -2873,28 +3180,30 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			| Mnemonic::Movdqa
 			| Mnemonic::Movdqu => {
 				if instr.op0_kind() == OpKind::Memory {
+					let aligned = self.is_linear_addr_aligned(instr, Width::B32);
 					self.emit_linear_addr(instr, R_S7, R_S4);
 					let src = xmm_off(instr.op1_register());
 					for lane in 0..4 {
 						self.em.lwz(R_S0, R_CPU, src + lane * 4);
 						if lane == 0 {
-							self.emit_store_mem(ip, R_S7, Width::B32, R_S0);
+							self.emit_store_mem(ip, R_S7, Width::B32, R_S0, aligned);
 						} else {
 							self.em.addi(R_S6, R_S7, lane * 4);
-							self.emit_store_mem(ip, R_S6, Width::B32, R_S0);
+							self.emit_store_mem(ip, R_S6, Width::B32, R_S0, aligned);
 						}
 					}
 				} else if instr.op1_kind() == OpKind::Memory {
+					let aligned = self.is_linear_addr_aligned(instr, Width::B32);
 					self.emit_linear_addr(instr, R_S7, R_S4);
 					// Load all 4 lanes before writing cpu.xmm so a mid-load
 					// fault leaves the destination register unmodified.
 					let regs = [R_S0, R_S1, R_S2, R_S3];
 					for (lane, &r) in regs.iter().enumerate() {
 						if lane == 0 {
-							self.emit_load_mem(ip, R_S7, Width::B32, r);
+							self.emit_load_mem(ip, R_S7, Width::B32, r, aligned);
 						} else {
 							self.em.addi(R_S6, R_S7, (lane * 4) as i16);
-							self.emit_load_mem(ip, R_S6, Width::B32, r);
+							self.emit_load_mem(ip, R_S6, Width::B32, r, aligned);
 						}
 					}
 					let dst = xmm_off(instr.op0_register());
@@ -2929,19 +3238,21 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			}
 			Mnemonic::Movq => {
 				if instr.op0_kind() == OpKind::Memory {
+					let aligned = self.is_linear_addr_aligned(instr, Width::B32);
 					self.emit_linear_addr(instr, R_S7, R_S4);
 					let src = xmm_off(instr.op1_register());
 					self.em.lwz(R_S0, R_CPU, src);
 					self.em.lwz(R_S1, R_CPU, src + 4);
-					self.emit_store_mem(ip, R_S7, Width::B32, R_S0);
+					self.emit_store_mem(ip, R_S7, Width::B32, R_S0, aligned);
 					self.em.addi(R_S6, R_S7, 4);
-					self.emit_store_mem(ip, R_S6, Width::B32, R_S1);
+					self.emit_store_mem(ip, R_S6, Width::B32, R_S1, aligned);
 				} else {
 					if instr.op1_kind() == OpKind::Memory {
+						let aligned = self.is_linear_addr_aligned(instr, Width::B32);
 						self.emit_linear_addr(instr, R_S7, R_S4);
-						self.emit_load_mem(ip, R_S7, Width::B32, R_S0);
+						self.emit_load_mem(ip, R_S7, Width::B32, R_S0, aligned);
 						self.em.addi(R_S6, R_S7, 4);
-						self.emit_load_mem(ip, R_S6, Width::B32, R_S1);
+						self.emit_load_mem(ip, R_S6, Width::B32, R_S1, aligned);
 					} else {
 						let src = xmm_off(instr.op1_register());
 						self.em.lwz(R_S0, R_CPU, src);
@@ -2967,14 +3278,15 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			| Mnemonic::Por => {
 				let dst = xmm_off(instr.op0_register());
 				if instr.op1_kind() == OpKind::Memory {
+					let aligned = self.is_linear_addr_aligned(instr, Width::B32);
 					self.emit_linear_addr(instr, R_S7, R_S4);
 					let regs = [R_S0, R_S1, R_S2, R_S3];
 					for (lane, &r) in regs.iter().enumerate() {
 						if lane == 0 {
-							self.emit_load_mem(ip, R_S7, Width::B32, r);
+							self.emit_load_mem(ip, R_S7, Width::B32, r, aligned);
 						} else {
 							self.em.addi(R_S6, R_S7, (lane * 4) as i16);
-							self.emit_load_mem(ip, R_S6, Width::B32, r);
+							self.emit_load_mem(ip, R_S6, Width::B32, r, aligned);
 						}
 					}
 					for (lane, &r) in regs.iter().enumerate() {
@@ -3022,8 +3334,8 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 
 	fn emit_load_f32_op(&mut self, instr: &Instruction, idx: u32, fpr: u8) {
 		if instr.op_kind(idx) == OpKind::Memory {
-			self.emit_linear_addr(instr, R_S7, R_S4);
-			self.emit_load_mem(instr.ip32(), R_S7, Width::B32, R_S0);
+			let (base, disp, aligned) = self.memory_address(instr, R_S7, R_S4);
+			self.load_at(instr.ip32(), base, disp, Width::B32, R_S0, aligned);
 			self.em.stw(R_S0, R_CPU, OFF_SCRATCH_F64);
 			self.em.lfs(fpr, R_CPU, OFF_SCRATCH_F64);
 		} else {
@@ -3036,10 +3348,11 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			// Load as two 32-bit words into the 8-byte-aligned scratch slot so
 			// 4-byte-aligned x86 stack doubles never trigger PPC alignment
 			// traps.
+			let aligned = self.is_linear_addr_aligned(instr, Width::B32);
 			self.emit_linear_addr(instr, R_S7, R_S4);
-			self.emit_load_mem(instr.ip32(), R_S7, Width::B32, R_S0);
+			self.emit_load_mem(instr.ip32(), R_S7, Width::B32, R_S0, aligned);
 			self.em.addi(R_S6, R_S7, 4);
-			self.emit_load_mem(instr.ip32(), R_S6, Width::B32, R_S1);
+			self.emit_load_mem(instr.ip32(), R_S6, Width::B32, R_S1, aligned);
 			self.em.stw(R_S0, R_CPU, OFF_SCRATCH_F64);
 			self.em.stw(R_S1, R_CPU, OFF_SCRATCH_F64 + 4);
 			self.em.lfd(fpr, R_CPU, OFF_SCRATCH_F64);

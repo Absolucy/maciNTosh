@@ -158,6 +158,7 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		// must see TEST flags on a fault or a budget exit.
 		self.em.bc_to(0, CR0_EQ, top);
 		let exhausted = self.em.bne_placeholder();
+		self.branch_to_cold_exit(exhausted, start, EXIT_BUDGET);
 		if branch.near_branch32() != end {
 			self.em.mfctr(R_BUDGET);
 			self.emit_chain_exit(end);
@@ -165,8 +166,6 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		self.em.patch_here(found);
 		self.em.mfctr(R_BUDGET);
 		self.emit_chain_exit(branch.near_branch32());
-		self.em.patch_here(exhausted);
-		self.emit_exit(start, EXIT_BUDGET, 0);
 		Some(end)
 	}
 }

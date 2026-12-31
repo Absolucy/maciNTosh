@@ -8,14 +8,18 @@ use crate::{
 	cpu::alu::Width,
 	jit::{
 		LAZY_ADD8, LAZY_ADD16, LAZY_ADD32, LAZY_DEC8, LAZY_DEC16, LAZY_DEC32, LAZY_INC8,
-		LAZY_INC16, LAZY_LOGIC8, LAZY_LOGIC16, LAZY_LOGIC32, LAZY_SAR8, LAZY_SAR16, LAZY_SHL8,
-		LAZY_SHL16, LAZY_SHR8, LAZY_SHR16, LAZY_SUB8, LAZY_SUB16, LAZY_SUB32,
+		LAZY_INC16, LAZY_INC32, LAZY_LOGIC8, LAZY_LOGIC16, LAZY_LOGIC32, LAZY_SAR8, LAZY_SAR16,
+		LAZY_SAR32, LAZY_SHL8, LAZY_SHL16, LAZY_SHL32, LAZY_SHR8, LAZY_SHR16, LAZY_SHR32,
+		LAZY_SUB8, LAZY_SUB16, LAZY_SUB32,
 		ppc::{
 			BO_FALSE, BO_TRUE, BranchFixup, CR0_EQ, CR0_GT, CR0_LT, R_EFLAGS, R_LAZY_LHS,
 			R_LAZY_OP, R_LAZY_RES, R_LAZY_RHS, R_S5, R_S6,
 		},
 	},
 };
+
+// ensure_carry(Unknown) tests INC..=DEC and LOGIC with one biased subtract.
+const _: () = assert!(LAZY_LOGIC8 == LAZY_DEC32 + 1);
 
 // Alignment guards, branch chaining and the FPU use CR0. CR2..4 are
 // nonvolatile in the NT ABI. These three fields survive intervening guest
@@ -61,6 +65,8 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		let logic = matches!(op, LAZY_LOGIC8 | LAZY_LOGIC16 | LAZY_LOGIC32);
 		let sub = !carry_in && matches!(op, LAZY_SUB8 | LAZY_SUB16 | LAZY_SUB32);
 		let add = !carry_in && matches!(op, LAZY_ADD8 | LAZY_ADD16 | LAZY_ADD32);
+		let inc = matches!(op, LAZY_INC8 | LAZY_INC16 | LAZY_INC32);
+		let dec = matches!(op, LAZY_DEC8 | LAZY_DEC16 | LAZY_DEC32);
 		let (field, bit, when_set) = match cc & !1 {
 			0 | 2 if logic => {
 				// CF and OF are both known clear. Compare a register to itself
@@ -74,8 +80,8 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			6 if sub => (UNSIGNED, CR0_GT, false),
 			6 if logic => (RESULT, CR0_EQ, true),
 			8 => (RESULT, CR0_LT, true),
-			12 if sub => (SIGNED, CR0_LT, true),
-			14 if sub => (SIGNED, CR0_GT, false),
+			12 if sub || inc || dec => (SIGNED, CR0_LT, true),
+			14 if sub || inc || dec => (SIGNED, CR0_GT, false),
 			12 if logic => (RESULT, CR0_LT, true),
 			14 if logic => (RESULT, CR0_GT, false),
 			_ => return None,
@@ -93,6 +99,12 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 				RESULT => {
 					let res = self.signed_operand(R_LAZY_RES, R_S5, width);
 					self.em.compare_zero(RESULT, res);
+				}
+				SIGNED if inc || dec => {
+					// DEC x sets the same SF/ZF/OF as SUB x, 1; INC x matches
+					// SUB x, -1.
+					let lhs = self.signed_operand(R_LAZY_LHS, R_S5, width);
+					self.em.compare_imm(SIGNED, lhs, if dec { 1 } else { -1 });
 				}
 				SIGNED => {
 					let lhs = self.signed_operand(R_LAZY_LHS, R_S5, width);
@@ -119,21 +131,62 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		tmp
 	}
 
+	// Branchless CF = (subtrahend > minuend) || (subtrahend == minuend && rhs
+	// != 0), exact for both plain ADD/SUB and carry-in ADC/SBB.
+	fn emit_carry_sub32(&mut self, subtrahend: u8, minuend: u8) {
+		self.em.subfic(R_S5, R_LAZY_RHS, 0);
+		self.em.subfe(R_S5, subtrahend, minuend);
+		self.em.subfe(R_S5, R_S5, R_S5);
+		self.em.rlwimi(R_EFLAGS, R_S5, 0, 31, 31);
+	}
+
 	/// INC/DEC must preserve carry, and ADC/SBB consume it. Preserve the
 	/// previous lazy tuple until all memory accesses have succeeded.
 	pub(super) fn ensure_carry(&mut self) {
 		match self.lazy {
 			LazyState::Clean => {}
 			LazyState::Unknown => {
-				// Chained DEC/JNZ loops arrive with CF already in r23.
-				// On either skip path leave the incoming tuple intact until
-				// the new operation has committed (it might still fault).
+				// Fast-path common incoming lazy tags without touching R_LAZY_*
+				// so a fault before commit still reconstructs the prior flags.
 				self.em.cmpwi(R_LAZY_OP, 0);
 				let clean = self.em.beq_placeholder();
+				self.em.cmpwi(R_LAZY_OP, LAZY_SUB32 as i16);
+				let not_sub32 = self.em.bne_placeholder();
+				self.em.subfic(R_S5, R_LAZY_RHS, 0);
+				self.em.subfe(R_S5, R_LAZY_RES, R_LAZY_LHS);
+				let set_ca = self.em.len();
+				self.em.subfe(R_S5, R_S5, R_S5);
+				let set_cf = self.em.len();
+				self.em.rlwimi(R_EFLAGS, R_S5, 0, 31, 31);
+				let done_cf = self.em.b_placeholder();
+
+				self.em.patch_here(not_sub32);
 				self.em.addi(R_S5, R_LAZY_OP, -(LAZY_INC8 as i16));
 				self.em.cmplwi(R_S5, (LAZY_DEC32 - LAZY_INC8) as u16);
 				let preserved = self.em.ble_placeholder();
+				self.em.cmplwi(R_S5, (LAZY_LOGIC32 - LAZY_INC8) as u16);
+				let not_logic = self.em.bgt_placeholder();
+				self.em.rlwinm(R_EFLAGS, R_EFLAGS, 0, 0, 30);
+				let done_logic = self.em.b_placeholder();
+
+				self.em.patch_here(not_logic);
+				self.em.cmpwi(R_LAZY_OP, LAZY_ADD32 as i16);
+				let not_add32 = self.em.bne_placeholder();
+				self.em.subfic(R_S5, R_LAZY_RHS, 0);
+				self.em.subfe(R_S5, R_LAZY_LHS, R_LAZY_RES);
+				self.em.b_to(set_ca);
+
+				self.em.patch_here(not_add32);
+				self.em.cmpwi(R_LAZY_OP, LAZY_SHL32 as i16);
+				let not_shl32 = self.em.bne_placeholder();
+				self.em.subfic(R_S5, R_LAZY_RHS, 32);
+				self.em.srw(R_S5, R_LAZY_LHS, R_S5);
+				self.em.b_to(set_cf);
+
+				self.em.patch_here(not_shl32);
 				self.emit_materialize_call();
+				self.em.patch_here(done_cf);
+				self.em.patch_here(done_logic);
 				self.em.patch_here(preserved);
 				self.em.patch_here(clean);
 			}
@@ -146,6 +199,25 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 				..
 			} => {
 				self.em.rlwinm(R_EFLAGS, R_EFLAGS, 0, 0, 30);
+			}
+			LazyState::Dirty { op: LAZY_SUB32, .. } => {
+				self.emit_carry_sub32(R_LAZY_RES, R_LAZY_LHS);
+			}
+			LazyState::Dirty { op: LAZY_ADD32, .. } => {
+				self.emit_carry_sub32(R_LAZY_LHS, R_LAZY_RES);
+			}
+			LazyState::Dirty { op: LAZY_SHL32, .. } => {
+				self.em.subfic(R_S5, R_LAZY_RHS, 32);
+				self.em.srw(R_S5, R_LAZY_LHS, R_S5);
+				self.em.rlwimi(R_EFLAGS, R_S5, 0, 31, 31);
+			}
+			LazyState::Dirty {
+				op: LAZY_SHR32 | LAZY_SAR32,
+				..
+			} => {
+				self.em.addi(R_S5, R_LAZY_RHS, -1);
+				self.em.srw(R_S5, R_LAZY_LHS, R_S5);
+				self.em.rlwimi(R_EFLAGS, R_S5, 0, 31, 31);
 			}
 			_ => {
 				if let Some((BO_TRUE, bit)) = self.deferred_condition(2) {

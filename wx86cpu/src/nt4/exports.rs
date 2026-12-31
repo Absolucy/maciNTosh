@@ -16,7 +16,6 @@ use crate::{
 		ExceptionPointers, JitHelpers,
 		cache::{JitCache, MrswLock},
 		compile::{CompileOutcome, compile_block},
-		rollback_from_ppc_context,
 		trampoline::{flush_icache_range, jit_enter_ppc, materialize_flags_code_addr},
 	},
 	nt4::{
@@ -855,7 +854,7 @@ pub unsafe extern "C" fn CpuResetToConsistentState(exception_pointers: *mut c_vo
 				{
 					let ep = &*(exception_pointers as *const ExceptionPointers);
 					if !ep.context_record.is_null() {
-						rollback_from_ppc_context(&mut *cpu, &*ep.context_record, cache.faults());
+						cache.rollback_context(&mut *cpu, &*ep.context_record, None);
 					}
 				}
 				JIT_LOCK.unlock_read();

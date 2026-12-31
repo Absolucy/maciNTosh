@@ -218,3 +218,176 @@ fn single_movsd_keeps_both_pointers_and_flags_on_a_store_fault() {
 		Some(6),
 	);
 }
+
+#[test]
+fn aligned_gprs_eliminate_frame_and_lea_guards_and_invalidate_on_unaligned_writes() {
+	use super::{Memory, compile_both};
+
+	// Classic MSVC prologue + frame + LEA + RMW + LEAVE:
+	//   push ebp             (guards ESP -> ESP aligned)
+	//   mov ebp, esp         (EBP aligned)
+	//   sub esp, 16          (ESP stays aligned)
+	//   mov [ebp-4], eax     (direct stw, no alignment check)
+	//   lea edx, [ebp-12]    (EDX aligned)
+	//   mov [edx], ecx       (direct stw, no alignment check)
+	//   inc dword ptr [ebp-4] (direct lwz + addi + stw)
+	//   mov eax, [ebp-4]     (direct lwz)
+	//   leave                (EBP already aligned -> no second guard!)
+	#[rustfmt::skip]
+	let frame_code: &[u8] = &[
+		0x55,                   // push ebp
+		0x89, 0xE5,             // mov ebp, esp
+		0x83, 0xEC, 0x10,       // sub esp, 16
+		0x89, 0x45, 0xFC,       // mov [ebp-4], eax
+		0x8D, 0x55, 0xF4,       // lea edx, [ebp-12]
+		0x89, 0x0A,             // mov [edx], ecx
+		0xFF, 0x45, 0xFC,       // inc dword ptr [ebp-4]
+		0x8B, 0x45, 0xFC,       // mov eax, [ebp-4]
+		0xC9,                   // leave
+	];
+	for block in compile_both(frame_code) {
+		// Only one andi. (on push ebp), and zero unaligned byte loads/stores.
+		let hot = &block.code[..block.cold_offset];
+		assert_eq!(hot.iter().filter(|&&w| w >> 26 == 28).count(), 1);
+		assert!(
+			block.code[block.cold_offset..]
+				.iter()
+				.all(|&w| !matches!(w >> 26, 34 | 38)),
+			"frame accesses must not emit unaligned lbz/stb stubs"
+		);
+
+		let mut mem = TestMem::new();
+		mem.load(CODE_BASE, frame_code);
+		let mut expected = CpuState::new(STACK_TOP, TEB_ADDR);
+		expected.eip = CODE_BASE;
+		expected.regs[0] = 41;
+		expected.regs[1] = 0x1234_5678;
+		expected.regs[5] = 0xABCD_EF00;
+		let mut ref_mem = TestMem::new();
+		ref_mem.load(CODE_BASE, frame_code);
+		while expected.eip < block.end_eip {
+			expected.step(&mut ref_mem, &mut MockHost::default());
+		}
+
+		let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+		cpu.eip = CODE_BASE;
+		cpu.regs[0] = 41;
+		cpu.regs[1] = 0x1234_5678;
+		cpu.regs[5] = 0xABCD_EF00;
+		let VmStop::Exit(_) =
+			PpcVm::default().run(VM_CODE_VA, &mut cpu, &mut mem, &block.code, &[])
+		else {
+			panic!("unexpected fault");
+		};
+		assert_eq!(cpu.regs, expected.regs);
+		assert_eq!(cpu.get_eflags(), expected.get_eflags());
+		assert_eq!(mem.ram, ref_mem.ram);
+	}
+
+	// Unaligned mutations must clear alignment tracking so subsequent loads
+	// still take the byte path without trapping in PpcVm's alignment check.
+	for bad_write in [
+		&[0x83, 0xC5, 0x01][..],   // add ebp, 1
+		&[0x66, 0xBD, 0x01, 0x20], // mov bp, 0x2001
+		&[0x8B, 0x6D, 0x00],       // mov ebp, [ebp] (loads 0x2001)
+		&[0x8D, 0x6D, 0x01],       // lea ebp, [ebp+1]
+	] {
+		let mut code = vec![0x55, 0x89, 0xE5]; // push ebp; mov ebp, esp
+		code.extend_from_slice(bad_write);
+		code.extend_from_slice(&[0x8B, 0x45, 0x04]); // mov eax, [ebp+4]
+		for block in compile_both(&code) {
+			let mut mem = TestMem::new();
+			let mut ref_mem = TestMem::new();
+			for m in [&mut mem, &mut ref_mem] {
+				m.load(CODE_BASE, &code);
+				m.write_u32(STACK_TOP - 4 + 5, 0x1357_9BDF);
+				m.write_u32(0x2005, 0x2468_ACE0);
+			}
+			let init = || {
+				let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+				cpu.eip = CODE_BASE;
+				cpu.regs[5] = 0x2001; // pushed to [STACK_TOP - 4]
+				cpu
+			};
+			let mut expected = init();
+			while expected.eip < block.end_eip {
+				expected.step(&mut ref_mem, &mut MockHost::default());
+			}
+			let mut cpu = init();
+			let VmStop::Exit(_) =
+				PpcVm::default().run(VM_CODE_VA, &mut cpu, &mut mem, &block.code, &[])
+			else {
+				panic!("unexpected fault");
+			};
+			assert_eq!(cpu.regs, expected.regs);
+		}
+	}
+}
+
+#[test]
+fn fs_teb_and_aligned_globals_fold_without_alignment_guards() {
+	use super::{Memory, compile_both};
+
+	// Aligned TEB + small global (R_ZERO) + high global (lis + lwz):
+	//   mov eax, fs:[0x18]    (1 word: lwz r14, 0x18(r24))
+	//   mov fs:[0], eax       (1 word: stw r14, 0(r24))
+	//   mov ecx, [0x2004]     (1 word: lwz r15, 0x2004(0))
+	//   mov [0x2008], ecx     (1 word: stw r15, 0x2008(0))
+	//   mov edx, [0x00010004] (2 words: lis + lwz)
+	//   mov [0x00010008], edx (2 words: lis + stw)
+	#[rustfmt::skip]
+	let aligned_code: &[u8] = &[
+		0x64, 0xA1, 0x18, 0x00, 0x00, 0x00,
+		0x64, 0xA3, 0x00, 0x00, 0x00, 0x00,
+		0x8B, 0x0D, 0x04, 0x20, 0x00, 0x00,
+		0x89, 0x0D, 0x08, 0x20, 0x00, 0x00,
+		0x8B, 0x15, 0x04, 0x00, 0x01, 0x00,
+		0x89, 0x15, 0x08, 0x00, 0x01, 0x00,
+	];
+	for block in compile_both(aligned_code) {
+		assert_eq!(block.cold_offset, block.code.len(), "no cold stubs needed");
+		assert_eq!(
+			block.code.iter().filter(|&&w| w >> 26 == 28).count(),
+			0,
+			"no andi. alignment checks needed"
+		);
+		let mut mem = TestMem::new();
+		mem.ram.resize(0x20000, 0);
+		mem.write_u32(TEB_ADDR + 0x18, TEB_ADDR);
+		mem.write_u32(0x2004, 0xAABB_CCDD);
+		mem.write_u32(0x0001_0004, 0x1122_3344);
+		let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+		let VmStop::Exit(_) =
+			PpcVm::default().run(VM_CODE_VA, &mut cpu, &mut mem, &block.code, &[])
+		else {
+			panic!("unexpected fault");
+		};
+		assert_eq!(cpu.regs[0], TEB_ADDR);
+		assert_eq!(mem.read_u32(TEB_ADDR), TEB_ADDR);
+		assert_eq!(cpu.regs[1], 0xAABB_CCDD);
+		assert_eq!(mem.read_u32(0x2008), 0xAABB_CCDD);
+		assert_eq!(cpu.regs[2], 0x1122_3344);
+		assert_eq!(mem.read_u32(0x0001_0008), 0x1122_3344);
+	}
+
+	// Unaligned FS and global accesses still take the byte path safely.
+	#[rustfmt::skip]
+	let unaligned_code: &[u8] = &[
+		0x64, 0xA1, 0x01, 0x00, 0x00, 0x00, // mov eax, fs:[1]
+		0x8B, 0x0D, 0x01, 0x20, 0x00, 0x00, // mov ecx, [0x2001]
+	];
+	for block in compile_both(unaligned_code) {
+		assert!(block.cold_offset < block.code.len());
+		let mut mem = TestMem::new();
+		mem.write_u32(TEB_ADDR + 1, 0xDEAD_C0DE);
+		mem.write_u32(0x2001, 0xFACE_B00C);
+		let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+		let VmStop::Exit(_) =
+			PpcVm::default().run(VM_CODE_VA, &mut cpu, &mut mem, &block.code, &[])
+		else {
+			panic!("unexpected fault");
+		};
+		assert_eq!(cpu.regs[0], 0xDEAD_C0DE);
+		assert_eq!(cpu.regs[1], 0xFACE_B00C);
+	}
+}

@@ -117,6 +117,7 @@ struct PpcVm {
 	read_only: Option<u32>,
 	pc: u32,
 	insns_executed: u64,
+	mat_flags_calls: u32,
 	x87_calls: u32,
 	cmpxchg64_calls: u32,
 }
@@ -376,6 +377,7 @@ impl PpcVm {
 						self.gpr[9],
 					)
 				} else {
+					self.mat_flags_calls += 1;
 					materialize_flags(
 						self.gpr[3],
 						self.gpr[4],
@@ -1357,6 +1359,7 @@ fn jit_cache_install_pads_to_8_bytes_and_flush_clears_old_code() {
 		dispatch: None,
 		entry_eip: 0x1000,
 		end_eip: 0x1005,
+		cold_offset: 3,
 		code: vec![0x3860_0001, 0x3880_0002, 0x4E80_0420], // 3 words (odd)
 		faults: Vec::new(),
 		chain_slots: Vec::new(),
@@ -1531,23 +1534,34 @@ fn offline_stack_arguments_share_one_guard() {
 	let CompileOutcome::Block(live) = compile_block(&mem, CODE_BASE, JitHelpers::default()) else {
 		panic!("expected a live block");
 	};
-	assert!(block.code.len() < live.code.len() / 2);
-	assert_eq!(block.code.iter().filter(|&&op| op >> 26 == 28).count(), 1); // andi.
-	assert_eq!(block.faults.len(), 7);
-	for i in 1..=4 {
-		mem.write_u32(STACK_TOP + i * 4, i);
+	for compiled in [&block, &live] {
+		assert_eq!(
+			compiled.code[..compiled.cold_offset]
+				.iter()
+				.filter(|&&op| op >> 26 == 28)
+				.count(),
+			1
+		); // single andi. guard shared across all stack arguments
+		assert_eq!(compiled.faults.len(), 7);
+		assert!(compiled.cold_offset <= 22);
 	}
-	let mut vm = PpcVm::default();
-	let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
-	let VmStop::Exit(exit) = vm.run(VM_CODE_VA, &mut cpu, &mut mem, &block.code, &[]) else {
-		panic!("unexpected stack fault");
-	};
-	assert_eq!(exit.next_eip, CODE_BASE + code.len() as u32);
-	assert_eq!(cpu.regs[REG_ESP], STACK_TOP - 12);
-	assert_eq!(mem.read_u32(STACK_TOP - 4), 4);
-	assert_eq!(mem.read_u32(STACK_TOP - 8), 3);
-	assert_eq!(mem.read_u32(STACK_TOP - 12), 2);
-	assert_eq!(mem.read_u32(STACK_TOP - 16), STACK_TOP - 12);
+	for compiled in [&block, &live] {
+		let mut mem = TestMem::new();
+		for i in 1..=4 {
+			mem.write_u32(STACK_TOP + i * 4, i);
+		}
+		let mut vm = PpcVm::default();
+		let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+		let VmStop::Exit(exit) = vm.run(VM_CODE_VA, &mut cpu, &mut mem, &compiled.code, &[]) else {
+			panic!("unexpected stack fault");
+		};
+		assert_eq!(exit.next_eip, CODE_BASE + code.len() as u32);
+		assert_eq!(cpu.regs[REG_ESP], STACK_TOP - 12);
+		assert_eq!(mem.read_u32(STACK_TOP - 4), 4);
+		assert_eq!(mem.read_u32(STACK_TOP - 8), 3);
+		assert_eq!(mem.read_u32(STACK_TOP - 12), 2);
+		assert_eq!(mem.read_u32(STACK_TOP - 16), STACK_TOP - 12);
+	}
 }
 
 #[test]
@@ -2231,4 +2245,199 @@ fn wowppc_cmpxchg8b_fault_rolls_back_via_helper_lr() {
 		assert_ne!(cpu.get_eflags() & crate::cpu::flags::PF, 0);
 		assert_eq!(cpu.get_eflags() & crate::cpu::flags::ZF, 0);
 	}
+}
+
+#[test]
+fn jit_cache_splits_hot_and_cold_pages_with_relocation_and_fault_rollback() {
+	use crate::jit::cache::{CHUNK_WORDS, HOT_WORDS};
+
+	// Block 1 (at CODE_BASE):
+	//   push eax          (1 byte: cold stack-alignment guard -> cold exit)
+	//   add ecx, 1        (3 bytes: dirty lazy flags to verify rollback)
+	//   mov eax, [ebx+4]  (3 bytes: hot aligned lwz + cold unaligned byte loop)
+	//   jmp block2        (5 bytes: chain slot to block 2)
+	// Block 2 (at CODE_BASE + 0x20):
+	//   pop edx           (1 byte)
+	//   BOP_UNSIMULATE
+	let block1_eip = CODE_BASE;
+	let block2_eip = CODE_BASE + 0x20;
+	let rel_b2 = (block2_eip as i32) - ((block1_eip + 1 + 3 + 3 + 5) as i32);
+	let mut b1_bytes = vec![
+		0x50, // push eax
+		0x83, 0xC1, 0x01, // add ecx, 1
+		0x8B, 0x43, 0x04, // mov eax, [ebx+4]
+		0xE9,
+	];
+	b1_bytes.extend_from_slice(&rel_b2.to_le_bytes());
+	let b2_bytes = [0x5A, 0xC4, 0xC4, crate::nt4::BOP_UNSIMULATE, 0, 0, 0, 0, 0];
+
+	let mut mem = TestMem::new();
+	mem.load(block1_eip, &b1_bytes);
+	mem.load(block2_eip, &b2_bytes);
+	mem.write_u32(0x2004, 0x1122_3344);
+	mem.write_u32(0x2015, 0x5566_7788);
+
+	let helpers = JitHelpers {
+		materialize_flags_code: VM_HELPER_MAT_FLAGS_VA,
+		x87_code: VM_X87_VA,
+		cmpxchg64_code: VM_CMPXCHG64_VA,
+	};
+	let CompileOutcome::Block(b1) = compile_block(&mem, block1_eip, helpers) else {
+		panic!("expected block 1");
+	};
+	let CompileOutcome::Block(b2) = compile_block(&mem, block2_eip, helpers) else {
+		panic!("expected block 2");
+	};
+	assert!(
+		b1.cold_offset < b1.code.len(),
+		"block 1 must have cold tail"
+	);
+
+	// Allocate two full 32 KiB super-chunks so JitCache enables hot/cold split.
+	let mut code_buf = vec![0u32; 2 * CHUNK_WORDS];
+	let mut cache = JitCache::new(code_buf.as_mut_ptr(), VM_CODE_VA, code_buf.len());
+	let mut flushes = Vec::new();
+	let entry1 = cache
+		.install_block(b1, |ptr, bytes| {
+			flushes.push((
+				unsafe { ptr.offset_from(code_buf.as_ptr()) } as usize,
+				bytes,
+			));
+		})
+		.expect("install block 1");
+	assert_eq!(entry1, VM_CODE_VA);
+	assert_eq!(flushes.len(), 2, "must flush both hot and cold spans");
+	assert_eq!(flushes[0].0, 0);
+	assert_eq!(flushes[1].0, HOT_WORDS);
+
+	let b2_hot_len = b2.cold_offset.next_multiple_of(2);
+	let entry2 = cache.install_block(b2, |_, _| {}).expect("install block 2");
+	assert!(entry2 > entry1 && entry2 < VM_CODE_VA + (HOT_WORDS * 4) as u32);
+	cache.patch_chain_slot(cache.generation(), 0, block2_eip, entry2, |_, _| {});
+
+	let dispatch =
+		unsafe { core::slice::from_raw_parts(cache.dispatch_table_ptr(), DISPATCH_TABLE_LEN) };
+
+	// 1. Aligned fast path: stays in hot pages and chains forward to block 2.
+	let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+	cpu.regs[REG_EAX] = 0xCAFE_0001;
+	cpu.regs[1] = 10; // ECX
+	cpu.regs[3] = 0x2000; // EBX (aligned)
+	let mut vm = PpcVm::default();
+	let VmStop::Exit(exit) = vm.run(entry1, &mut cpu, &mut mem, cache.code_slice(), dispatch)
+	else {
+		panic!("unexpected fault on aligned path");
+	};
+	assert_eq!(exit.reason, EXIT_UNSIMULATE);
+	assert_eq!(cpu.regs[REG_EAX], 0x1122_3344);
+	assert_eq!(cpu.regs[1], 11);
+	assert_eq!(cpu.regs[2], 0xCAFE_0001); // EDX popped from stack
+	assert_eq!(cpu.regs[REG_ESP], STACK_TOP);
+
+	// 2. Unaligned load path: jumps from hot -> cold byte loop -> hot -> block
+	//    2.
+	let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+	cpu.regs[REG_EAX] = 0xCAFE_0002;
+	cpu.regs[1] = 20;
+	cpu.regs[3] = 0x2011; // EBX (unaligned)
+	let mut vm = PpcVm::default();
+	let VmStop::Exit(exit) = vm.run(entry1, &mut cpu, &mut mem, cache.code_slice(), dispatch)
+	else {
+		panic!("unexpected fault on unaligned path");
+	};
+	assert_eq!(exit.reason, EXIT_UNSIMULATE);
+	assert_eq!(cpu.regs[REG_EAX], 0x5566_7788);
+	assert_eq!(cpu.regs[1], 21);
+	assert_eq!(cpu.regs[2], 0xCAFE_0002);
+
+	// 3. Cold exit path: unaligned ESP branches to cold EXIT_INTERPRET.
+	let mut cpu = CpuState::new(STACK_TOP - 1, TEB_ADDR);
+	let mut vm = PpcVm::default();
+	let VmStop::Exit(exit) = vm.run(entry1, &mut cpu, &mut mem, cache.code_slice(), dispatch)
+	else {
+		panic!("unexpected fault on cold exit");
+	};
+	assert_eq!(exit.reason, EXIT_INTERPRET);
+	assert_eq!(exit.next_eip, block1_eip);
+
+	// 4. Fault rollback in BOTH hot aligned load AND cold unaligned byte loop.
+	let mut fault_mem = TestMem::new();
+	fault_mem.ram.resize(0x000F_0000, 0x55);
+	for (ebx, expect_cold) in [(0x000F_0000u32 - 4, false), (0x000F_0000u32 - 7, true)] {
+		let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+		cpu.regs[REG_EAX] = 0xDEAD_BEEF;
+		cpu.regs[1] = 0xFFFF_FFFF; // add ecx, 1 -> 0 (ZF=1, PF=1)
+		cpu.regs[3] = ebx;
+		let mut vm = PpcVm::default();
+		let VmStop::Fault { iar } = vm.run(
+			entry1,
+			&mut cpu,
+			&mut fault_mem,
+			cache.code_slice(),
+			dispatch,
+		) else {
+			panic!("expected fault for ebx={ebx:#x}");
+		};
+		let cold_va = VM_CODE_VA + (HOT_WORDS * 4) as u32;
+		assert_eq!(
+			iar >= cold_va,
+			expect_cold,
+			"iar={iar:#x} cold_va={cold_va:#x}"
+		);
+		let ctx = ContextPpc {
+			gpr: vm.gpr,
+			iar,
+			lr: vm.lr,
+			..unsafe { core::mem::zeroed() }
+		};
+		assert!(cache.rollback_context(&mut cpu, &ctx, None));
+		assert_eq!(cpu.eip, block1_eip + 4, "exact faulting MOV EIP");
+		assert_eq!(cpu.regs[REG_EAX], 0xDEAD_BEEF, "faulting dst untouched");
+		assert_eq!(cpu.regs[1], 0);
+		assert_ne!(cpu.get_eflags() & crate::cpu::flags::ZF, 0);
+	}
+
+	// 5. Verify chunk rollover into chunk 1 preserves hot/cold split and
+	//    faults.
+	let used_hot = ((entry2 - VM_CODE_VA) as usize / 4) + b2_hot_len;
+	let filler_hot = HOT_WORDS - used_hot;
+	let filler = CompiledBlockBuf {
+		entry_eip: 0x9000,
+		end_eip: 0x9004,
+		cold_offset: filler_hot,
+		code: vec![0x6000_0000; filler_hot],
+		faults: Vec::new(),
+		chain_slots: Vec::new(),
+		dispatch: None,
+	};
+	assert!(cache.install_block(filler, |_, _| {}).is_some());
+	let CompileOutcome::Block(mut b3) = compile_block(&mem, block1_eip, helpers) else {
+		panic!("expected block 3");
+	};
+	b3.entry_eip = 0xA000;
+	b3.end_eip = 0xA000 + b1_bytes.len() as u32;
+	let entry3 = cache.install_block(b3, |_, _| {}).expect("roll to chunk 1");
+	let chunk1_va = VM_CODE_VA + (CHUNK_WORDS * 4) as u32;
+	assert_eq!(entry3, chunk1_va);
+	let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+	cpu.regs[3] = 0x000F_0000u32 - 7; // triggers cold byte-loop fault in chunk 1
+	let mut vm = PpcVm::default();
+	let VmStop::Fault { iar } = vm.run(
+		entry3,
+		&mut cpu,
+		&mut fault_mem,
+		cache.code_slice(),
+		dispatch,
+	) else {
+		panic!("expected cold fault in chunk 1");
+	};
+	assert!(iar >= chunk1_va + (HOT_WORDS * 4) as u32);
+	let ctx = ContextPpc {
+		gpr: vm.gpr,
+		iar,
+		lr: vm.lr,
+		..unsafe { core::mem::zeroed() }
+	};
+	assert!(cache.rollback_context(&mut cpu, &ctx, None));
+	assert_eq!(cpu.eip, block1_eip + 4);
 }

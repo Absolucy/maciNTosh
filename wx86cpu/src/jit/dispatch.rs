@@ -16,13 +16,15 @@ pub(super) fn emit_probe(em: &mut PpcEmitter, bits: u32, predict: bool) {
 		// Predict the native continuation by the low bits of the popped
 		// address. Validate the full guest PC for collisions, stack edits
 		// and nonlocal returns. Empty tags can never match their index.
+		// Load the target and move it to CTR before the tag compare to hide
+		// CTR latency on MPC7400.
 		em.rlwinm(R_S5, R_S0, 3, 29 - RETURN_SLOTS.ilog2() as u8, 28);
 		em.add(R_S5, R_CPU, R_S5);
-		em.lwz(R_S4, R_S5, OFF_RETURNS);
 		em.lwz(R_S3, R_S5, OFF_RETURNS + 4);
-		em.cmpw(R_S4, R_S0);
+		em.lwz(R_S4, R_S5, OFF_RETURNS);
 		em.mtctr(R_S3);
-		em.beqctr();
+		em.cmpw(R_S4, R_S0);
+		em.beqctr_taken();
 	}
 
 	// dispatch_index(eip) * size_of::<DispatchEntry>()
@@ -34,10 +36,10 @@ pub(super) fn emit_probe(em: &mut PpcEmitter, bits: u32, predict: bool) {
 	em.add(R_S2, R_DISPATCH, R_S1);
 	em.lwz(R_S3, R_S2, 4);
 	em.lwz(R_S4, R_S2, 0);
+	em.mtctr(R_S3);
 	em.cmpwi(R_S3, 0);
 	let miss_empty = em.beq_placeholder();
 	em.cmpw(R_S4, R_S0);
-	em.mtctr(R_S3);
 	if predict {
 		let collision = em.bne_placeholder();
 		em.stw(R_S0, R_S5, OFF_RETURNS);
@@ -45,7 +47,7 @@ pub(super) fn emit_probe(em: &mut PpcEmitter, bits: u32, predict: bool) {
 		em.bctr();
 		em.patch_here(collision);
 	} else {
-		em.beqctr();
+		em.beqctr_taken();
 	}
 
 	em.addi(R_S1, R_S1, 8);

@@ -22,7 +22,7 @@ pub mod trampoline;
 use crate::cpu::{
 	CpuState,
 	alu::Width,
-	flags::{AF, ARITH_MASK, CF, OF, RESERVED1, SZP_MASK},
+	flags::{AF, ARITH_MASK, CF, OF, RESERVED1},
 };
 use core::{ffi::c_void, mem::offset_of};
 
@@ -297,7 +297,7 @@ fn materialize_shl(eflags: u32, w: Width, lhs: u32, rhs: u32, res: u32) -> u32 {
 	let cf = if cf_bit != 0 { CF } else { 0 };
 	let msb = u32::from((r & w.sign_bit()) != 0);
 	let of = if (msb ^ cf_bit) != 0 { OF } else { 0 };
-	(eflags & !(CF | OF | SZP_MASK)) | w.szp(r) | cf | of | RESERVED1
+	(eflags & !ARITH_MASK) | w.szp(r) | cf | of | RESERVED1
 }
 
 #[inline]
@@ -322,7 +322,7 @@ fn materialize_shr(eflags: u32, w: Width, lhs: u32, rhs: u32, res: u32) -> u32 {
 	} else {
 		0
 	};
-	(eflags & !(CF | OF | SZP_MASK)) | w.szp(r) | cf | of | RESERVED1
+	(eflags & !ARITH_MASK) | w.szp(r) | cf | of | RESERVED1
 }
 
 #[inline]
@@ -340,7 +340,7 @@ fn materialize_sar(eflags: u32, w: Width, lhs: u32, rhs: u32, res: u32) -> u32 {
 		u32::from(sv < 0)
 	};
 	let cf = if cf_bit != 0 { CF } else { 0 };
-	(eflags & !(CF | OF | SZP_MASK)) | w.szp(r) | cf | RESERVED1
+	(eflags & !ARITH_MASK) | w.szp(r) | cf | RESERVED1
 }
 
 pub extern "C" fn jit_materialize_flags(eflags: u32, op: u32, lhs: u32, rhs: u32, res: u32) -> u32 {

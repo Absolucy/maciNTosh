@@ -61,8 +61,9 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		match m {
 			Mnemonic::Wait => self.x87_tick(),
 			Mnemonic::Fldcw => {
+				let aligned = self.is_linear_addr_aligned(i, Width::B16);
 				self.emit_linear_addr(i, R_S2, R_S7);
-				self.emit_load_mem(ip, R_S2, Width::B16, R_S0);
+				self.emit_load_mem(ip, R_S2, Width::B16, R_S0, aligned);
 				self.em.sth(R_S0, R_CPU, CW);
 				self.x87_tick();
 			}
@@ -73,8 +74,9 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 					self.x87_status();
 				}
 				if memory {
+					let aligned = self.is_linear_addr_aligned(i, Width::B16);
 					self.emit_linear_addr(i, R_S2, R_S7);
-					self.emit_store_mem(ip, R_S2, Width::B16, R_S0);
+					self.emit_store_mem(ip, R_S2, Width::B16, R_S0, aligned);
 				} else {
 					self.emit_write_reg(Register::AX, R_S0);
 				}
@@ -123,7 +125,10 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 	// Keep accesses in translated code with a fault entry per PPC load or
 	// store. Split at 32 bits even for a double: x86 only needs byte alignment.
 	fn x87_transfer(&mut self, i: &Instruction, store: bool) {
-		let mut part = |disp, width, reg| {
+		let size = i.memory_size();
+		let aligned32 = self.is_linear_addr_aligned(i, Width::B32);
+		let aligned16 = self.is_linear_addr_aligned(i, Width::B16);
+		let mut part = |disp, width, reg, aligned| {
 			let addr = if disp == 0 {
 				R_S2
 			} else {
@@ -132,24 +137,23 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			};
 			if store {
 				self.em.lwz(reg, R_CPU, STORE + disp);
-				self.emit_store_mem(i.ip32(), addr, width, reg);
+				self.emit_store_mem(i.ip32(), addr, width, reg, aligned);
 			} else {
-				self.emit_load_mem(i.ip32(), addr, width, reg);
+				self.emit_load_mem(i.ip32(), addr, width, reg, aligned);
 			}
 		};
-		let size = i.memory_size();
 		if size == MemorySize::Int16 {
-			part(0, Width::B16, R_S3);
+			part(0, Width::B16, R_S3, aligned16);
 			return;
 		}
-		part(0, Width::B32, R_S3);
+		part(0, Width::B32, R_S3, aligned32);
 		if matches!(
 			size,
 			MemorySize::Int64 | MemorySize::Float64 | MemorySize::Float80
 		) {
-			part(4, Width::B32, R_S5);
+			part(4, Width::B32, R_S5, aligned32);
 			if size == MemorySize::Float80 {
-				part(8, Width::B16, R_S6);
+				part(8, Width::B16, R_S6, aligned16);
 			}
 		}
 	}
@@ -231,8 +235,9 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			return false;
 		}
 		let compare = matches!(m, Mnemonic::Fcom | Mnemonic::Fcomp);
+		let load_aligned = self.is_linear_addr_aligned(load, Width::B32);
 		self.emit_linear_addr(load, R_S2, R_S7);
-		self.emit_load_mem(load.ip32(), R_S2, Width::B32, R_S3);
+		self.emit_load_mem(load.ip32(), R_S2, Width::B32, R_S3, load_aligned);
 		self.emit_guest_address(R_S4, load.ip32());
 		self.em.lbz(R_S0, R_CPU, TOP);
 		self.em.addi(R_S0, R_S0, -1);
@@ -283,8 +288,9 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		self.em.li(R_S6, 255); // no valid cached f0
 		self.em.patch_here(loaded);
 
+		let next_aligned = self.is_linear_addr_aligned(next, Width::B32);
 		self.emit_linear_addr(next, R_S2, R_S7);
-		self.emit_load_mem(next.ip32(), R_S2, Width::B32, R_S3);
+		self.emit_load_mem(next.ip32(), R_S2, Width::B32, R_S3, next_aligned);
 		self.emit_guest_address(R_S4, next.ip32());
 		self.em.cmpwi(R_S6, 255);
 		let slow_first = self.em.beq_placeholder();

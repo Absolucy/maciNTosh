@@ -165,3 +165,230 @@ fn deferred_results_match_through_repeated_partial_flag_writes() {
 		}
 	}
 }
+
+#[test]
+fn shifts_and_multiplies_avoid_materialize_helper() {
+	// Dirty ADD sets AF; a trailing memory load keeps flags live for fault
+	// rollback. Shifts and multiplies must still avoid jit_materialize_flags.
+	let ops: &[&[u8]] = &[
+		&[0xC1, 0xE0, 0x05],             // shl eax, 5
+		&[0xC1, 0xE8, 0x05],             // shr eax, 5
+		&[0xC1, 0xF8, 0x05],             // sar eax, 5
+		&[0xD3, 0xE0],                   // shl eax, cl
+		&[0xD3, 0xE8],                   // shr eax, cl
+		&[0xD3, 0xF8],                   // sar eax, cl
+		&[0xF7, 0xE1],                   // mul ecx
+		&[0xF7, 0xE9],                   // imul ecx
+		&[0x0F, 0xAF, 0xC1],             // imul eax, ecx
+		&[0x69, 0xC1, 0x10, 0x4D, 0, 0], // imul eax, ecx, 0x4d10
+	];
+	for &op in ops {
+		let code = [&[0x01, 0xC8][..], op, &[0x8B, 0x13]].concat();
+		for block in compile_both(&code) {
+			assert!(!block.code.contains(&0x4e80_0421), "{op:x?}");
+		}
+		for (a, b) in [
+			(0x0F, 0),
+			(0x0F, 1),
+			(0x8000_000F, 5),
+			(0x7FFF_FFFF, 31),
+			(0x8000_0000, 32),
+			(u32::MAX, 0x10001),
+		] {
+			check(&code, a, b, None);
+			check(&code, a, b, Some(2 + op.len()));
+		}
+	}
+}
+
+#[test]
+fn inc_and_dec_signed_branches_avoid_materialize_helper() {
+	// Leading XOR clears lazy carry so ensure_carry stays inline; every signed
+	// Jcc after INC/DEC (including RtlLeaveCriticalSection's LOCK DEC; JGE)
+	// must emit direct CR6 compares without calling jit_materialize_flags.
+	let ops: &[&[u8]] = &[
+		&[0x40],             // inc eax
+		&[0x48],             // dec eax
+		&[0x66, 0x40],       // inc ax
+		&[0x66, 0x48],       // dec ax
+		&[0xFE, 0xC0],       // inc al
+		&[0xFE, 0xC8],       // dec al
+		&[0xF0, 0xFF, 0x0B], // lock dec dword ptr [ebx]
+	];
+	let values = [
+		0,
+		1,
+		2,
+		0x7F,
+		0x80,
+		0xFF,
+		0x7FFF,
+		0x8000,
+		0xFFFF,
+		0x7FFF_FFFF,
+		0x8000_0000,
+		u32::MAX - 1,
+		u32::MAX,
+	];
+	for &op in ops {
+		for cc in 12..=15 {
+			let code = [&[0x31, 0xD2][..], op, &[0x70 + cc, 2]].concat();
+			for block in compile_both(&code) {
+				assert!(!block.code.contains(&0x4e80_0421), "{op:x?} cc={cc}");
+			}
+			for &v in &values {
+				if op[0] == 0xF0 {
+					let mut mem = TestMem::new();
+					mem.load(CODE_BASE, &code);
+					mem.load(CODE_BASE + code.len() as u32, &[0xCC]);
+					mem.write_u32(0x3000, v);
+					let init = || {
+						let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+						cpu.eip = CODE_BASE;
+						cpu.regs[3] = 0x3000;
+						cpu
+					};
+					let mut reference = init();
+					let mut ref_mem = TestMem {
+						ram: mem.ram.clone(),
+					};
+					while reference.eip < CODE_BASE + code.len() as u32 {
+						reference.step(&mut ref_mem, &mut MockHost::default());
+					}
+					for block in compile_both(&code) {
+						let mut cpu = init();
+						let mut jit_mem = TestMem {
+							ram: mem.ram.clone(),
+						};
+						let mut vm = PpcVm::default();
+						let VmStop::Exit(_) =
+							vm.run(VM_CODE_VA, &mut cpu, &mut jit_mem, &block.code, &[])
+						else {
+							panic!("unexpected fault");
+						};
+						assert_eq!(vm.mat_flags_calls, 0);
+						assert_eq!(cpu.eip, reference.eip, "v={v:#x} cc={cc}");
+						assert_eq!(cpu.get_eflags(), reference.get_eflags(), "v={v:#x} cc={cc}");
+						assert_eq!(jit_mem.read_u32(0x3000), ref_mem.read_u32(0x3000));
+					}
+				} else {
+					check(&code, v, 0, None);
+				}
+			}
+		}
+	}
+}
+
+#[test]
+fn carry_sync_fast_paths_skip_helper_and_keep_fault_rollback() {
+	// Chain every hot incoming lazy tag directly into a second block whose
+	// first carry-sensitive instruction runs under LazyState::Unknown.
+	let prefixes: &[&[u8]] = &[
+		&[0x90],       // LAZY_NONE
+		&[0x39, 0xC8], // LAZY_SUB32 (cmp)
+		&[0x19, 0xC8], // LAZY_SUB32 (sbb with borrow!)
+		&[0x01, 0xC8], // LAZY_ADD32 (add)
+		&[0x11, 0xC8], // LAZY_ADD32 (adc with carry!)
+		&[0x40],       // LAZY_INC32
+		&[0x48],       // LAZY_DEC32
+		&[0x85, 0xC0], // LAZY_LOGIC32
+		&[0xD3, 0xE0], // LAZY_SHL32 (or prior tag when cl & 31 == 0)
+	];
+	let tails: &[(&[u8], bool)] = &[
+		// byondcore+0x12c2ad sort-loop pattern: inc before a memory store
+		(&[0x42, 0x89, 0x13, 0x81, 0xE2, 0xFF, 0xFF, 0, 0], true),
+		// byondcore+0x1425e7 chained SBB (Unknown then Dirty carry_in)
+		(&[0x19, 0xD2, 0x83, 0xDA, 0xFF], false),
+		// ntdll+0x255ef critical-section lock inc
+		(&[0xF0, 0xFF, 0x03], true),
+	];
+	for &prefix in prefixes {
+		let first_code = [prefix, &[0xEB, 0]].concat();
+		for &(tail, can_fault) in tails {
+			for (mut start, end) in compile_both(&first_code)
+				.into_iter()
+				.zip(compile_both(tail))
+			{
+				start.code.truncate(start.chain_slots[0].insn_offset);
+				let tail_base = start.code.len() as u32 * 4;
+				start.code.extend_from_slice(&end.code);
+				let mut faults = start.faults;
+				for f in end.faults {
+					faults.push(crate::jit::FaultEntry {
+						ppc_pc: tail_base + f.ppc_pc,
+						x86_eip: f.x86_eip,
+					});
+				}
+				for (a, b, cf) in [
+					(0, 0, 0u32),
+					(0, 1, 1),
+					(1, 0, 1),
+					(0, u32::MAX, 1),
+					(u32::MAX, u32::MAX, 1),
+					(0x8000_0000, 1, 0),
+					(0x7FFF_FFFF, 31, 1),
+				] {
+					for fault in if can_fault {
+						&[false, true][..]
+					} else {
+						&[false]
+					} {
+						let addr = 0x3000;
+						let mut mem = TestMem::new();
+						mem.load(CODE_BASE - prefix.len() as u32, prefix);
+						mem.load(CODE_BASE, tail);
+						mem.load(CODE_BASE + tail.len() as u32, &[0xCC]);
+						mem.write_u32(addr, 0x1234_5678);
+						let init = || {
+							let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+							cpu.eip = CODE_BASE - prefix.len() as u32;
+							cpu.regs = [a, b, 0x42, addr, STACK_TOP, 0, 0, 0];
+							cpu.eflags = (cpu.eflags & !1) | cf;
+							cpu
+						};
+						let mut reference = init();
+						let mut ref_mem = TestMem {
+							ram: mem.ram.clone(),
+						};
+						let stop_at = if *fault {
+							// Fault hits at the first memory insn in `tail`.
+							CODE_BASE + u32::from(tail[0] == 0x42)
+						} else {
+							CODE_BASE + tail.len() as u32
+						};
+						while reference.eip < stop_at {
+							reference.step(&mut ref_mem, &mut MockHost::default());
+						}
+
+						let mut cpu = init();
+						let mut vm = PpcVm {
+							read_only: fault.then_some(addr),
+							..PpcVm::default()
+						};
+						match vm.run(VM_CODE_VA, &mut cpu, &mut mem, &start.code, &[]) {
+							VmStop::Exit(_) => assert!(!fault),
+							VmStop::Fault { iar } => {
+								assert!(*fault);
+								let ctx = ContextPpc {
+									gpr: vm.gpr,
+									iar: iar - VM_CODE_VA,
+									..unsafe { core::mem::zeroed() }
+								};
+								assert!(rollback_from_ppc_context(&mut cpu, &ctx, &faults));
+							}
+						}
+						assert_eq!(vm.mat_flags_calls, 0, "{prefix:x?} -> {tail:x?}");
+						assert_eq!(cpu.eip, reference.eip, "{prefix:x?} -> {tail:x?}");
+						assert_eq!(cpu.regs, reference.regs, "{prefix:x?} -> {tail:x?}");
+						assert_eq!(
+							cpu.get_eflags(),
+							reference.get_eflags(),
+							"{prefix:x?} -> {tail:x?} ({a:#x}, {b:#x}, cf={cf}, fault={fault})"
+						);
+						assert_eq!(mem.read_u32(addr), ref_mem.read_u32(addr));
+					}
+				}
+			}
+		}
+	}
+}

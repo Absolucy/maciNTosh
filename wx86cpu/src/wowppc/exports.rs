@@ -14,7 +14,6 @@ use crate::{
 		EXIT_UNSIMULATE, JitHelpers,
 		cache::{JitCache, MrswLock},
 		compile::{CompileOutcome, compile_block},
-		rollback_from_ppc_context_with_helper,
 		trampoline::{flush_icache_range, jit_enter_ppc, materialize_flags_code_addr},
 	},
 	nt4::{
@@ -1861,14 +1860,9 @@ pub unsafe extern "C" fn WowPpcPrepareForException(
 	} else if tier == IN_JIT {
 		let (_, helper_range) = resolve_cmpxchg64_helper();
 		let rolled_back = unsafe {
-			(*core::ptr::addr_of!(JIT_CACHE)).as_ref().is_some_and(|c| {
-				rollback_from_ppc_context_with_helper(
-					&mut thread.cpu,
-					ppc_ctx,
-					c.faults(),
-					Some(helper_range),
-				)
-			})
+			(*core::ptr::addr_of!(JIT_CACHE))
+				.as_ref()
+				.is_some_and(|c| c.rollback_context(&mut thread.cpu, ppc_ctx, Some(helper_range)))
 		};
 		JIT_LOCK.unlock_read();
 		if !rolled_back {

@@ -2343,6 +2343,7 @@ impl<'a> FuncEmitter<'a> {
 				writeln!(self.ir, "  {of} = xor i1 {msb}, {cf}").unwrap();
 				writeln!(self.ir, "  store i1 {cf}, ptr %cf, align 1").unwrap();
 				writeln!(self.ir, "  store i1 {of}, ptr %of, align 1").unwrap();
+				writeln!(self.ir, "  store i1 false, ptr %af, align 1").unwrap();
 				self.set_szp(w, &r);
 				r
 			}
@@ -2369,6 +2370,7 @@ impl<'a> FuncEmitter<'a> {
 				writeln!(self.ir, "  {of} = and i1 {is1}, {vmsb}").unwrap();
 				writeln!(self.ir, "  store i1 {cf}, ptr %cf, align 1").unwrap();
 				writeln!(self.ir, "  store i1 {of}, ptr %of, align 1").unwrap();
+				writeln!(self.ir, "  store i1 false, ptr %af, align 1").unwrap();
 				self.set_szp(w, &r);
 				r
 			}
@@ -2389,6 +2391,7 @@ impl<'a> FuncEmitter<'a> {
 				writeln!(self.ir, "  {cf} = icmp ne i64 {cbit}, 0").unwrap();
 				writeln!(self.ir, "  store i1 {cf}, ptr %cf, align 1").unwrap();
 				writeln!(self.ir, "  store i1 false, ptr %of, align 1").unwrap();
+				writeln!(self.ir, "  store i1 false, ptr %af, align 1").unwrap();
 				self.set_szp(w, &r);
 				r
 			}
@@ -2941,6 +2944,10 @@ impl<'a> FuncEmitter<'a> {
 		}
 		writeln!(self.ir, "  store i1 {ov}, ptr %cf, align 1").unwrap();
 		writeln!(self.ir, "  store i1 {ov}, ptr %of, align 1").unwrap();
+		writeln!(self.ir, "  store i1 false, ptr %sf, align 1").unwrap();
+		writeln!(self.ir, "  store i1 false, ptr %zf, align 1").unwrap();
+		writeln!(self.ir, "  store i1 false, ptr %af, align 1").unwrap();
+		writeln!(self.ir, "  store i1 false, ptr %pf, align 1").unwrap();
 	}
 
 	fn emit_imul(&mut self, instr: &Instruction) {
@@ -2992,6 +2999,10 @@ impl<'a> FuncEmitter<'a> {
 				}
 				writeln!(self.ir, "  store i1 {ov}, ptr %cf, align 1").unwrap();
 				writeln!(self.ir, "  store i1 {ov}, ptr %of, align 1").unwrap();
+				writeln!(self.ir, "  store i1 false, ptr %sf, align 1").unwrap();
+				writeln!(self.ir, "  store i1 false, ptr %zf, align 1").unwrap();
+				writeln!(self.ir, "  store i1 false, ptr %af, align 1").unwrap();
+				writeln!(self.ir, "  store i1 false, ptr %pf, align 1").unwrap();
 			}
 			2 | 3 => {
 				let a = if instr.op_count() == 2 {
@@ -3015,6 +3026,10 @@ impl<'a> FuncEmitter<'a> {
 				self.write_op(instr, 0, w, &lo);
 				writeln!(self.ir, "  store i1 {ov}, ptr %cf, align 1").unwrap();
 				writeln!(self.ir, "  store i1 {ov}, ptr %of, align 1").unwrap();
+				writeln!(self.ir, "  store i1 false, ptr %sf, align 1").unwrap();
+				writeln!(self.ir, "  store i1 false, ptr %zf, align 1").unwrap();
+				writeln!(self.ir, "  store i1 false, ptr %af, align 1").unwrap();
+				writeln!(self.ir, "  store i1 false, ptr %pf, align 1").unwrap();
 			}
 			_ => unreachable!(),
 		}

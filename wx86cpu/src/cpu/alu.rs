@@ -164,7 +164,9 @@ pub fn shl(w: Width, val: u32, raw_count: u8, eflags: &mut u32) -> u32 {
 	let cf = if cf_bit != 0 { CF } else { 0 };
 	let msb = u32::from((res & w.sign_bit()) != 0);
 	let of = if (msb ^ cf_bit) != 0 { OF } else { 0 };
-	*eflags = (*eflags & !(CF | OF | SZP_MASK)) | w.szp(res) | cf | of;
+	// AF is architecturally undefined after non-zero shifts; clearing it
+	// lets the JIT skip materializing prior flags before a shift.
+	*eflags = (*eflags & !ARITH_MASK) | w.szp(res) | cf | of;
 	res
 }
 
@@ -189,7 +191,7 @@ pub fn shr(w: Width, val: u32, raw_count: u8, eflags: &mut u32) -> u32 {
 	} else {
 		0
 	};
-	*eflags = (*eflags & !(CF | OF | SZP_MASK)) | w.szp(res) | cf | of;
+	*eflags = (*eflags & !ARITH_MASK) | w.szp(res) | cf | of;
 	res
 }
 
@@ -213,7 +215,7 @@ pub fn sar(w: Width, val: u32, raw_count: u8, eflags: &mut u32) -> u32 {
 	let cf = if cf_bit != 0 { CF } else { 0 };
 	// SAR clears OF for count == 1; other counts leave OF undefined (cleared
 	// here).
-	*eflags = (*eflags & !(CF | OF | SZP_MASK)) | w.szp(res) | cf;
+	*eflags = (*eflags & !ARITH_MASK) | w.szp(res) | cf;
 	res
 }
 
@@ -370,14 +372,15 @@ pub fn shrd(w: Width, dst: u32, src: u32, raw_count: u8, eflags: &mut u32) -> u3
 	res
 }
 
-/// Signed multiply for 2-op / 3-op `IMUL` (sets CF/OF when truncated).
+/// Signed multiply for 2-op / 3-op `IMUL` (sets CF/OF when truncated;
+/// clears architecturally undefined SF/ZF/AF/PF).
 #[inline]
 pub fn imul_trunc(w: Width, a: u32, b: u32, eflags: &mut u32) -> u32 {
 	let full = i64::from(w.sign_extend_i32(a)) * i64::from(w.sign_extend_i32(b));
 	let res = (full as u32) & w.mask();
 	let overflow = i64::from(w.sign_extend_i32(res)) != full;
 	let co = if overflow { CF | OF } else { 0 };
-	*eflags = (*eflags & !(CF | OF)) | co;
+	*eflags = (*eflags & !ARITH_MASK) | co;
 	res
 }
 

@@ -456,9 +456,13 @@ impl PpcEmitter {
 		));
 	}
 
-	pub fn compare_zero(&mut self, bf: u8, ra: u8) {
+	pub fn compare_imm(&mut self, bf: u8, ra: u8, si: i16) {
 		debug_assert!(bf < 8);
-		self.emit(Self::d_form(11, bf << 2, ra, 0));
+		self.emit(Self::d_form(11, bf << 2, ra, si as u16));
+	}
+
+	pub fn compare_zero(&mut self, bf: u8, ra: u8) {
+		self.compare_imm(bf, ra, 0);
 	}
 
 	// --- Loads and stores ---
@@ -632,7 +636,10 @@ impl PpcEmitter {
 	}
 
 	pub fn patch_here(&mut self, fixup: BranchFixup) {
-		let target_idx = self.code.len();
+		self.patch_to(fixup, self.code.len());
+	}
+
+	pub fn patch_to(&mut self, fixup: BranchFixup, target_idx: usize) {
 		let rel = ((target_idx as isize - fixup.insn_idx as isize) * 4) as i32;
 		self.code[fixup.insn_idx] = match fixup.kind {
 			FixupKind::B => Self::encode_b(rel),
@@ -688,6 +695,14 @@ impl PpcEmitter {
 
 	pub fn beqctr(&mut self) {
 		self.emit((19 << 26) | (u32::from(BO_TRUE) << 21) | (u32::from(CR0_EQ) << 16) | (528 << 1));
+	}
+
+	/// `beqctr+`: sets the PowerPC `y` hint bit so MPC7400 statically predicts
+	/// the indirect jump taken on hit.
+	pub fn beqctr_taken(&mut self) {
+		self.emit(
+			(19 << 26) | (u32::from(BO_TRUE | 1) << 21) | (u32::from(CR0_EQ) << 16) | (528 << 1),
+		);
 	}
 
 	pub fn bctrl(&mut self) {

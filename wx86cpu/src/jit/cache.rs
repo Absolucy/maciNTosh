@@ -16,6 +16,14 @@ use core::sync::atomic::{AtomicU32, Ordering};
 // at most half full to keep collision chains short.
 const MAX_BLOCKS: usize = DISPATCH_TABLE_LEN / 2;
 
+// Divide large caches into 32 KiB (8-page) super-chunks of 5 hot pages +
+// 3 cold pages. Every hot->cold `bc` stays within signed 16-bit displacement
+// (`<= 8191 * 4 = 32764` bytes), while cold stubs never share L1I lines or
+// ITLB entries with hot blocks.
+pub(crate) const CHUNK_WORDS: usize = 8192;
+pub(crate) const HOT_WORDS: usize = 5120;
+pub(crate) const COLD_WORDS: usize = CHUNK_WORDS - HOT_WORDS;
+
 const WRITER_BIT: u32 = 0x8000_0000;
 
 /// Multi-reader, single-writer spinlock for the global translation cache.
@@ -112,13 +120,17 @@ pub struct JitCache {
 	code_base: *mut u32,
 	code_base_va: u32,
 	code_cap_words: usize,
-	code_len_words: usize,
+	chunk_idx: usize,
+	hot_in_chunk: usize,
+	cold_in_chunk: usize,
+	high_water_words: usize,
 	generation: u32,
 	indirect: [Option<usize>; 2],
 	dispatch: Box<[DispatchEntry; DISPATCH_TABLE_LEN]>,
 	blocks: Vec<BlockRecord>,
 	chain_slots: Vec<ChainSlotRecord>,
-	faults: Vec<FaultEntry>,
+	hot_faults: Vec<FaultEntry>,
+	cold_faults: Vec<FaultEntry>,
 }
 
 impl JitCache {
@@ -138,14 +150,23 @@ impl JitCache {
 			code_base,
 			code_base_va,
 			code_cap_words: cap_words,
-			code_len_words: 0,
+			chunk_idx: 0,
+			hot_in_chunk: 0,
+			cold_in_chunk: 0,
+			high_water_words: 0,
 			generation: 1,
 			indirect: [None; 2],
 			dispatch,
 			blocks: Vec::with_capacity(512),
 			chain_slots: Vec::with_capacity(512),
-			faults: Vec::with_capacity(1024),
+			hot_faults: Vec::with_capacity(1024),
+			cold_faults: Vec::with_capacity(512),
 		}
+	}
+
+	#[inline]
+	fn is_split(&self) -> bool {
+		self.code_cap_words >= CHUNK_WORDS
 	}
 
 	#[inline]
@@ -163,7 +184,28 @@ impl JitCache {
 	#[inline]
 	#[must_use]
 	pub fn faults(&self) -> &[FaultEntry] {
-		&self.faults
+		&self.hot_faults
+	}
+
+	/// Reconstructs architectural `CpuState` for a fault in either hot or cold
+	/// cache code (or a leaf helper invoked via `bctrl`).
+	pub fn rollback_context(
+		&self,
+		cpu: &mut crate::cpu::CpuState,
+		ctx: &crate::jit::ContextPpc,
+		helper_range: Option<core::ops::Range<u32>>,
+	) -> bool {
+		crate::jit::rollback_from_ppc_context_with_helper(
+			cpu,
+			ctx,
+			&self.hot_faults,
+			helper_range.clone(),
+		) || crate::jit::rollback_from_ppc_context_with_helper(
+			cpu,
+			ctx,
+			&self.cold_faults,
+			helper_range,
+		)
 	}
 
 	#[inline]
@@ -175,7 +217,7 @@ impl JitCache {
 	#[inline]
 	#[must_use]
 	pub fn code_slice(&self) -> &[u32] {
-		unsafe { core::slice::from_raw_parts(self.code_base, self.code_len_words) }
+		unsafe { core::slice::from_raw_parts(self.code_base, self.high_water_words) }
 	}
 
 	#[inline]
@@ -183,7 +225,7 @@ impl JitCache {
 	pub fn contains_pc(&self, pc: u32) -> bool {
 		let end = self
 			.code_base_va
-			.wrapping_add((self.code_len_words * 4) as u32);
+			.wrapping_add((self.high_water_words * 4) as u32);
 		pc >= self.code_base_va && pc < end
 	}
 
@@ -227,17 +269,21 @@ impl JitCache {
 		// tracking cannot leave stale 1-instruction blocks behind across a
 		// flush.
 		let clear_words =
-			(self.code_len_words + (self.code_len_words & 1)).min(self.code_cap_words);
+			(self.high_water_words + (self.high_water_words & 1)).min(self.code_cap_words);
 		for i in 0..clear_words {
 			unsafe {
 				self.code_base.add(i).write_volatile(0x6000_0000);
 			}
 		}
-		self.code_len_words = 0;
+		self.chunk_idx = 0;
+		self.hot_in_chunk = 0;
+		self.cold_in_chunk = 0;
+		self.high_water_words = 0;
 		self.indirect = [None; 2];
 		self.blocks.clear();
 		self.chain_slots.clear();
-		self.faults.clear();
+		self.hot_faults.clear();
+		self.cold_faults.clear();
 		self.dispatch.fill(DispatchEntry::default());
 		self.generation = self.generation.wrapping_add(1);
 		if self.generation == 0 {
@@ -271,7 +317,7 @@ impl JitCache {
 	pub fn install_block(
 		&mut self,
 		buf: CompiledBlockBuf,
-		flush_icache: impl FnOnce(*const u32, usize),
+		flush_icache: impl FnMut(*const u32, usize),
 	) -> Option<u32> {
 		self.install_block_from(buf, false, flush_icache)
 	}
@@ -280,63 +326,150 @@ impl JitCache {
 		&mut self,
 		buf: CompiledBlockBuf,
 		_from_aot: bool,
-		flush_icache: impl FnOnce(*const u32, usize),
+		mut flush_icache: impl FnMut(*const u32, usize),
 	) -> Option<u32> {
 		if let Some(existing) = self.lookup(buf.entry_eip) {
 			return Some(existing);
 		}
-		let padded_len = buf.code.len().next_multiple_of(2);
-		let mut reset = self.blocks.len() >= MAX_BLOCKS
-			|| self.code_len_words + padded_len > self.code_cap_words;
-		let mut stub = None;
-		if let Some(fixup) = buf.dispatch {
-			if fixup.word >= buf.code.len() {
-				return None;
-			}
-			if reset || self.indirect[fixup.is_return as usize].is_none() {
-				let mut em = PpcEmitter::new();
-				emit_probe(&mut em, WOWPPC_DISPATCH_BITS, fixup.is_return);
-				if em.len() & 1 != 0 {
-					em.nop();
-				}
-				reset |= self.code_len_words + em.len() + padded_len > self.code_cap_words;
-				stub = Some(em.code);
-			}
-		}
-		let needed = padded_len + stub.as_ref().map_or(0, Vec::len);
-		if needed > self.code_cap_words {
+		if buf.code.is_empty() {
 			return None;
 		}
+		let split = self.is_split();
+		let hot_raw = if split {
+			buf.cold_offset.min(buf.code.len())
+		} else {
+			buf.code.len()
+		};
+		if hot_raw == 0 {
+			return None;
+		}
+		let cold_raw = buf.code.len() - hot_raw;
+		let hot_len = hot_raw.next_multiple_of(2);
+		let cold_len = cold_raw.next_multiple_of(2);
+		if let Some(fixup) = buf.dispatch
+			&& fixup.word >= hot_raw
+		{
+			return None;
+		}
+
+		let build_stub = |is_return: bool| {
+			let mut em = PpcEmitter::new();
+			emit_probe(&mut em, WOWPPC_DISPATCH_BITS, is_return);
+			if em.len() & 1 != 0 {
+				em.nop();
+			}
+			em.code
+		};
+
+		let mut stub = buf
+			.dispatch
+			.filter(|f| self.indirect[f.is_return as usize].is_none())
+			.map(|f| build_stub(f.is_return));
+		let mut stub_len = stub.as_ref().map_or(0, Vec::len);
+
+		let (reset, advance_chunk) = if split {
+			if hot_len > HOT_WORDS || cold_len > COLD_WORDS {
+				return None;
+			}
+			let num_chunks = self.code_cap_words / CHUNK_WORDS;
+			if self.blocks.len() >= MAX_BLOCKS {
+				(true, false)
+			} else if self.hot_in_chunk + stub_len + hot_len <= HOT_WORDS
+				&& self.cold_in_chunk + cold_len <= COLD_WORDS
+			{
+				(false, false)
+			} else if self.chunk_idx + 1 < num_chunks && stub_len + hot_len <= HOT_WORDS {
+				(false, true)
+			} else {
+				(true, false)
+			}
+		} else {
+			if hot_len > self.code_cap_words {
+				return None;
+			}
+			let need_reset = self.blocks.len() >= MAX_BLOCKS
+				|| self.hot_in_chunk + stub_len + hot_len > self.code_cap_words;
+			(need_reset, false)
+		};
+
 		if reset {
+			if let Some(fixup) = buf.dispatch
+				&& stub.is_none()
+			{
+				let s = build_stub(fixup.is_return);
+				stub_len = s.len();
+				stub = Some(s);
+			}
+			let cap = if split {
+				HOT_WORDS
+			} else {
+				self.code_cap_words
+			};
+			if stub_len + hot_len > cap {
+				return None;
+			}
 			#[cfg(feature = "hw-profile")]
 			crate::wowppc::profile::FULL.inc();
 			self.flush_all();
+		} else if advance_chunk {
+			self.chunk_idx += 1;
+			self.hot_in_chunk = 0;
+			self.cold_in_chunk = 0;
 		}
-		let flush_start = unsafe { self.code_base.add(self.code_len_words) };
+
+		let chunk_base = if split {
+			self.chunk_idx * CHUNK_WORDS
+		} else {
+			0
+		};
+		let hot_flush_start_word = chunk_base + self.hot_in_chunk;
 		if let (Some(code), Some(fixup)) = (stub, buf.dispatch) {
+			let stub_word = chunk_base + self.hot_in_chunk;
 			unsafe {
-				core::ptr::copy_nonoverlapping(code.as_ptr(), flush_start, code.len());
+				core::ptr::copy_nonoverlapping(
+					code.as_ptr(),
+					self.code_base.add(stub_word),
+					code.len(),
+				);
 			}
-			self.indirect[fixup.is_return as usize] = Some(self.code_len_words);
+			self.indirect[fixup.is_return as usize] = Some(stub_word);
 			#[cfg(feature = "hw-profile")]
 			if let Some(profile) = self.profile.as_mut() {
-				profile.stub(code.len() * 4, fixup.is_return);
+				profile.stub_at(stub_word * 4, code.len() * 4, fixup.is_return);
 			}
-			self.code_len_words += code.len();
+			self.hot_in_chunk += code.len();
 		}
-		let start_word = self.code_len_words;
-		let ppc_entry = self.code_base_va.wrapping_add((start_word * 4) as u32);
-		let dst_ptr = unsafe { self.code_base.add(start_word) };
-		let dst = unsafe { core::slice::from_raw_parts_mut(dst_ptr, padded_len) };
-		dst[..buf.code.len()].copy_from_slice(&buf.code);
-		if padded_len > buf.code.len() {
-			dst[buf.code.len()] = 0x6000_0000;
+
+		let hot_start = chunk_base + self.hot_in_chunk;
+		let ppc_entry = self.code_base_va.wrapping_add((hot_start * 4) as u32);
+		let hot_dst =
+			unsafe { core::slice::from_raw_parts_mut(self.code_base.add(hot_start), hot_len) };
+		hot_dst[..hot_raw].copy_from_slice(&buf.code[..hot_raw]);
+		if hot_len > hot_raw {
+			hot_dst[hot_raw] = 0x6000_0000;
+		}
+
+		let cold_start = if cold_len > 0 {
+			chunk_base + HOT_WORDS + self.cold_in_chunk
+		} else {
+			0
+		};
+		if cold_len > 0 {
+			let cold_dst = unsafe {
+				core::slice::from_raw_parts_mut(self.code_base.add(cold_start), cold_len)
+			};
+			cold_dst[..cold_raw].copy_from_slice(&buf.code[hot_raw..]);
+			if cold_len > cold_raw {
+				cold_dst[cold_raw] = 0x6000_0000;
+			}
+			let shift = (cold_start as i32) - ((hot_start + hot_raw) as i32);
+			relocate_split_branches(hot_dst, cold_dst, hot_raw, buf.code.len(), shift);
 		}
 
 		if let Some(fixup) = buf.dispatch {
 			let target = self.indirect[fixup.is_return as usize]?;
-			let delta = (target as i32 - (start_word + fixup.word) as i32) * 4;
-			dst[fixup.word] = PpcEmitter::encode_b(delta);
+			let delta = (target as i32 - (hot_start + fixup.word) as i32) * 4;
+			hot_dst[fixup.word] = PpcEmitter::encode_b(delta);
 		}
 
 		// Legacy blocks begin with three nops. Compact exits put their ID
@@ -344,28 +477,37 @@ impl JitCache {
 		for desc in buf.chain_slots {
 			let slot_idx = self.chain_slots.len() as u32;
 			let id_pos = desc.insn_offset
-				+ if dst[desc.insn_offset] == 0x6000_0000 {
+				+ if hot_dst[desc.insn_offset] == 0x6000_0000 {
 					6
 				} else {
 					0
 				};
-			dst[id_pos] = (15 << 26) | (u32::from(R_S2) << 21) | ((slot_idx >> 16) & 0xFFFF);
-			dst[id_pos + 1] = (24 << 26)
+			hot_dst[id_pos] = (15 << 26) | (u32::from(R_S2) << 21) | ((slot_idx >> 16) & 0xFFFF);
+			hot_dst[id_pos + 1] = (24 << 26)
 				| (u32::from(R_S2) << 21)
 				| (u32::from(R_S2) << 16)
 				| (slot_idx & 0xFFFF);
 			self.chain_slots.push(ChainSlotRecord {
-				ppc_slot_word_idx: start_word + desc.insn_offset,
+				ppc_slot_word_idx: hot_start + desc.insn_offset,
 				target_eip: desc.target_eip,
 				patched: false,
 			});
 		}
 
+		let cold_entry = self.code_base_va.wrapping_add((cold_start * 4) as u32);
 		for f in buf.faults {
-			self.faults.push(FaultEntry {
-				ppc_pc: ppc_entry.wrapping_add(f.ppc_pc),
-				x86_eip: f.x86_eip,
-			});
+			let word_off = (f.ppc_pc / 4) as usize;
+			if cold_raw > 0 && word_off >= hot_raw {
+				self.cold_faults.push(FaultEntry {
+					ppc_pc: cold_entry.wrapping_add(((word_off - hot_raw) * 4) as u32),
+					x86_eip: f.x86_eip,
+				});
+			} else {
+				self.hot_faults.push(FaultEntry {
+					ppc_pc: ppc_entry.wrapping_add(f.ppc_pc),
+					x86_eip: f.x86_eip,
+				});
+			}
 		}
 
 		self.blocks.push(BlockRecord {
@@ -380,10 +522,29 @@ impl JitCache {
 
 		#[cfg(feature = "hw-profile")]
 		if let Some(profile) = &mut self.profile {
-			profile.installed(buf.entry_eip, padded_len * 4, _from_aot);
+			profile.installed_at(
+				buf.entry_eip,
+				hot_start * 4,
+				hot_len * 4,
+				cold_start * 4,
+				cold_len * 4,
+				_from_aot,
+			);
 		}
-		self.code_len_words += padded_len;
-		flush_icache(flush_start, needed * 4);
+		self.hot_in_chunk += hot_len;
+		self.cold_in_chunk += cold_len;
+		self.high_water_words = self.high_water_words.max(hot_start + hot_len);
+		if cold_len > 0 {
+			self.high_water_words = self.high_water_words.max(cold_start + cold_len);
+		}
+		let hot_flush_words = (hot_start + hot_len) - hot_flush_start_word;
+		flush_icache(
+			unsafe { self.code_base.add(hot_flush_start_word) },
+			hot_flush_words * 4,
+		);
+		if cold_len > 0 {
+			flush_icache(unsafe { self.code_base.add(cold_start) }, cold_len * 4);
+		}
 		Some(ppc_entry)
 	}
 
@@ -407,7 +568,7 @@ impl JitCache {
 			return;
 		}
 		let word_idx = rec.ppc_slot_word_idx;
-		if word_idx + CHAIN_SLOT_INSNS > self.code_len_words {
+		if word_idx + CHAIN_SLOT_INSNS > self.high_water_words {
 			return;
 		}
 		let branch_ppc = self.code_base_va.wrapping_add(((word_idx + 2) * 4) as u32);
@@ -427,7 +588,15 @@ impl JitCache {
 		let conditional_rel = rel + 4;
 		if i16::try_from(conditional_rel).is_ok() {
 			words[2] = 0x6000_0000; // nop
-			words[1] = PpcEmitter::encode_bc(BO_TRUE, CR0_GT, conditional_rel);
+			// Flip the PowerPC static branch hint (y=1) on forward chains so
+			// MPC7400 predicts them taken instead of falling into the budget
+			// exit.
+			let bo = if conditional_rel > 0 {
+				BO_TRUE | 1
+			} else {
+				BO_TRUE
+			};
+			words[1] = PpcEmitter::encode_bc(bo, CR0_GT, conditional_rel);
 		} else {
 			words[2] = PpcEmitter::encode_b(rel);
 			words[1] = PpcEmitter::encode_bc(BO_FALSE, CR0_GT, 8);
@@ -438,7 +607,7 @@ impl JitCache {
 		// physical word addresses by 4) so QEMU invalidates every modified
 		// slot.
 		let pair_start = word_idx & !1;
-		let pair_end = (word_idx + 6 + ((word_idx + 6) & 1)).min(self.code_len_words);
+		let pair_end = (word_idx + 6 + ((word_idx + 6) & 1)).min(self.high_water_words);
 		for i in pair_start..pair_end {
 			unsafe {
 				let p = self.code_base.add(i);
@@ -452,6 +621,71 @@ impl JitCache {
 			unsafe { self.code_base.add(pair_start) },
 			(pair_end - pair_start) * 4,
 		);
+	}
+}
+
+fn relocate_split_branches(
+	hot: &mut [u32],
+	cold: &mut [u32],
+	hot_raw: usize,
+	total_words: usize,
+	shift: i32,
+) {
+	if shift == 0 {
+		return;
+	}
+	for (i, insn) in hot[..hot_raw].iter_mut().enumerate() {
+		relocate_branch_word(insn, i, hot_raw, total_words, true, shift);
+	}
+	for (j, insn) in cold[..(total_words - hot_raw)].iter_mut().enumerate() {
+		relocate_branch_word(insn, hot_raw + j, hot_raw, total_words, false, -shift);
+	}
+}
+
+fn relocate_branch_word(
+	insn: &mut u32,
+	flat_idx: usize,
+	hot_raw: usize,
+	total_words: usize,
+	in_hot: bool,
+	delta_words: i32,
+) {
+	if (*insn & 2) != 0 {
+		return;
+	}
+	let op = *insn >> 26;
+	if op == 16 {
+		let rel_w = ((*insn as i16 & !3) as i32) >> 2;
+		let target = flat_idx as i32 + rel_w;
+		if target < 0 || target as usize >= total_words {
+			return;
+		}
+		let crosses = if in_hot {
+			target as usize >= hot_raw
+		} else {
+			(target as usize) < hot_raw
+		};
+		if crosses {
+			let new_bytes = (rel_w + delta_words) * 4;
+			debug_assert!(i16::try_from(new_bytes).is_ok());
+			*insn = (*insn & 0xFFFF_0003) | ((new_bytes as u32) & 0x0000_FFFC);
+		}
+	} else if op == 18 {
+		let rel_bytes = (((*insn & 0x03FF_FFFC) as i32) << 6) >> 6;
+		let rel_w = rel_bytes >> 2;
+		let target = flat_idx as i32 + rel_w;
+		if target < 0 || target as usize >= total_words {
+			return;
+		}
+		let crosses = if in_hot {
+			target as usize >= hot_raw
+		} else {
+			(target as usize) < hot_raw
+		};
+		if crosses {
+			let new_bytes = (rel_w + delta_words) * 4;
+			*insn = (*insn & 0xFC00_0003) | ((new_bytes as u32) & 0x03FF_FFFC);
+		}
 	}
 }
 
@@ -471,6 +705,7 @@ mod tests {
 			dispatch: None,
 			entry_eip: 0x1000,
 			end_eip: 0x1005,
+			cold_offset: slot.len(),
 			code: slot,
 			faults: Vec::new(),
 			chain_slots: vec![ChainSlotDesc {
@@ -488,8 +723,9 @@ mod tests {
 	fn nearby_chains_use_bgt_and_fall_through_to_the_budget_exit() {
 		for delta in [-0x8000, -4, 0x7FFC] {
 			let code = patch(delta);
+			let expected_bc = if delta > 0 { 0x41A1_0000 } else { 0x4181_0000 };
 			assert_eq!(code[0], 0x37BD_FFFF); // addic. r29, r29, -1
-			assert_eq!(code[1], 0x4181_0000 | u32::from(delta as u16));
+			assert_eq!(code[1], expected_bc | u32::from(delta as u16));
 			assert_eq!(code[2], 0x6000_0000);
 			assert_eq!(code[3..6], [0x3C60_1234, 0x6063_5678, 0x3880_0001]);
 		}

@@ -5,7 +5,7 @@ use crate::{
 	cpu::alu::Width,
 	jit::{
 		LAZY_ADD32, LAZY_DEC32, LAZY_INC32, LAZY_LOGIC32, LAZY_SUB32,
-		ppc::{R_LAZY_LHS, R_LAZY_RES, R_LAZY_RHS, R_S0, R_S4, x86_gpr},
+		ppc::{R_EAX, R_LAZY_LHS, R_LAZY_RES, R_LAZY_RHS, R_S0, R_S4, x86_gpr},
 	},
 };
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
@@ -59,14 +59,19 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		if mask.mnemonic() != Mnemonic::And || mask.op0_register() != mov.op0_register() {
 			return None;
 		}
-		self.mask_word(dst, src, self.literal(mask)?);
+		let mask_val = self.literal(mask)?;
+		self.mask_word(dst, src, mask_val);
 		if let Some(reg) = zero {
 			self.em.li(reg, 0);
 		}
 		if flags[n - 1] != 0 {
 			self.set_lazy_logic(LAZY_LOGIC32, dst);
 		}
-		self.esp_aligned = false;
+		let dst_aligned = (mask_val & 3) == 0 || self.is_gpr_aligned((src - R_EAX) as usize);
+		self.set_gpr_aligned((dst - R_EAX) as usize, dst_aligned);
+		if let Some(reg) = zero {
+			self.set_gpr_aligned((reg - R_EAX) as usize, true);
+		}
 		Some(n)
 	}
 
@@ -269,7 +274,10 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			self.set_lazy_op(op);
 			self.lazy = super::LazyState::Dirty { op, carry_in: true };
 		}
-		self.esp_aligned = false;
+		if low.mnemonic() != Mnemonic::Cmp {
+			self.set_gpr_aligned((a - R_EAX) as usize, false);
+		}
+		self.set_gpr_aligned((b - R_EAX) as usize, false);
 		true
 	}
 }

@@ -101,6 +101,8 @@ impl Batch {
 struct Block {
 	eip: u32,
 	start: usize,
+	end: usize,
+	base_off: u32,
 	tag: [u8; 4],
 }
 
@@ -110,49 +112,88 @@ pub(crate) struct Recording {
 	// objects. NT updates these through a locked kernel alias.
 	cache: Vec<AtomicU32>,
 	native: Vec<AtomicU32>,
-	blocks: Vec<Block>,
-	used: usize,
+	hot: Vec<Block>,
+	cold: Vec<Block>,
+	high_water: usize,
 	batch: Batch,
 }
 
 impl Recording {
-	pub fn installed(&mut self, eip: u32, bytes: usize, aot: bool) {
+	pub fn installed_at(
+		&mut self,
+		eip: u32,
+		hot_off: usize,
+		hot_bytes: usize,
+		cold_off: usize,
+		cold_bytes: usize,
+		aot: bool,
+	) {
+		let total = (hot_bytes + cold_bytes) as u32;
 		if aot {
 			AINS.inc();
-			ABYT.add(bytes as u32);
+			ABYT.add(total);
 		} else {
 			JINS.inc();
-			JBYT.add(bytes as u32);
+			JBYT.add(total);
 		}
-		self.blocks.push(Block {
+		let tag = if aot { *b"AOT " } else { *b"JIT " };
+		let hot_start = hot_off / BUCKET;
+		let hot_end = hot_start + hot_bytes / BUCKET;
+		self.hot.push(Block {
 			eip,
-			start: self.used,
-			tag: if aot { *b"AOT " } else { *b"JIT " },
+			start: hot_start,
+			end: hot_end,
+			base_off: 0,
+			tag,
 		});
-		self.used += bytes / BUCKET;
+		self.high_water = self.high_water.max(hot_end);
+		if cold_bytes > 0 {
+			let cold_start = cold_off / BUCKET;
+			let cold_end = cold_start + cold_bytes / BUCKET;
+			self.cold.push(Block {
+				eip,
+				start: cold_start,
+				end: cold_end,
+				base_off: hot_bytes as u32,
+				tag,
+			});
+			self.high_water = self.high_water.max(cold_end);
+		}
 	}
 
-	pub fn stub(&mut self, bytes: usize, is_return: bool) {
-		self.blocks.push(Block {
+	pub fn stub_at(&mut self, off: usize, bytes: usize, is_return: bool) {
+		let start = off / BUCKET;
+		let end = start + bytes / BUCKET;
+		self.hot.push(Block {
 			eip: 0,
-			start: self.used,
+			start,
+			end,
+			base_off: 0,
 			tag: if is_return { *b"RETN" } else { *b"INDR" },
 		});
-		self.used += bytes / BUCKET;
+		self.high_water = self.high_water.max(end);
 	}
 
 	// Always called with exclusive access, so no thread can execute in
 	// the cache while we drain it or reuse a PC for another guest block.
 	fn drain_cache(&mut self) {
-		for (i, slot) in self.cache.iter().take(self.used).enumerate() {
+		fn find(blocks: &[Block], i: usize) -> Option<&Block> {
+			let idx = blocks.partition_point(|b| b.start <= i).checked_sub(1)?;
+			let block = &blocks[idx];
+			(i < block.end).then_some(block)
+		}
+		for (i, slot) in self.cache.iter().take(self.high_water).enumerate() {
 			if slot.load(Relaxed) == 0 {
 				continue;
 			}
-			let block = &self.blocks[self.blocks.partition_point(|b| b.start <= i) - 1];
+			let Some(block) = find(&self.hot, i).or_else(|| find(&self.cold, i)) else {
+				let _ = slot.swap(0, Relaxed);
+				continue;
+			};
 			self.batch.push(
 				&block.tag,
 				block.eip,
-				((i - block.start) * BUCKET) as u32,
+				block.base_off + ((i - block.start) * BUCKET) as u32,
 				slot.swap(0, Relaxed),
 			);
 		}
@@ -160,8 +201,9 @@ impl Recording {
 
 	pub fn reset_cache(&mut self) {
 		self.drain_cache();
-		self.blocks.clear();
-		self.used = 0;
+		self.hot.clear();
+		self.cold.clear();
+		self.high_water = 0;
 		FLSH.inc();
 	}
 
@@ -243,9 +285,9 @@ mod tests {
 			cache: (0..6).map(|_| AtomicU32::new(0)).collect(),
 			..Recording::default()
 		};
-		p.stub(16, true);
-		p.stub(16, false);
-		p.installed(0x1234, 16, true);
+		p.stub_at(0, 16, true);
+		p.stub_at(16, 16, false);
+		p.installed_at(0x1234, 32, 16, 0, 0, true);
 		for i in [1, 3, 5] {
 			p.cache[i].store(2, Relaxed);
 		}
@@ -263,13 +305,13 @@ mod tests {
 			cache: (0..6).map(|_| AtomicU32::new(0)).collect(),
 			..Recording::default()
 		};
-		p.installed(0x1000, 16, true);
-		p.installed(0x2000, 32, false);
+		p.installed_at(0x1000, 0, 16, 0, 0, true);
+		p.installed_at(0x2000, 16, 32, 0, 0, false);
 		p.cache[1].store(3, Relaxed);
 		p.cache[2].store(4, Relaxed);
 		p.cache[5].store(5, Relaxed);
 		p.reset_cache();
-		p.installed(0x3000, 16, false);
+		p.installed_at(0x3000, 0, 16, 0, 0, false);
 		p.cache[1].store(6, Relaxed);
 		let rows = p.snapshot(1, None, None, false);
 		let aot = u32::from_le_bytes(*b"AOT ");
@@ -285,5 +327,22 @@ mod tests {
 				.iter()
 				.all(|r| r[0] != aot && r[0] != jit)
 		);
+	}
+
+	#[test]
+	fn attributes_hot_and_cold_split_samples_separately() {
+		let mut p = Recording {
+			cache: (0..16).map(|_| AtomicU32::new(0)).collect(),
+			..Recording::default()
+		};
+		// Hot at bytes 0..16 (buckets 0..2), unused gap at 2..10, cold at
+		// bytes 80..96 (buckets 10..12).
+		p.installed_at(0x4000, 0, 16, 80, 16, true);
+		p.cache[1].store(7, Relaxed); // hot offset +8
+		p.cache[5].store(9, Relaxed); // unused gap (ignored cleanly)
+		p.cache[11].store(3, Relaxed); // cold offset 16 + 8 = 24
+		let rows = p.snapshot(1, None, None, false);
+		let aot = u32::from_le_bytes(*b"AOT ");
+		assert_eq!(rows[..2], [[aot, 0x4000, 8, 7], [aot, 0x4000, 24, 3]]);
 	}
 }

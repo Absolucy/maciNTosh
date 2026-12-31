@@ -188,7 +188,8 @@ impl BlockTable {
 }
 
 // Header: tagged x86 byte count, optional dispatch fixup, PPC word count,
-// fault, chain, helper and base fixup counts (all u16). Then code and lists.
+// optional cold split offset, fault, chain, helper and base fixup counts
+// (all u16). Then code and lists.
 fn decode(
 	mut bytes: &[u8],
 	entry_eip: u32,
@@ -196,10 +197,12 @@ fn decode(
 	delta: u32,
 	helpers: BlockHelpers,
 ) -> Option<CompiledBlockBuf> {
-	// v5 reserves the top two length bits for a terminal branch
-	// fixup. v4 lengths (at most 64 x86 instructions) always fit.
+	// v5 reserves bits 14..15 for a terminal branch fixup; v6 reserves bit 13
+	// for an out-of-line cold tail offset. Lengths (<= 64 x86 insns) always
+	// fit.
 	let header = half(&mut bytes)?;
-	let len = (header & 0x3fff) as u32;
+	let len = (header & 0x1fff) as u32;
+	let has_cold = (header & 0x2000) != 0;
 	let dispatch = match header >> 14 {
 		0 => None,
 		kind @ (1 | 2) => Some(DispatchFixup {
@@ -209,6 +212,7 @@ fn decode(
 		_ => return None,
 	};
 	let words = half(&mut bytes)?;
+	let cold_offset = if has_cold { half(&mut bytes)? } else { words };
 	let nf = half(&mut bytes)?;
 	let nc = half(&mut bytes)?;
 	let nh = half(&mut bytes)?;
@@ -217,6 +221,8 @@ fn decode(
 		|| len == 0
 		|| len > remaining
 		|| words == 0
+		|| cold_offset == 0
+		|| cold_offset > words
 		|| bytes.len() != words * 4 + nf * 4 + nc * 6 + (nh + nr) * 2
 	{
 		return None;
@@ -231,7 +237,7 @@ fn decode(
 		.map(u32::from_le_bytes)
 		.collect();
 	if let Some(fixup) = dispatch
-		&& (nc != 0 || code.get(fixup.word) != Some(&0x6000_0000))
+		&& (nc != 0 || fixup.word >= cold_offset || code.get(fixup.word) != Some(&0x6000_0000))
 	{
 		return None;
 	}
@@ -255,7 +261,7 @@ fn decode(
 		} else {
 			CHAIN_SLOT_INSNS
 		};
-		if insn_offset + slot_len > words {
+		if insn_offset + slot_len > cold_offset {
 			return None;
 		}
 		chain_slots.push(ChainSlotDesc {
@@ -290,6 +296,7 @@ fn decode(
 		entry_eip,
 		end_eip: entry_eip.checked_add(len)?,
 		code,
+		cold_offset,
 		faults,
 		chain_slots,
 		dispatch,
@@ -358,14 +365,28 @@ pub mod encode {
 		let b = &input.block;
 		let mut out = Vec::new();
 		let len = b.end_eip - b.entry_eip;
-		assert!(len < 0x4000);
+		assert!(len < 0x2000);
 		let kind = b.dispatch.map_or(0, |f| if f.is_return { 2 } else { 1 });
-		out.extend_from_slice(&(len as u16 | kind << 14).to_le_bytes());
+		let has_cold = b.cold_offset < b.code.len();
+		out.extend_from_slice(
+			&(len as u16 | (u16::from(has_cold) << 13) | (kind << 14)).to_le_bytes(),
+		);
 		if let Some(fixup) = b.dispatch {
 			out.extend_from_slice(&(fixup.word as u16).to_le_bytes());
 		}
+		out.extend_from_slice(
+			&u16::try_from(b.code.len())
+				.expect("bounded basic block")
+				.to_le_bytes(),
+		);
+		if has_cold {
+			out.extend_from_slice(
+				&u16::try_from(b.cold_offset)
+					.expect("bounded basic block")
+					.to_le_bytes(),
+			);
+		}
 		for n in [
-			b.code.len(),
 			b.faults.len(),
 			b.chain_slots.len(),
 			input.helpers.len(),
@@ -463,6 +484,7 @@ mod tests {
 				dispatch: None,
 				entry_eip: ip,
 				end_eip: ip + 8,
+				cold_offset: em.code.len(),
 				code: em.code,
 				faults: vec![FaultEntry {
 					ppc_pc: 8,
@@ -536,5 +558,31 @@ mod tests {
 			assert!(lookup(&mut table, i).is_none());
 		}
 		assert!(lookup(&mut table, 5).is_some());
+	}
+
+	#[test]
+	fn v6_cold_offset_round_trips_and_validates_bounds() {
+		let mut split = sample(0);
+		split.block.code.resize(24, 0x6000_0000);
+		split.block.cold_offset = 16;
+		let all_hot = sample(1);
+		let mut bad_zero = sample(2);
+		bad_zero.block.cold_offset = 0;
+		let mut bad_chain = sample(3);
+		bad_chain.block.cold_offset = 12; // chain slot at 6..16 crosses cold_offset
+
+		let (bytes, count) = pack(&[split, all_hot, bad_zero, bad_chain], BASE);
+		assert_eq!(count, 4);
+		let mut table = unsafe { BlockTable::new(&bytes) }.unwrap();
+
+		let b0 = lookup(&mut table, 0).expect("split block decodes");
+		assert_eq!(b0.cold_offset, 16);
+		assert_eq!(b0.code.len(), 24);
+
+		let b1 = lookup(&mut table, 1).expect("all-hot block decodes");
+		assert_eq!(b1.cold_offset, b1.code.len());
+
+		assert!(lookup(&mut table, 2).is_none());
+		assert!(lookup(&mut table, 3).is_none());
 	}
 }

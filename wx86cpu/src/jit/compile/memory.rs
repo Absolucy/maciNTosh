@@ -3,7 +3,7 @@
 use super::{BlockCompiler, BlockTarget, mem_width, reg_base_idx, reg_width};
 use crate::{
 	cpu::alu::Width,
-	jit::ppc::{BranchFixup, R_S8, R_S9, x86_gpr},
+	jit::ppc::{BranchFixup, R_FSBASE, R_S8, R_S9, R_ZERO, x86_gpr},
 };
 use iced_x86::{Instruction, OpKind, Register};
 
@@ -23,59 +23,198 @@ pub(super) struct Unaligned {
 }
 
 impl<T: BlockTarget> BlockCompiler<'_, T> {
+	fn is_addr16(instr: &Instruction) -> bool {
+		instr.memory_displ_size() == 2
+			|| matches!(
+				instr.memory_base(),
+				Register::BX | Register::BP | Register::SI | Register::DI
+			)
+			|| matches!(instr.memory_index(), Register::SI | Register::DI)
+	}
+
+	/// Returns whether `instr`'s effective (and linear, since NT's TEB at
+	/// `R_FSBASE` is page-aligned) address is statically guaranteed to be
+	/// naturally aligned for `width`.
+	pub(super) fn is_linear_addr_aligned(&self, instr: &Instruction, width: Width) -> bool {
+		if width == Width::B8 {
+			return true;
+		}
+		if Self::is_addr16(instr) {
+			return false;
+		}
+		let mask = width.bytes() - 1;
+		// NT HIGHLOW relocations are 64 KiB-aligned, so low alignment bits of
+		// `disp` are invariant across rebasing.
+		if (instr.memory_displacement32() & mask) != 0 {
+			return false;
+		}
+		let base = instr.memory_base();
+		let base_ok = base == Register::None
+			|| (reg_width(base) == Width::B32
+				&& reg_base_idx(base).is_some_and(|idx| self.is_gpr_aligned(idx)));
+		if !base_ok {
+			return false;
+		}
+		let index = instr.memory_index();
+		index == Register::None
+			|| (instr.memory_index_scale() & mask) == 0
+			|| (reg_width(index) == Width::B32
+				&& reg_base_idx(index).is_some_and(|idx| self.is_gpr_aligned(idx)))
+	}
+
+	// Returns `(ppc_base, disp16, known_aligned)`.
 	// D-form offsets must be signed and preserve the base alignment test.
 	// This also leaves room for every byte of a split access at +32767.
-	fn memory_address(&mut self, instr: &Instruction, tmp: u8, scratch: u8) -> (u8, i16) {
+	pub(super) fn memory_address(
+		&mut self,
+		instr: &Instruction,
+		tmp: u8,
+		scratch: u8,
+	) -> (u8, i16, bool) {
+		let width = mem_width(instr.memory_size());
+		let align_mask = width.bytes() - 1;
 		let base = instr.memory_base();
-		if instr.memory_index() == Register::None
-			&& instr.memory_segment() != Register::FS
-			&& reg_width(base) == Width::B32
-			&& instr.memory_displ_size() != 2
-			&& let Some(idx) = reg_base_idx(base)
-			&& let Ok(disp) = i16::try_from(instr.memory_displacement32() as i32)
-			&& disp & (mem_width(instr.memory_size()).bytes() as i16 - 1) == 0
-			&& !self.target.relocated(instr.ip32(), OpKind::Memory)
+		let index = instr.memory_index();
+		let seg = instr.memory_segment();
+		let disp = instr.memory_displacement32();
+		let addr16 = Self::is_addr16(instr);
+		let reloc = self.target.relocated(instr.ip32(), OpKind::Memory);
+
+		// Direct NT TEB access (`fs:[disp]`) in one D-form instruction.
+		if seg == Register::FS
+			&& base == Register::None
+			&& index == Register::None
+			&& !addr16
+			&& !reloc
+			&& (disp & align_mask) == 0
+			&& let Ok(disp16) = i16::try_from(disp as i32)
 		{
-			return (x86_gpr(idx), disp);
+			return (R_FSBASE, disp16, true);
 		}
+
+		// Aligned absolute global (`[disp32]`): one D-form load/store when
+		// signed 16-bit (e.g. `0xFFFF_E000` KUSER_SHARED_DATA), else `lis` +
+		// D-form load/store (relocatable via `lis`).
+		if seg != Register::FS
+			&& base == Register::None
+			&& index == Register::None
+			&& !addr16
+			&& (disp & align_mask) == 0
+		{
+			let lo = disp as i16;
+			let hi = (disp.wrapping_add(0x8000) >> 16) as i16;
+			if !reloc && hi == 0 {
+				return (R_ZERO, lo, true);
+			}
+			if reloc {
+				self.target.rebase(self.em.len());
+			}
+			self.em.lis(tmp, hi);
+			return (tmp, lo, true);
+		}
+
+		if index == Register::None
+			&& seg != Register::FS
+			&& reg_width(base) == Width::B32
+			&& !addr16
+			&& !reloc
+			&& let Some(idx) = reg_base_idx(base)
+			&& let Ok(disp16) = i16::try_from(disp as i32)
+			&& (disp16 & (align_mask as i16)) == 0
+		{
+			let known_aligned = width == Width::B8 || self.is_gpr_aligned(idx);
+			return (x86_gpr(idx), disp16, known_aligned);
+		}
+
+		let known_aligned = self.is_linear_addr_aligned(instr, width);
 		self.emit_linear_addr(instr, tmp, scratch);
-		(tmp, 0)
+		(tmp, 0, known_aligned)
 	}
 
 	pub(super) fn load_operand(&mut self, instr: &Instruction, dst: u8, tmp: u8, scratch: u8) {
-		let (base, disp) = self.memory_address(instr, tmp, scratch);
-		self.transfer(
+		let (base, disp, aligned) = self.memory_address(instr, tmp, scratch);
+		self.load_at(
 			instr.ip32(),
 			base,
 			disp,
 			mem_width(instr.memory_size()),
-			Transfer::Load(dst),
+			dst,
+			aligned,
 		);
 	}
 
 	pub(super) fn store_operand(&mut self, instr: &Instruction, src: u8, tmp: u8, scratch: u8) {
-		let (base, disp) = self.memory_address(instr, tmp, scratch);
-		self.transfer(
+		let (base, disp, aligned) = self.memory_address(instr, tmp, scratch);
+		self.store_at(
 			instr.ip32(),
 			base,
 			disp,
 			mem_width(instr.memory_size()),
-			Transfer::Store(src),
+			src,
+			aligned,
 		);
 	}
 
-	pub(super) fn emit_load_mem(&mut self, ip: u32, addr: u8, width: Width, dst: u8) {
-		self.transfer(ip, addr, 0, width, Transfer::Load(dst));
+	pub(super) fn load_at(
+		&mut self,
+		ip: u32,
+		base: u8,
+		disp: i16,
+		width: Width,
+		dst: u8,
+		aligned: bool,
+	) {
+		self.transfer(ip, base, disp, width, aligned, Transfer::Load(dst));
 	}
 
-	pub(super) fn emit_store_mem(&mut self, ip: u32, addr: u8, width: Width, src: u8) {
-		self.transfer(ip, addr, 0, width, Transfer::Store(src));
+	pub(super) fn store_at(
+		&mut self,
+		ip: u32,
+		base: u8,
+		disp: i16,
+		width: Width,
+		src: u8,
+		aligned: bool,
+	) {
+		self.transfer(ip, base, disp, width, aligned, Transfer::Store(src));
 	}
 
-	fn transfer(&mut self, ip: u32, base: u8, disp: i16, width: Width, transfer: Transfer) {
-		if width != Width::B8 {
-			self.em.andi_dot(R_S8, base, width.bytes() as u16 - 1);
+	pub(super) fn emit_load_mem(
+		&mut self,
+		ip: u32,
+		addr: u8,
+		width: Width,
+		dst: u8,
+		aligned: bool,
+	) {
+		self.load_at(ip, addr, 0, width, dst, aligned);
+	}
+
+	pub(super) fn emit_store_mem(
+		&mut self,
+		ip: u32,
+		addr: u8,
+		width: Width,
+		src: u8,
+		aligned: bool,
+	) {
+		self.store_at(ip, addr, 0, width, src, aligned);
+	}
+
+	fn transfer(
+		&mut self,
+		ip: u32,
+		base: u8,
+		disp: i16,
+		width: Width,
+		known_aligned: bool,
+		transfer: Transfer,
+	) {
+		if known_aligned || width == Width::B8 {
+			self.emit_aligned_transfer(ip, base, disp, width, transfer);
+			return;
 		}
+		self.em.andi_dot(R_S8, base, width.bytes() as u16 - 1);
 		self.transfer_after_alignment_test(ip, base, disp, width, transfer);
 	}
 
@@ -104,6 +243,17 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 				transfer,
 			});
 		}
+		self.emit_aligned_transfer(ip, base, disp, width, transfer);
+	}
+
+	fn emit_aligned_transfer(
+		&mut self,
+		ip: u32,
+		base: u8,
+		disp: i16,
+		width: Width,
+		transfer: Transfer,
+	) {
 		self.record_fault(ip);
 		match (transfer, width) {
 			(Transfer::Load(dst), Width::B8) => self.em.lbz(dst, base, disp),

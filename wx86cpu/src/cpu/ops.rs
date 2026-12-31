@@ -5,7 +5,7 @@ use crate::cpu::{
 	INT_OVERFLOW, Memory, REG_EAX, REG_EBP, REG_EBX, REG_ECX, REG_EDI, REG_EDX, REG_ESI, REG_ESP,
 	StepOutcome,
 	alu::{self, Width},
-	flags::{AF, CF, DF, IF, OF, PF, SF, ZF, eval_cc, szp8},
+	flags::{AF, ARITH_MASK, CF, DF, IF, OF, PF, SF, ZF, eval_cc, szp8},
 };
 use iced_x86::{Code, Instruction, MemorySize, Mnemonic, OpKind, Register};
 
@@ -289,21 +289,21 @@ impl CpuState {
 						let prod = (self.regs[REG_EAX] & 0xFF) * (rhs & 0xFF);
 						self.write_reg(Register::AX, prod);
 						let co = if (prod >> 8) != 0 { CF | OF } else { 0 };
-						self.eflags = (self.eflags & !(CF | OF)) | co;
+						self.eflags = (self.eflags & !ARITH_MASK) | co;
 					}
 					Width::B16 => {
 						let prod = (self.regs[REG_EAX] & 0xFFFF) * (rhs & 0xFFFF);
 						self.write_reg(Register::AX, prod & 0xFFFF);
 						self.write_reg(Register::DX, prod >> 16);
 						let co = if (prod >> 16) != 0 { CF | OF } else { 0 };
-						self.eflags = (self.eflags & !(CF | OF)) | co;
+						self.eflags = (self.eflags & !ARITH_MASK) | co;
 					}
 					Width::B32 => {
 						let prod = u64::from(self.regs[REG_EAX]) * u64::from(rhs);
 						self.regs[REG_EAX] = prod as u32;
 						self.regs[REG_EDX] = (prod >> 32) as u32;
 						let co = if (prod >> 32) != 0 { CF | OF } else { 0 };
-						self.eflags = (self.eflags & !(CF | OF)) | co;
+						self.eflags = (self.eflags & !ARITH_MASK) | co;
 					}
 				}
 				self.eip = next_eip;
@@ -324,7 +324,7 @@ impl CpuState {
 								} else {
 									0
 								};
-								self.eflags = (self.eflags & !(CF | OF)) | co;
+								self.eflags = (self.eflags & !ARITH_MASK) | co;
 							}
 							Width::B16 => {
 								let a = (self.regs[REG_EAX] as u16) as i16 as i32;
@@ -337,7 +337,7 @@ impl CpuState {
 								} else {
 									0
 								};
-								self.eflags = (self.eflags & !(CF | OF)) | co;
+								self.eflags = (self.eflags & !ARITH_MASK) | co;
 							}
 							Width::B32 => {
 								let prod =
@@ -349,7 +349,7 @@ impl CpuState {
 								} else {
 									0
 								};
-								self.eflags = (self.eflags & !(CF | OF)) | co;
+								self.eflags = (self.eflags & !ARITH_MASK) | co;
 							}
 						}
 					}
