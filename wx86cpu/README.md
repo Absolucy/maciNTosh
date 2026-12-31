@@ -47,6 +47,18 @@ Use the XP SP1 x86 CD (`en_windows_xp_sp1.iso`) for `C:\WINDOWS\SysWOW32`. The S
 
 When moving from the SP3 setup, rebuild the PowerXP kernel, user-mode loader, `win32k`, `win32gui` and this DLL together. Rebuild the disk or USB image to pick up the original SP1 window layouts and the x86 Winsock forwarder. To check GUI input, open Run in Explorer, launch `C:\WINDOWS\SysWOW32\notepad.exe` and type in the edit control.
 
+### XP guest heap reuse
+
+Build `wowppc.dll` normally and replace the native copy under `C:\WINDOWS\system32` offline, or rebuild the PowerXP image. The change works with existing AOT sidecars and live JIT code. Keep the original x86 `SysWOW32\ntdll.dll`. For profiling, use the new `build/wowppc.dll` and keep its matching link map.
+
+When an x86 heap returns pages in the middle of a segment, XP SP1 can lose its shortcut to the last heap entry. The next growth request can then walk millions of entries. The G4 Dream Daemon capture attributed 30.85% of sampled PCs to three blocks in that walk (`ntdll.dll` RVAs `0x6b34`, `0x6b45`, `0x6b4f` on XP SP1 5.1.2600.1106).
+
+During the initial x86 loader handoff, WOWPPC changes the process's default thresholds for returning free heap pages to the OS. The total-free threshold goes from 64 KiB to 8 MiB and the individual block threshold from 4 KiB to 128 KiB. Both stock values must match. Raising just the total still lets XP evict oversized cached blocks. The guest retains more committed memory for reuse and the optional large-block index can cost roughly 64 KiB more per indexed heap. These thresholds are neither upfront allocations nor caps on retained memory.
+
+The guest's own heap code continues to manage every allocation, resize and free. Explicit `RtlCreateHeap` parameters take precedence. The PowerPC runtime's private heap, native processes and NT 4.0 Wx86 are unaffected.
+
+On QEMU 7400 with 768 MiB RAM, Direct USB NTFS and BYOND 506.1251 hosting the prebuilt tgstation world below, the three heap blocks fell from 155,963 of 758,777 samples to zero of 785,426 in the first 15 minutes. The guest clock from launching Dream Daemon to the game's first `Starting up` diary entry went from 21 min 39 s to 14 min 53 s. This marker precedes subsystem initialization. These single runs overlapped on the host and include prompt time. Physical G4 results with the change are pending.
+
 ### PowerXP ahead-of-time translation
 
 Build the Linux compiler from the maciNTosh root. Pass `--wowppc` for **each XP input**. The default target is NT 4.0 Wx86.

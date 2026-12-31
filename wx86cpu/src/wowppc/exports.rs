@@ -1380,6 +1380,7 @@ unsafe fn init_jit_cache(_peb: *mut u8) {
 /// initialized before handing off to x86 `ntdll.dll`.
 unsafe fn reset_peb_for_x86(peb: *mut u8) {
 	unsafe {
+		super::tune_guest_heap(peb);
 		write_unaligned(peb.add(PEB_LDR_OFFSET).cast::<u32>(), 0);
 		write_unaligned(peb.add(PEB_PROCESS_HEAP_OFFSET).cast::<u32>(), 0);
 		write_unaligned(peb.add(PEB_FAST_PEB_LOCK_OFFSET).cast::<u32>(), 0);

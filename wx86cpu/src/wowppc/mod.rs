@@ -40,6 +40,8 @@ pub const PEB_FAST_PEB_UNLOCK_ROUTINE_OFFSET: usize = 0x0024;
 pub const PEB_KERNEL_CALLBACK_TABLE_OFFSET: usize = 0x002C;
 pub const PEB_TLS_BITMAP_OFFSET: usize = 0x0040;
 pub const PEB_TLS_BITMAP_BITS_OFFSET: usize = 0x0044;
+pub const PEB_HEAP_DECOMMIT_TOTAL_FREE_THRESHOLD_OFFSET: usize = 0x0080;
+pub const PEB_HEAP_DECOMMIT_FREE_BLOCK_THRESHOLD_OFFSET: usize = 0x0084;
 pub const PEB_NUMBER_OF_HEAPS_OFFSET: usize = 0x0088;
 pub const PEB_LOADER_LOCK_OFFSET: usize = 0x00A0;
 pub const PEB_TLS_EXPANSION_BITMAP_OFFSET: usize = 0x0150;
@@ -86,6 +88,35 @@ pub const SECTION_ALL_ACCESS: u32 = 0x000F_001F;
 pub const VIEW_SHARE: u32 = 1;
 pub const CURRENT_PROCESS: *mut c_void = !0usize as *mut c_void;
 pub const CURRENT_THREAD: *mut c_void = (!0usize - 1) as *mut c_void;
+
+/// An interior decommit can cost a linear walk of the entire heap segment
+/// on the next commit. Retain freed pages for reuse in the guest. XP SP1
+/// can also evict a cached block over four times the request size, ignoring
+/// the total-free threshold. A 128 KiB cutoff excludes that case since
+/// ordinary x86 heap entries are smaller than 512 KiB.
+///
+/// # Safety
+/// Called once during loader handoff with a writable XP SP1 32-bit PEB.
+#[cfg(any(test, all(target_arch = "powerpc", target_os = "windows")))]
+unsafe fn tune_guest_heap(peb: *mut u8) {
+	const XP_TOTAL_FREE: u32 = 64 * 1024;
+	const XP_FREE_BLOCK: u32 = 4 * 1024;
+
+	// RtlCreateHeap uses these defaults only for unspecified parameters.
+	// Leave both fields alone if the system supplied a custom policy.
+	unsafe {
+		let total = peb
+			.add(PEB_HEAP_DECOMMIT_TOTAL_FREE_THRESHOLD_OFFSET)
+			.cast::<u32>();
+		let block = peb
+			.add(PEB_HEAP_DECOMMIT_FREE_BLOCK_THRESHOLD_OFFSET)
+			.cast::<u32>();
+		if read_unaligned(total) == XP_TOTAL_FREE && read_unaligned(block) == XP_FREE_BLOCK {
+			write_unaligned(total, 8 * 1024 * 1024);
+			write_unaligned(block, 128 * 1024);
+		}
+	}
+}
 
 /// Full Windows XP 32-bit x86 `CONTEXT` (716 bytes: 204-byte core + 512-byte
 /// FXSAVE tail).
@@ -387,6 +418,22 @@ mod tests {
 		FNID_START, InitialTeb, PENDING_THREAD_MAGIC, PendingThread, UserPfnTable, X86Context,
 	};
 	use core::ptr::null_mut;
+
+	#[test]
+	fn guest_heap_only_changes_the_stock_decommit_policy() {
+		for (total, block) in [(64u32, 4u32), (0, 4), (64, 8), (32, 4), (16384, 16)] {
+			let mut peb = [0xa5; 0x90];
+			peb[0x80..0x84].copy_from_slice(&(total * 1024).to_ne_bytes());
+			peb[0x84..0x88].copy_from_slice(&(block * 1024).to_ne_bytes());
+			let mut want = peb;
+			if (total, block) == (64, 4) {
+				want[0x80..0x84].copy_from_slice(&(8u32 << 20).to_ne_bytes());
+				want[0x84..0x88].copy_from_slice(&(128u32 << 10).to_ne_bytes());
+			}
+			unsafe { super::tune_guest_heap(peb.as_mut_ptr()) };
+			assert_eq!(peb, want);
+		}
+	}
 
 	#[test]
 	fn user_pfn_table_roundtrips_and_disambiguates_folded_fnids() {
