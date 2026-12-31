@@ -2,8 +2,8 @@
 
 use super::{
 	CODE_BASE, ContextPpc, CpuState, DISPATCH_TABLE_LEN, EXIT_INTERPRET, EXIT_UNSIMULATE, JitCache,
-	JitHelpers, Memory, PpcVm, STACK_TOP, TEB_ADDR, TestMem, VM_CODE_VA, VM_LEAF_VA,
-	VM_SYSCALL_END, VM_SYSCALL_VA, VmStop, compile_for,
+	JitHelpers, Memory, PpcVm, STACK_TOP, TEB_ADDR, TestMem, VM_CODE_VA, VM_FAST_HEAP_VA,
+	VM_LEAF_VA, VM_SYSCALL_END, VM_SYSCALL_VA, VmStop, compile_for,
 };
 use crate::{
 	aot::{
@@ -12,11 +12,11 @@ use crate::{
 	},
 	cpu::{REG_EAX, REG_EBP, REG_EBX, REG_ECX, REG_EDI, REG_EDX, REG_ESI, REG_ESP},
 	jit::{
-		EXIT_DISPATCH,
+		EXIT_DISPATCH, EXIT_NATIVE_EXC,
 		compile::{BlockTarget, CompileOutcome, Live},
 		fast_exports::{
-			FastDll, FastExport, FastExportTable, LeafAddresses, build_leaf_library,
-			compile_fast_export,
+			FastDll, FastExport, FastExportTable, FastHeapAddresses, LeafAddresses,
+			build_leaf_library, compile_fast_export,
 		},
 		intercepted_syscall_words, is_passthrough_syscall,
 	},
@@ -69,7 +69,21 @@ struct ExportHarness {
 	cache: JitCache,
 	leaf_code: Vec<u32>,
 	leaves: LeafAddresses,
+	heap: Option<FastHeapAddresses>,
 }
+
+const TEST_HEAP_ADDRS: FastHeapAddresses = FastHeapAddresses {
+	bridge_code: VM_FAST_HEAP_VA,
+	rtl_allocate_heap: 0x7C99_0010,
+	rtl_free_heap: 0x7C99_0020,
+	rtl_reallocate_heap: 0x7C99_0030,
+	rtl_size_heap: 0x7C99_0040,
+	rtl_lock_heap: 0x7C99_0050,
+	rtl_unlock_heap: 0x7C99_0060,
+	rtl_get_user_info_heap: 0x7C99_0070,
+	rtl_set_user_value_heap: 0x7C99_0080,
+	rtl_set_user_flags_heap: 0x7C99_0090,
+};
 
 impl ExportHarness {
 	fn new() -> Self {
@@ -87,6 +101,7 @@ impl ExportHarness {
 			cache,
 			leaf_code: lib.code,
 			leaves,
+			heap: Some(TEST_HEAP_ADDRS),
 		}
 	}
 
@@ -97,6 +112,17 @@ impl ExportHarness {
 		args: &[u32],
 		setup_cpu: impl FnOnce(&mut CpuState, &mut PpcVm),
 	) -> (CpuState, VmStop) {
+		let (cpu, stop, _) = self.call_vm(mem, kind, args, setup_cpu);
+		(cpu, stop)
+	}
+
+	fn call_vm(
+		&mut self,
+		mem: &mut TestMem,
+		kind: FastExport,
+		args: &[u32],
+		setup_cpu: impl FnOnce(&mut CpuState, &mut PpcVm),
+	) -> (CpuState, VmStop, PpcVm) {
 		const RETURN_EIP: u32 = CODE_BASE + 0x400;
 		const EXPORT_EIP: u32 = CODE_BASE + 0x800;
 
@@ -108,7 +134,7 @@ impl ExportHarness {
 			panic!("expected return sentinel block");
 		};
 		let _ = self.cache.install_block(ret_block, |_, _| {}).unwrap();
-		let stub = compile_fast_export(EXPORT_EIP, kind, &self.leaves);
+		let stub = compile_fast_export(EXPORT_EIP, kind, &self.leaves, self.heap.as_ref());
 		let entry = self.cache.install_block(stub, |_, _| {}).unwrap();
 
 		let sp = STACK_TOP - 0x40;
@@ -134,7 +160,7 @@ impl ExportHarness {
 		};
 		let stop = vm.run(entry, &mut cpu, mem, self.cache.code_slice(), dispatch);
 		let _ = &self.code_buf;
-		(cpu, stop)
+		(cpu, stop, vm)
 	}
 }
 
@@ -912,7 +938,7 @@ fn fast_exports_leaf_fault_rolls_back_and_table_tracks_lifecycle() {
 	// Build ContextPpc from a fresh VM run to verify exact rollback.
 	const EXPORT_EIP: u32 = CODE_BASE + 0x800;
 	let sp = STACK_TOP - 0x40;
-	let stub = compile_fast_export(EXPORT_EIP, FastExport::Strlen, &h.leaves);
+	let stub = compile_fast_export(EXPORT_EIP, FastExport::Strlen, &h.leaves, None);
 	h.cache.flush_all();
 	let entry = h.cache.install_block(stub, |_, _| {}).unwrap();
 	let dispatch =
@@ -1014,7 +1040,353 @@ fn fast_export_table_parses_pe32_exports_and_skips_forwarders() {
 	mem.load(base + 0x280, b"NTDLL.RtlEnterCriticalSection\0");
 
 	let mut tbl = FastExportTable::new();
-	assert_eq!(tbl.register_pe_exports(&mem, base, FastDll::Kernel32), 1);
+	assert_eq!(
+		tbl.register_pe_exports(&mem, base, FastDll::Kernel32, false),
+		1
+	);
 	assert_eq!(tbl.lookup(base + 0x1000), Some(FastExport::GetTickCount));
 	assert_eq!(tbl.lookup(base + 0x280), None);
+}
+
+fn init_fake_heap(mem: &mut TestMem, heap: u32) {
+	// Zero out a full 0x600-byte XP SP1 HEAP struct and stamp HEAP_SIGNATURE.
+	for off in (0..0x600u32).step_by(4) {
+		mem.write_u32(heap + off, 0);
+	}
+	mem.write_u32(heap + 0x08, 0xEEFF_EEFF); // Signature
+	mem.write_u32(heap + 0x0C, 0x0000_1002); // Flags: HEAP_GROWABLE | HEAP_CLASS_1
+	mem.write_u32(heap + 0x10, 0); // ForceFlags
+	mem.write_u8(heap + 0x586, 1); // FrontEndHeapType: HEAP_FRONT_LOOKASIDE
+}
+
+#[test]
+fn fast_exports_native_heap_bridge_and_guards() {
+	const RETURN_EIP: u32 = CODE_BASE + 0x400;
+	const EXPORT_EIP: u32 = CODE_BASE + 0x800;
+	let mut h = ExportHarness::new();
+	let mut mem = TestMem::new();
+	let peb = 0x5800u32;
+	let heap = 0x6000u32;
+	init_fake_heap(&mut mem, heap);
+	mem.write_u32(TEB_ADDR + 0x30, peb);
+	mem.write_u32(peb + 0x18, heap);
+
+	// kernel32!GetProcessHeap reads TEB->PEB->ProcessHeap directly.
+	let (cpu, stop) = h.call(&mut mem, FastExport::GetProcessHeap, &[], |_, _| {});
+	assert!(matches!(stop, VmStop::Exit(e) if e.reason == EXIT_UNSIMULATE));
+	assert_eq!(cpu.regs[REG_EAX], heap);
+	assert_eq!(cpu.regs[REG_ESP], STACK_TOP - 0x40 + 4);
+
+	// Set up a valid HEAP_ENTRY right before `block_ptr` for RtlSizeHeap inline
+	// + fallback tests. In the general bridge sweep below, pass an unaligned
+	// BaseAddress to RtlSizeHeap so it exercises the native bridge path.
+	let block_ptr = 0x6808u32;
+	mem.write_u16(block_ptr - 8, 9); // Size = 9 * 8 = 72 bytes
+	mem.write_u16(block_ptr - 6, 4); // PreviousSize
+	mem.write_u8(block_ptr - 4, 0); // SegmentIndex = 0
+	mem.write_u8(block_ptr - 3, 0x01); // Flags = HEAP_ENTRY_BUSY
+	mem.write_u8(block_ptr - 2, 11); // UnusedBytes = 11 -> user size = 61
+	mem.write_u8(block_ptr - 1, 0); // SmallTagIndex
+
+	// All 9 native PPC ntdll heap exports forward exact args, descriptor,
+	// entry_eip, pop_bytes, and return address through VM_FAST_HEAP_VA.
+	let cases: &[(FastExport, u32, &[u32], u32)] = &[
+		(
+			FastExport::RtlAllocateHeap,
+			TEST_HEAP_ADDRS.rtl_allocate_heap,
+			&[heap, 0x0001_0FEF, 256],
+			0x0040_1000,
+		),
+		(
+			FastExport::RtlFreeHeap,
+			TEST_HEAP_ADDRS.rtl_free_heap,
+			&[heap, 0, 0x0040_1000],
+			1,
+		),
+		(
+			FastExport::RtlReAllocateHeap,
+			TEST_HEAP_ADDRS.rtl_reallocate_heap,
+			&[heap, 0x18, 0x0040_1000, 512],
+			0x0040_2000,
+		),
+		(
+			FastExport::RtlSizeHeap,
+			TEST_HEAP_ADDRS.rtl_size_heap,
+			&[heap, 0, block_ptr + 1],
+			512,
+		),
+		(
+			FastExport::RtlLockHeap,
+			TEST_HEAP_ADDRS.rtl_lock_heap,
+			&[heap],
+			1,
+		),
+		(
+			FastExport::RtlUnlockHeap,
+			TEST_HEAP_ADDRS.rtl_unlock_heap,
+			&[heap],
+			1,
+		),
+		(
+			FastExport::RtlGetUserInfoHeap,
+			TEST_HEAP_ADDRS.rtl_get_user_info_heap,
+			&[heap, 0, 0x0040_2000, 0x3000, 0x3004],
+			1,
+		),
+		(
+			FastExport::RtlSetUserValueHeap,
+			TEST_HEAP_ADDRS.rtl_set_user_value_heap,
+			&[heap, 0, 0x0040_2000, 0xCAFE_BABE],
+			1,
+		),
+		(
+			FastExport::RtlSetUserFlagsHeap,
+			TEST_HEAP_ADDRS.rtl_set_user_flags_heap,
+			&[heap, 0, 0x0040_2000, 0x0200, 0x0400],
+			1,
+		),
+	];
+	for &(kind, want_desc, args, ret_val) in cases {
+		let pop_bytes = (args.len() as u32 + 1) * 4;
+		let (cpu, stop, vm) = h.call_vm(&mut mem, kind, args, |_, vm| {
+			vm.heap_ret = ret_val;
+		});
+		assert!(
+			matches!(stop, VmStop::Exit(e) if e.reason == EXIT_UNSIMULATE),
+			"{kind:?}"
+		);
+		assert_eq!(cpu.regs[REG_EAX], ret_val, "{kind:?}");
+		assert_eq!(cpu.regs[REG_ESP], STACK_TOP - 0x40 + pop_bytes, "{kind:?}");
+		assert_eq!(cpu.regs[REG_EBX], 0x1111_2222, "{kind:?}");
+		assert_eq!(cpu.regs[REG_EBP], 0x3333_4444, "{kind:?}");
+		assert_eq!(cpu.regs[REG_ESI], 0x5555_6666, "{kind:?}");
+		assert_eq!(cpu.regs[REG_EDI], 0x7777_8888, "{kind:?}");
+		assert_eq!(vm.heap_calls.len(), 1, "{kind:?}");
+		let (desc, entry_eip, got_pop, ret_eip, got_args) = vm.heap_calls[0];
+		assert_eq!(
+			(desc, entry_eip, got_pop, ret_eip),
+			(want_desc, EXPORT_EIP, pop_bytes, RETURN_EIP),
+			"{kind:?}"
+		);
+		assert_eq!(&got_args[..args.len()], args, "{kind:?}");
+	}
+
+	// RtlSizeHeap inline fast path computes (Size << 3) - UnusedBytes without
+	// hitting the native bridge, and falls through to the bridge on special
+	// headers or low/unaligned pointers.
+	let (cpu, stop, vm) = h.call_vm(
+		&mut mem,
+		FastExport::RtlSizeHeap,
+		&[heap, 0, block_ptr],
+		|_, vm| {
+			vm.heap_ret = 0xDEAD_BEEF;
+		},
+	);
+	assert!(matches!(stop, VmStop::Exit(e) if e.reason == EXIT_UNSIMULATE));
+	assert_eq!(cpu.regs[REG_EAX], 9 * 8 - 11);
+	assert_eq!(cpu.regs[REG_ESP], STACK_TOP - 0x40 + 16);
+	assert!(
+		vm.heap_calls.is_empty(),
+		"regular busy block must stay inline"
+	);
+
+	type SizeFallback = (&'static str, fn(&mut TestMem, u32), u32);
+	let size_fallbacks: &[SizeFallback] = &[
+		("null_ptr", |_, _| {}, 0),
+		("unaligned", |_, _| {}, block_ptr + 4),
+		("not_busy", |m, p| m.write_u8(p - 3, 0x00), block_ptr),
+		("virtual_alloc", |m, p| m.write_u8(p - 3, 0x09), block_ptr),
+		("lfh_conv", |m, p| m.write_u8(p - 4, 0xFE), block_ptr),
+		("lfh_idx", |m, p| m.write_u8(p - 4, 0xFF), block_ptr),
+		("unused_ff", |m, p| m.write_u8(p - 2, 0xFF), block_ptr),
+	];
+	for &(label, mutate, ptr) in size_fallbacks {
+		mem.write_u16(block_ptr - 8, 9);
+		mem.write_u8(block_ptr - 4, 0);
+		mem.write_u8(block_ptr - 3, 0x01);
+		mem.write_u8(block_ptr - 2, 11);
+		mutate(&mut mem, block_ptr);
+		let (cpu, stop, vm) = h.call_vm(
+			&mut mem,
+			FastExport::RtlSizeHeap,
+			&[heap, 0, ptr],
+			|_, vm| {
+				vm.heap_ret = 0x1234;
+			},
+		);
+		assert!(
+			matches!(stop, VmStop::Exit(e) if e.reason == EXIT_UNSIMULATE),
+			"{label}"
+		);
+		assert_eq!(cpu.regs[REG_EAX], 0x1234, "{label}");
+		assert_eq!(vm.heap_calls.len(), 1, "{label}");
+	}
+
+	// Cache-flush bailout exits via EXIT_DISPATCH to ret_eip with updated
+	// EAX/ESP.
+	let (cpu, stop, _) = h.call_vm(
+		&mut mem,
+		FastExport::RtlAllocateHeap,
+		&[heap, 0, 64],
+		|_, vm| {
+			vm.heap_ret = 0x0050_0000;
+			vm.heap_flush_bail = true;
+		},
+	);
+	assert!(
+		matches!(stop, VmStop::Exit(e) if e.reason == EXIT_DISPATCH && e.next_eip == RETURN_EIP)
+	);
+	assert_eq!(cpu.regs[REG_EAX], 0x0050_0000);
+	assert_eq!(cpu.regs[REG_ESP], STACK_TOP - 0x40 + 16);
+
+	// Uncaught native exception exits via EXIT_NATIVE_EXC at EXPORT_EIP without
+	// popping ESP.
+	let (cpu, stop, _) = h.call_vm(
+		&mut mem,
+		FastExport::RtlAllocateHeap,
+		&[heap, 4, 0x7FFF_0000],
+		|_, vm| {
+			vm.heap_exc_bail = true;
+		},
+	);
+	assert!(
+		matches!(stop, VmStop::Exit(e) if e.reason == EXIT_NATIVE_EXC && e.next_eip == EXPORT_EIP)
+	);
+	assert_eq!(cpu.regs[REG_ESP], STACK_TOP - 0x40);
+
+	// RtlFreeHeap(..., NULL) short-circuits to TRUE without touching HeapHandle
+	// or bridge.
+	for bad_heap in [0u32, 0x0010_0000] {
+		let (cpu, stop, vm) = h.call_vm(
+			&mut mem,
+			FastExport::RtlFreeHeap,
+			&[bad_heap, 0, 0],
+			|_, _| {},
+		);
+		assert!(matches!(stop, VmStop::Exit(e) if e.reason == EXIT_UNSIMULATE));
+		assert_eq!(cpu.regs[REG_EAX], 1);
+		assert_eq!(cpu.regs[REG_ESP], STACK_TOP - 0x40 + 16);
+		assert!(vm.heap_calls.is_empty());
+	}
+
+	// RtlReAllocateHeap(..., NULL, size) bails cleanly without faulting on bad
+	// HeapHandle.
+	let (_, stop, vm) = h.call_vm(
+		&mut mem,
+		FastExport::RtlReAllocateHeap,
+		&[0x0010_0000, 0, 0, 64],
+		|_, _| {},
+	);
+	assert!(matches!(stop, VmStop::Exit(e) if e.reason == EXIT_INTERPRET));
+	assert!(vm.heap_calls.is_empty());
+
+	// Every compatibility guard must bail to EXIT_INTERPRET without calling the
+	// bridge.
+	for bad_heap in [0u32, heap + 1] {
+		let (_, stop, vm) = h.call_vm(
+			&mut mem,
+			FastExport::RtlAllocateHeap,
+			&[bad_heap, 0, 32],
+			|_, _| {},
+		);
+		assert!(matches!(stop, VmStop::Exit(e) if e.reason == EXIT_INTERPRET));
+		assert!(vm.heap_calls.is_empty());
+	}
+
+	// FrontEndHeapType == 0 (no lookaside) is valid, 2 (LFH) must bail.
+	mem.write_u8(heap + 0x586, 0);
+	let (_, stop, vm) = h.call_vm(
+		&mut mem,
+		FastExport::RtlAllocateHeap,
+		&[heap, 0, 32],
+		|_, _| {},
+	);
+	assert!(matches!(stop, VmStop::Exit(e) if e.reason == EXIT_UNSIMULATE));
+	assert_eq!(vm.heap_calls.len(), 1);
+
+	type HeapMutation = (&'static str, fn(&mut TestMem, u32), u32);
+	let mutations: &[HeapMutation] = &[
+		("bad_sig", |m, h| m.write_u32(h + 0x08, 0x1234_5678), 0),
+		(
+			"commit_routine",
+			|m, h| m.write_u32(h + 0x57C, 0x0040_1234),
+			0,
+		),
+		("lfh", |m, h| m.write_u8(h + 0x586, 2), 0),
+		("force_debug", |m, h| m.write_u32(h + 0x10, 0x4000_0000), 0),
+		(
+			"force_page_heap",
+			|m, h| m.write_u32(h + 0x10, 0x0100_0000),
+			0,
+		),
+		("caller_tag", |_, _| {}, 1 << 18),
+		("caller_tracing", |_, _| {}, 0x0002_0000),
+		("tag_entries", |m, h| m.write_u32(h + 0x38, 0x0040_5000), 0),
+		("pseudo_tags", |m, h| m.write_u32(h + 0x174, 0x0040_6000), 0),
+	];
+	for &(label, mutate, flags) in mutations {
+		init_fake_heap(&mut mem, heap);
+		mutate(&mut mem, heap);
+		let (_, stop, vm) = h.call_vm(
+			&mut mem,
+			FastExport::RtlAllocateHeap,
+			&[heap, flags, 32],
+			|_, _| {},
+		);
+		assert!(
+			matches!(stop, VmStop::Exit(e) if e.reason == EXIT_INTERPRET),
+			"{label}"
+		);
+		assert!(vm.heap_calls.is_empty(), "{label}");
+	}
+
+	// Unmapped HeapHandle (RtlAllocateHeap) and unmapped aligned BaseAddress
+	// (RtlSizeHeap) both fault in the JIT stub and roll back cleanly to
+	// EXPORT_EIP.
+	for (kind, arg0, arg2) in [
+		(FastExport::RtlAllocateHeap, 0x0010_0000u32, 32u32),
+		(FastExport::RtlSizeHeap, heap, 0x0010_0000u32),
+	] {
+		init_fake_heap(&mut mem, heap);
+		let stub = compile_fast_export(EXPORT_EIP, kind, &h.leaves, h.heap.as_ref());
+		h.cache.flush_all();
+		let entry = h.cache.install_block(stub, |_, _| {}).unwrap();
+		let sp = STACK_TOP - 0x40;
+		mem.write_u32(sp, RETURN_EIP);
+		mem.write_u32(sp + 4, arg0);
+		mem.write_u32(sp + 8, 0);
+		mem.write_u32(sp + 12, arg2);
+		let dispatch = unsafe {
+			core::slice::from_raw_parts(h.cache.dispatch_table_ptr(), DISPATCH_TABLE_LEN)
+		};
+		let mut vm = PpcVm::default();
+		let mut cpu = CpuState::new(sp, TEB_ADDR);
+		cpu.regs[REG_EBX] = 0x1111_2222;
+		let VmStop::Fault { iar } =
+			vm.run(entry, &mut cpu, &mut mem, h.cache.code_slice(), dispatch)
+		else {
+			panic!("expected fault for {kind:?}");
+		};
+		let ctx = ContextPpc {
+			gpr: vm.gpr,
+			iar,
+			lr: vm.lr,
+			..unsafe { core::mem::zeroed() }
+		};
+		assert!(h.cache.rollback_context(&mut cpu, &ctx, &[]), "{kind:?}");
+		assert_eq!(cpu.eip, EXPORT_EIP, "{kind:?}");
+		assert_eq!(cpu.regs[REG_ESP], sp, "{kind:?}");
+		assert_eq!(cpu.regs[REG_EBX], 0x1111_2222, "{kind:?}");
+	}
+
+	// FastDll::Ntdll gates heap exports on include_heap.
+	assert_eq!(FastDll::Ntdll.match_export(b"RtlAllocateHeap", false), None);
+	assert_eq!(
+		FastDll::Ntdll.match_export(b"RtlAllocateHeap", true),
+		Some(FastExport::RtlAllocateHeap)
+	);
+	assert_eq!(
+		FastDll::Kernel32.match_export(b"GetProcessHeap", false),
+		Some(FastExport::GetProcessHeap)
+	);
 }

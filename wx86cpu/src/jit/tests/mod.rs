@@ -42,6 +42,7 @@ const VM_CMPXCHG64_END: u32 = 0x7D00_0100;
 const VM_SYSCALL_VA: u32 = 0x7E00_0000;
 const VM_SYSCALL_END: u32 = 0x7E00_0100;
 const VM_LEAF_VA: u32 = 0x7F00_0000;
+const VM_FAST_HEAP_VA: u32 = 0x7F80_0000;
 
 struct TestMem {
 	ram: Vec<u8>,
@@ -127,6 +128,10 @@ struct PpcVm {
 	syscalls: Vec<(u32, Vec<u32>)>,
 	syscall_ret: u32,
 	syscall_flush_bail: bool,
+	heap_calls: Vec<(u32, u32, u32, u32, [u32; 5])>,
+	heap_ret: u32,
+	heap_flush_bail: bool,
+	heap_exc_bail: bool,
 	tick_low: u32,
 	tick_mult: u32,
 	leaf_code: Vec<u32>,
@@ -450,6 +455,47 @@ impl PpcVm {
 					self.pc = VM_EXIT_VA;
 				} else {
 					self.pc = self.lr;
+				}
+				continue;
+			}
+
+			if self.pc == VM_FAST_HEAP_VA {
+				let args = [
+					self.gpr[3],
+					self.gpr[4],
+					self.gpr[5],
+					self.gpr[6],
+					self.gpr[7],
+				];
+				let desc = self.gpr[8];
+				let entry_eip = self.gpr[9];
+				let pop_bytes = self.gpr[10];
+				let ret_eip = self.gpr[11];
+				self.heap_calls
+					.push((desc, entry_eip, pop_bytes, ret_eip, args));
+				self.gpr[0] = 0xDEAD_0000;
+				for (r, slot) in self.gpr.iter_mut().enumerate().take(13).skip(6) {
+					*slot = 0xDEAD_0000 | (r as u32);
+				}
+				self.cr = 0xA5A5_A5A5;
+				self.ctr = 0xDEAD_C700;
+				if self.heap_exc_bail {
+					self.gpr[3] = entry_eip;
+					self.gpr[4] = crate::jit::EXIT_NATIVE_EXC;
+					self.gpr[5] = 0;
+					self.pc = VM_EXIT_VA;
+				} else {
+					self.gpr[crate::jit::ppc::R_EAX as usize] = self.heap_ret;
+					self.gpr[crate::jit::ppc::R_ESP as usize] =
+						self.gpr[crate::jit::ppc::R_ESP as usize].wrapping_add(pop_bytes);
+					self.gpr[3] = ret_eip;
+					if self.heap_flush_bail {
+						self.gpr[4] = crate::jit::EXIT_DISPATCH;
+						self.gpr[5] = 0;
+						self.pc = VM_EXIT_VA;
+					} else {
+						self.pc = self.lr;
+					}
 				}
 				continue;
 			}

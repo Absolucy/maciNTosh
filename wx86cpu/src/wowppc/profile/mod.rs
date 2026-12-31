@@ -42,7 +42,7 @@ counters!(
 	SKIP, RACE, FAIL, LLVM, PTIM, ATIM, JTIM, ITIM, AINS, JINS, ABYT, JBYT
 );
 
-pub(crate) static EXITS: [Counter; 6] = [const { Counter(AtomicU32::new(0)) }; 6];
+pub(crate) static EXITS: [Counter; 7] = [const { Counter(AtomicU32::new(0)) }; 7];
 static SERVICES: [Counter; 1024] = [const { Counter(AtomicU32::new(0)) }; 1024];
 
 pub(crate) fn syscall(num: u32) {

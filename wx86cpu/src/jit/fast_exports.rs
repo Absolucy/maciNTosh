@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! Native PowerPC fast paths for stateless hot exports in x86 `ntdll.dll`,
+//! Native PowerPC fast paths for hot exports in x86 `ntdll.dll`,
 //! `msvcrt.dll`, and `kernel32.dll`.
 //!
 //! Group A exports emit short inline PPC blocks directly into `JitCache`.
@@ -8,6 +8,8 @@
 //! persistent executable page (`LeafLibrary`), invoked from `JitCache` via
 //! `bctrl` with `r14..r31` and `LR` preserved so bad-pointer faults unwind
 //! cleanly to the x86 export entry address.
+//! Group C heap exports guard XP SP1 `HEAP` invariants and dispatch through
+//! `..wowppc_fast_heap` straight into native PowerPC `ntdll.dll`.
 
 extern crate alloc;
 
@@ -54,7 +56,7 @@ impl FastDll {
 	}
 
 	#[must_use]
-	pub fn match_export(self, name: &[u8]) -> Option<FastExport> {
+	pub fn match_export(self, name: &[u8], include_heap: bool) -> Option<FastExport> {
 		match self {
 			Self::Ntdll => match name {
 				b"memcpy" | b"memmove" => Some(FastExport::Memcpy),
@@ -84,6 +86,15 @@ impl FastDll {
 				b"RtlLeaveCriticalSection" => Some(FastExport::RtlLeaveCriticalSection),
 				b"RtlTryEnterCriticalSection" => Some(FastExport::RtlTryEnterCriticalSection),
 				b"RtlFirstEntrySList" => Some(FastExport::RtlFirstEntrySList),
+				b"RtlAllocateHeap" if include_heap => Some(FastExport::RtlAllocateHeap),
+				b"RtlFreeHeap" if include_heap => Some(FastExport::RtlFreeHeap),
+				b"RtlReAllocateHeap" if include_heap => Some(FastExport::RtlReAllocateHeap),
+				b"RtlSizeHeap" if include_heap => Some(FastExport::RtlSizeHeap),
+				b"RtlLockHeap" if include_heap => Some(FastExport::RtlLockHeap),
+				b"RtlUnlockHeap" if include_heap => Some(FastExport::RtlUnlockHeap),
+				b"RtlGetUserInfoHeap" if include_heap => Some(FastExport::RtlGetUserInfoHeap),
+				b"RtlSetUserValueHeap" if include_heap => Some(FastExport::RtlSetUserValueHeap),
+				b"RtlSetUserFlagsHeap" if include_heap => Some(FastExport::RtlSetUserFlagsHeap),
 				_ => None,
 			},
 			// Exclude locale-sensitive CRT functions like _stricmp.
@@ -106,11 +117,12 @@ impl FastDll {
 				_ => None,
 			},
 			// Forwarded exports (EnterCriticalSection, GetLastError,
-			// RtlMoveMemory, etc.) resolve straight to ntdll.dll and are
-			// skipped as forwarders here.
+			// HeapAlloc/Free/ReAlloc/Size, RtlMoveMemory, etc.) resolve
+			// straight to ntdll.dll and are skipped as forwarders here.
 			Self::Kernel32 => match name {
 				b"GetCurrentProcessId" => Some(FastExport::GetCurrentProcessId),
 				b"GetCurrentThreadId" => Some(FastExport::GetCurrentThreadId),
+				b"GetProcessHeap" => Some(FastExport::GetProcessHeap),
 				b"GetTickCount" => Some(FastExport::GetTickCount),
 				b"TlsGetValue" => Some(FastExport::TlsGetValue),
 				b"TlsSetValue" => Some(FastExport::TlsSetValue),
@@ -132,6 +144,7 @@ pub enum FastExport {
 	RtlSetLastWin32Error,
 	GetCurrentProcessId,
 	GetCurrentThreadId,
+	GetProcessHeap,
 	GetTickCount,
 	TlsGetValue,
 	TlsSetValue,
@@ -166,6 +179,32 @@ pub enum FastExport {
 	RtlFillMemoryUlong,
 	RtlCompareMemory,
 	RtlCompareMemoryUlong,
+	// Group C: native PowerPC ntdll.dll heap calls via ..wowppc_fast_heap
+	RtlAllocateHeap,
+	RtlFreeHeap,
+	RtlReAllocateHeap,
+	RtlSizeHeap,
+	RtlLockHeap,
+	RtlUnlockHeap,
+	RtlGetUserInfoHeap,
+	RtlSetUserValueHeap,
+	RtlSetUserFlagsHeap,
+}
+
+/// Native PowerPC bridge entry and snapped `ntdll.dll` function descriptors
+/// for Group C heap exports.
+#[derive(Clone, Copy)]
+pub struct FastHeapAddresses {
+	pub bridge_code: u32,
+	pub rtl_allocate_heap: u32,
+	pub rtl_free_heap: u32,
+	pub rtl_reallocate_heap: u32,
+	pub rtl_size_heap: u32,
+	pub rtl_lock_heap: u32,
+	pub rtl_unlock_heap: u32,
+	pub rtl_get_user_info_heap: u32,
+	pub rtl_set_user_value_heap: u32,
+	pub rtl_set_user_flags_heap: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -1202,6 +1241,220 @@ impl StubBuilder {
 		self.em.mr(R_S0, R_S1);
 		self.emit_return(pop_bytes)
 	}
+
+	/// Guards XP SP1 `HEAP` compatibility invariants and dispatches through
+	/// `..wowppc_fast_heap` straight to native PPC `ntdll!Rtl*Heap`.
+	///
+	/// Register contract on entry to `..wowppc_fast_heap`:
+	/// - `r3..r7` (`R_S0..R_S4`): up to 5 x86 stdcall arguments
+	/// - `r8` (`R_S5`): native PPC `ntdll.dll` descriptor pointer
+	/// - `r9` (`R_S6`): x86 `entry_eip`
+	/// - `r10` (`R_S7`): `pop_bytes = (argc + 1) * 4`
+	/// - `r11` (`R_S8`): x86 `ret_eip` (from `[R_ESP + 0]`)
+	fn emit_native_heap_call(
+		&mut self,
+		bridge_code: u32,
+		desc_va: u32,
+		argc: u8,
+		has_flags_arg: bool,
+		fast_case: HeapFastCase,
+	) -> DispatchFixup {
+		// XP SP1 32-bit HEAP layout offsets (verified identical on x86 and
+		// PPC):   +0x08 Signature (0xEEFFEEFF)
+		//   +0x0C Flags
+		//   +0x10 ForceFlags
+		//   +0x38 TagEntries
+		//   +0x174 PseudoTagEntries
+		//   +0x57C CommitRoutine
+		//   +0x586 FrontEndHeapType (0 = none, 1 = lookaside, 2 = LFH)
+		// Bits 17..30 (0x7FFE_0000) cover HEAP_DEBUG_FLAGS | HEAP_TAG_MASK.
+		const HEAP_SIGNATURE: u32 = 0xEEFF_EEFF;
+		const HEAP_OFF_SIGNATURE: i16 = 0x08;
+		const HEAP_OFF_FLAGS: i16 = 0x0C;
+		const HEAP_OFF_FORCE_FLAGS: i16 = 0x10;
+		const HEAP_OFF_TAG_ENTRIES: i16 = 0x38;
+		const HEAP_OFF_PSEUDO_TAG_ENTRIES: i16 = 0x174;
+		const HEAP_OFF_COMMIT_ROUTINE: i16 = 0x57C;
+		const HEAP_OFF_FRONTEND_TYPE: i16 = 0x586;
+
+		self.guard_aligned(R_ESP);
+
+		// RtlFreeHeap(h, flags, NULL) returns TRUE and
+		// RtlReAllocateHeap(h, flags, NULL, size) returns NULL without touching
+		// HeapHandle. Handle arg 2 (BaseAddress) before loading Heap fields.
+		let mut ret_true_branch = None;
+		match fast_case {
+			HeapFastCase::None | HeapFastCase::InlineSize => {}
+			HeapFastCase::FreeNullTrue => {
+				self.fault();
+				self.em.lwz(R_S2, R_ESP, 12);
+				self.em.cmpwi(R_S2, 0);
+				ret_true_branch = Some(self.em.beq_placeholder());
+			}
+			HeapFastCase::ReallocNullBail => {
+				self.fault();
+				self.em.lwz(R_S2, R_ESP, 12);
+				self.em.cmpwi(R_S2, 0);
+				let bail = self.em.beq_placeholder();
+				self.cold_exits.push(bail);
+			}
+		}
+
+		// Load arg 0 (HeapHandle) and optional arg 1 (Flags).
+		self.fault();
+		self.em.lwz(R_S0, R_ESP, 4);
+		if has_flags_arg {
+			self.fault();
+			self.em.lwz(R_S1, R_ESP, 8);
+		}
+
+		// Reject NULL or unaligned HeapHandle before touching heap fields.
+		self.em.cmpwi(R_S0, 0);
+		let null_heap = self.em.beq_placeholder();
+		self.cold_exits.push(null_heap);
+		self.guard_aligned(R_S0);
+
+		// Check Signature first so bogus pointers bail before probing +0x57C.
+		self.fault();
+		self.em.lwz(R_S5, R_S0, HEAP_OFF_SIGNATURE);
+		self.em.li32(R_S6, HEAP_SIGNATURE);
+		self.em.cmpw(R_S5, R_S6);
+		let bad_sig = self.em.bne_placeholder();
+		self.cold_exits.push(bad_sig);
+
+		// Bail on custom x86 CommitRoutine callbacks.
+		self.fault();
+		self.em.lwz(R_S5, R_S0, HEAP_OFF_COMMIT_ROUTINE);
+		self.em.cmpwi(R_S5, 0);
+		let has_commit = self.em.bne_placeholder();
+		self.cold_exits.push(has_commit);
+
+		// Bail on LFH (FrontEndHeapType == 2), which reads x86
+		// RtlpHeapMaxAffinity.
+		self.fault();
+		self.em.lbz(R_S5, R_S0, HEAP_OFF_FRONTEND_TYPE);
+		self.em.cmplwi(R_S5, 1);
+		let is_lfh = self.em.bc_placeholder(BO_TRUE, CR0_GT);
+		self.cold_exits.push(is_lfh);
+
+		// Bail on debug, page-heap, tracing, or tagging flags.
+		self.fault();
+		self.em.lwz(R_S5, R_S0, HEAP_OFF_FORCE_FLAGS);
+		if has_flags_arg {
+			self.em.or(R_S5, R_S5, R_S1);
+		} else {
+			self.fault();
+			self.em.lwz(R_S6, R_S0, HEAP_OFF_FLAGS);
+			self.em.or(R_S5, R_S5, R_S6);
+		}
+		self.em.andis_dot(R_ZERO, R_S5, 0x7FFE);
+		let debug_or_tag = self.em.bne_placeholder();
+		self.cold_exits.push(debug_or_tag);
+
+		// Bail when per-heap tag or pseudo-tag tables are active.
+		self.fault();
+		self.em.lwz(R_S5, R_S0, HEAP_OFF_TAG_ENTRIES);
+		self.em.cmpwi(R_S5, 0);
+		let has_tags = self.em.bne_placeholder();
+		self.cold_exits.push(has_tags);
+
+		self.fault();
+		self.em.lwz(R_S5, R_S0, HEAP_OFF_PSEUDO_TAG_ENTRIES);
+		self.em.cmpwi(R_S5, 0);
+		let has_pseudo = self.em.bne_placeholder();
+		self.cold_exits.push(has_pseudo);
+
+		// Load remaining arguments (r5 already loaded if FreeNullTrue /
+		// ReallocNullBail).
+		if argc >= 3 && matches!(fast_case, HeapFastCase::None | HeapFastCase::InlineSize) {
+			self.fault();
+			self.em.lwz(R_S2, R_ESP, 12);
+		}
+		if argc >= 4 {
+			self.fault();
+			self.em.lwz(R_S3, R_ESP, 16);
+		}
+		if argc >= 5 {
+			self.fault();
+			self.em.lwz(R_S4, R_ESP, 20);
+		}
+
+		// RtlSizeHeap takes no lock; regular busy blocks (non-virtual, non-LFH,
+		// UnusedBytes < 0xFF) compute `(Size << 3) - UnusedBytes` right here.
+		let mut inline_size_done = None;
+		if matches!(fast_case, HeapFastCase::InlineSize) {
+			self.em.cmplwi(R_S2, 8);
+			let slow_low = self.em.blt_placeholder();
+			self.em.andi_dot(R_ZERO, R_S2, 7);
+			let slow_align = self.em.bne_placeholder();
+			self.fault();
+			self.em.lbz(R_S5, R_S2, -3);
+			self.em.andi_dot(R_S5, R_S5, 0x09);
+			self.em.cmplwi(R_S5, 1);
+			let slow_flags = self.em.bne_placeholder();
+			self.fault();
+			self.em.lbz(R_S5, R_S2, -4);
+			self.em.cmplwi(R_S5, 0xFE);
+			let slow_seg = self.em.bc_placeholder(BO_FALSE, CR0_LT);
+			self.fault();
+			self.em.lbz(R_S6, R_S2, -2);
+			self.em.cmplwi(R_S6, 0xFF);
+			let slow_unused = self.em.beq_placeholder();
+			self.fault();
+			self.em.lhz(R_S7, R_S2, -8);
+			self.fault();
+			self.em.lwz(R_S0, R_ESP, 0);
+			self.em.slwi(R_S7, R_S7, 3);
+			self.em.sub(R_EAX, R_S7, R_S6);
+			self.em.addi(R_ESP, R_ESP, (i16::from(argc) + 1) * 4);
+			inline_size_done = Some(self.em.b_placeholder());
+
+			self.em.patch_here(slow_low);
+			self.em.patch_here(slow_align);
+			self.em.patch_here(slow_flags);
+			self.em.patch_here(slow_seg);
+			self.em.patch_here(slow_unused);
+		}
+
+		// Load return address into r11 before entering the native call bridge.
+		self.fault();
+		self.em.lwz(R_S8, R_ESP, 0);
+		self.em.li32(R_S5, desc_va);
+		self.em.li32(R_S6, self.entry_eip);
+		self.em.li(R_S7, (i16::from(argc) + 1) * 4);
+		self.em.li32(R_S9, bridge_code);
+		self.em.mtctr(R_S9);
+		self.em.bctrl();
+		self.em.mtlr(R_EXIT);
+
+		if let Some(ret_true) = ret_true_branch {
+			let skip_null = self.em.b_placeholder();
+			self.em.patch_here(ret_true);
+			self.fault();
+			self.em.lwz(R_S0, R_ESP, 0);
+			self.em.li(R_EAX, 1);
+			self.em.addi(R_ESP, R_ESP, (i16::from(argc) + 1) * 4);
+			self.em.patch_here(skip_null);
+		}
+		if let Some(done) = inline_size_done {
+			self.em.patch_here(done);
+		}
+
+		let word = self.em.len();
+		self.em.nop();
+		DispatchFixup {
+			word,
+			is_return: true,
+		}
+	}
+}
+
+#[derive(Clone, Copy)]
+enum HeapFastCase {
+	None,
+	FreeNullTrue,
+	ReallocNullBail,
+	InlineSize,
 }
 
 #[derive(Clone, Copy)]
@@ -1219,6 +1472,7 @@ pub fn compile_fast_export(
 	entry_eip: u32,
 	kind: FastExport,
 	leaves: &LeafAddresses,
+	heap: Option<&FastHeapAddresses>,
 ) -> CompiledBlockBuf {
 	let mut s = StubBuilder::new(entry_eip);
 	let dispatch = match kind {
@@ -1250,6 +1504,14 @@ pub fn compile_fast_export(
 			s.fault();
 			s.em.lwz(R_S0, R_ESP, 0);
 			s.em.lwz(R_EAX, R_FSBASE, 0x24);
+			s.emit_return(0)
+		}
+		FastExport::GetProcessHeap => {
+			s.guard_aligned(R_ESP);
+			s.fault();
+			s.em.lwz(R_S0, R_ESP, 0);
+			s.em.lwz(R_S1, R_FSBASE, 0x30); // TEB->ProcessEnvironmentBlock
+			s.em.lwz(R_EAX, R_S1, 0x18); // PEB->ProcessHeap
 			s.emit_return(0)
 		}
 		FastExport::GetTickCount => {
@@ -1622,6 +1884,62 @@ pub fn compile_fast_export(
 		FastExport::RtlCompareMemoryUlong => {
 			s.emit_leaf_call(leaves.get(LeafId::CompareUlong), LeafArgs::Three, true, 12)
 		}
+
+		// Group C: native PowerPC ntdll.dll heap calls
+		FastExport::RtlAllocateHeap
+		| FastExport::RtlFreeHeap
+		| FastExport::RtlReAllocateHeap
+		| FastExport::RtlSizeHeap
+		| FastExport::RtlLockHeap
+		| FastExport::RtlUnlockHeap
+		| FastExport::RtlGetUserInfoHeap
+		| FastExport::RtlSetUserValueHeap
+		| FastExport::RtlSetUserFlagsHeap => {
+			let Some(heap) = heap else {
+				let cold_offset = s.em.len();
+				s.em.li32(R_S0, entry_eip);
+				s.em.li(R_S1, EXIT_INTERPRET as i16);
+				s.em.li(R_S2, 0);
+				s.em.blr();
+				return CompiledBlockBuf {
+					entry_eip,
+					end_eip: entry_eip.wrapping_add(1),
+					code: s.em.code,
+					cold_offset,
+					faults: s.faults,
+					chain_slots: Vec::new(),
+					dispatch: None,
+				};
+			};
+			let (desc, argc, has_flags, fast_case) = match kind {
+				FastExport::RtlAllocateHeap => {
+					(heap.rtl_allocate_heap, 3, true, HeapFastCase::None)
+				}
+				FastExport::RtlFreeHeap => {
+					(heap.rtl_free_heap, 3, true, HeapFastCase::FreeNullTrue)
+				}
+				FastExport::RtlReAllocateHeap => (
+					heap.rtl_reallocate_heap,
+					4,
+					true,
+					HeapFastCase::ReallocNullBail,
+				),
+				FastExport::RtlSizeHeap => (heap.rtl_size_heap, 3, true, HeapFastCase::InlineSize),
+				FastExport::RtlLockHeap => (heap.rtl_lock_heap, 1, false, HeapFastCase::None),
+				FastExport::RtlUnlockHeap => (heap.rtl_unlock_heap, 1, false, HeapFastCase::None),
+				FastExport::RtlGetUserInfoHeap => {
+					(heap.rtl_get_user_info_heap, 5, true, HeapFastCase::None)
+				}
+				FastExport::RtlSetUserValueHeap => {
+					(heap.rtl_set_user_value_heap, 4, true, HeapFastCase::None)
+				}
+				FastExport::RtlSetUserFlagsHeap => {
+					(heap.rtl_set_user_flags_heap, 5, true, HeapFastCase::None)
+				}
+				_ => unreachable!(),
+			};
+			s.emit_native_heap_call(heap.bridge_code, desc, argc, has_flags, fast_case)
+		}
 	};
 	s.finish(dispatch)
 }
@@ -1695,7 +2013,13 @@ impl FastExportTable {
 
 	/// Scans a mapped PE32 image's export directory and registers all matching
 	/// non-forwarded fast exports for `dll`. Returns the number added/updated.
-	pub fn register_pe_exports(&mut self, mem: &impl Memory, base: u32, dll: FastDll) -> usize {
+	pub fn register_pe_exports(
+		&mut self,
+		mem: &impl Memory,
+		base: u32,
+		dll: FastDll,
+		include_heap: bool,
+	) -> usize {
 		if base < 0x0001_0000 || mem.read_u16(base) != 0x5A4D {
 			return 0;
 		}
@@ -1736,7 +2060,7 @@ impl FastExportTable {
 			if len == name_buf.len() {
 				continue;
 			}
-			let Some(kind) = dll.match_export(&name_buf[..len]) else {
+			let Some(kind) = dll.match_export(&name_buf[..len], include_heap) else {
 				continue;
 			};
 			let ord = u32::from(mem.read_u16(ords.wrapping_add(i.wrapping_mul(2))));

@@ -11,11 +11,12 @@ use crate::{
 	},
 	jit::{
 		BLOCK_BUDGET, CODE_CACHE_BYTES, ContextPpc, EXIT_BOP, EXIT_CHAIN, EXIT_INTERPRET,
-		EXIT_UNSIMULATE, JitHelpers,
+		EXIT_NATIVE_EXC, EXIT_UNSIMULATE, JitHelpers,
 		cache::{JitCache, MrswLock},
 		compile::{CompileOutcome, compile_block},
 		fast_exports::{
-			FastDll, FastExportTable, LeafAddresses, build_leaf_library, compile_fast_export,
+			FastDll, FastExportTable, FastHeapAddresses, LeafAddresses, build_leaf_library,
+			compile_fast_export,
 		},
 		trampoline::{flush_icache_range, jit_enter_ppc, materialize_flags_code_addr},
 	},
@@ -37,7 +38,7 @@ use crate::{
 		TEB_STACK_LIMIT_OFFSET, TEB_VDM_OFFSET, USER_PFN_COUNT, UserPfnTable, VIEW_SHARE,
 		X86Context,
 		dispatch::{IN_AOT, IN_JIT, run_aot, step_gate},
-		image,
+		heap, image,
 		nt::{
 			DbgPrint, NtAllocateVirtualMemory, NtCallbackReturn, NtDelayExecution,
 			NtProtectVirtualMemory, NtTerminateProcess, NtUnmapViewOfSection, NtYieldExecution,
@@ -258,6 +259,7 @@ static mut JIT_CACHE: Option<JitCache> = None;
 static mut AOT_REGISTRY: Option<AotRegistry> = None;
 static CACHE_GENERATION: AtomicU32 = AtomicU32::new(1);
 static mut LEAF_ADDRS: Option<LeafAddresses> = None;
+static mut FAST_HEAP_ADDRS: Option<FastHeapAddresses> = None;
 static mut FAST_EXPORTS: FastExportTable = FastExportTable::new();
 static mut FAST_SC_CTX: FastSyscallCtx = FastSyscallCtx {
 	lock_state: core::ptr::null(),
@@ -682,6 +684,10 @@ pub struct WowPpcThread {
 	pub cpu: CpuState,
 	pub stack_limit: u32,
 	pub stack_base: u32,
+	pub native_stack_limit: u32,
+	pub native_stack_base: u32,
+	pub in_native_call: u32,
+	pub native_exc: ExceptionRecord,
 	pub recovery: *mut PpcRecoveryFrame,
 	pub force_interpret_one: bool,
 	pub pfn_ret_stack: [u32; 8],
@@ -779,7 +785,7 @@ unsafe fn probe_aot(eip: u32, epoch: u32) -> bool {
 		.filter(|&d| !matches!(d, FastDll::Ntdll))
 		.map(|dll| {
 			let mut tmp = FastExportTable::new();
-			tmp.register_pe_exports(&NativeMemory, probe.range.start, dll);
+			tmp.register_pe_exports(&NativeMemory, probe.range.start, dll, false);
 			tmp
 		});
 	unsafe { lock_write_nt() };
@@ -1346,6 +1352,18 @@ unsafe extern "C" fn sim_loop_body(raw_arg: *mut c_void) {
 						pending_chain = Some((generation, exit.payload as usize, exit.next_eip));
 						continue;
 					}
+					EXIT_NATIVE_EXC => {
+						let mut er = unsafe { (*thread_ptr).native_exc };
+						// Clear unwind bits so x86 SEH treats this as a fresh
+						// first-chance exception at the intercepted export
+						// entry.
+						er.exception_flags &= !0x66;
+						er.exception_address = cpu.eip;
+						unsafe {
+							dispatch_x86_exception(cpu, &er);
+						}
+						continue;
+					}
 					EXIT_INTERPRET => {}
 					_ => continue,
 				}
@@ -1388,7 +1406,8 @@ unsafe extern "C" fn sim_loop_body(raw_arg: *mut c_void) {
 				} else if let Some(kind) = fast_kind
 					&& let Some(leaves) = unsafe { (*core::ptr::addr_of!(LEAF_ADDRS)).as_ref() }
 				{
-					CompileOutcome::Block(compile_fast_export(eip, kind, leaves))
+					let heap_addrs = unsafe { (*core::ptr::addr_of!(FAST_HEAP_ADDRS)).as_ref() };
+					CompileOutcome::Block(compile_fast_export(eip, kind, leaves, heap_addrs))
 				} else if packed {
 					#[cfg(feature = "hw-profile")]
 					let before = ticks();
@@ -1698,6 +1717,8 @@ unsafe fn enter_x86_ldr_init(
 	stack_limit: u32,
 	stack_base: u32,
 	dealloc_base: u32,
+	native_stack_limit: u32,
+	native_stack_base: u32,
 ) -> ! {
 	// Build x86 KiUserApcDispatcher stack layout:
 	//   [esp + 0x00] = LdrInitializeThunk
@@ -1725,6 +1746,10 @@ unsafe fn enter_x86_ldr_init(
 		cpu: CpuState::new(init_esp, teb as u32),
 		stack_limit,
 		stack_base,
+		native_stack_limit,
+		native_stack_base,
+		in_native_call: 0,
+		native_exc: ExceptionRecord::new(0, 0),
 		recovery: null_mut(),
 		force_interpret_one: false,
 		pfn_ret_stack: [0; 8],
@@ -1780,26 +1805,32 @@ pub unsafe extern "C" fn WowPpcLdrpInitialize(ppc_ctx: *mut u8) -> ! {
 	if !PROCESS_INITIALIZED.swap(true, Ordering::AcqRel) {
 		// Pre-commit 128 KiB of the native PPC stack without PAGE_GUARD before
 		// reassigning TEB->StackBase/StackLimit to the x86 stack, so win32k
-		// KeUserModeCallback probes on the native PPC stack never hit a guard
-		// page.
-		unsafe {
+		// KeUserModeCallback probes and native PPC SEH unwinds stay inside
+		// committed stack bounds.
+		let (native_stack_limit, native_stack_base) = unsafe {
 			let native_base = read_unaligned(teb.add(TEB_STACK_BASE_OFFSET).cast::<u32>());
+			let orig_limit = read_unaligned(teb.add(TEB_STACK_LIMIT_OFFSET).cast::<u32>());
 			let native_dealloc =
 				read_unaligned(teb.add(TEB_DEALLOCATION_STACK_OFFSET).cast::<u32>());
+			let mut native_limit = orig_limit;
 			if native_base > native_dealloc {
 				let want = (native_base - native_dealloc).min(0x0002_0000);
 				let mut commit_ptr = (native_base - want) as *mut c_void;
 				let mut commit_sz = want as usize;
-				let _ = NtAllocateVirtualMemory(
+				if NtAllocateVirtualMemory(
 					CURRENT_PROCESS,
 					&mut commit_ptr,
 					0,
 					&mut commit_sz,
 					MEM_COMMIT,
 					PAGE_READWRITE,
-				);
+				) >= 0
+				{
+					native_limit = native_limit.min(native_base - want);
+				}
 			}
-		}
+			(native_limit, native_base)
+		};
 
 		// Create wowppc's private heap BEFORE clearing PEB->FastPebLock /
 		// ProcessHeap.
@@ -1820,13 +1851,6 @@ pub unsafe extern "C" fn WowPpcLdrpInitialize(ppc_ctx: *mut u8) -> ! {
 				}
 			},
 		};
-		unsafe {
-			(*core::ptr::addr_of_mut!(FAST_EXPORTS)).register_pe_exports(
-				&NativeMemory,
-				ntdll_base,
-				FastDll::Ntdll,
-			);
-		}
 		let ldr_init = match unsafe { lookup_pe32_export(ntdll_base, b"LdrInitializeThunk") } {
 			Some(addr) => addr,
 			None => unsafe {
@@ -1892,6 +1916,22 @@ pub unsafe extern "C" fn WowPpcLdrpInitialize(ppc_ctx: *mut u8) -> ! {
 		unsafe {
 			reset_peb_for_x86(peb);
 		}
+		// Probe native PPC SEH module lookup after clearing PEB->Ldr so older
+		// ntdll.dll builds without the pctohdr WOWPPC fix gracefully fall back
+		// to x86 heap code instead of breaking unwind.
+		let heap_addrs = heap::resolve_fast_heap_addrs();
+		let use_native_heap = heap::native_seh_ready(&heap_addrs);
+		unsafe {
+			if use_native_heap {
+				*core::ptr::addr_of_mut!(FAST_HEAP_ADDRS) = Some(heap_addrs);
+			}
+			(*core::ptr::addr_of_mut!(FAST_EXPORTS)).register_pe_exports(
+				&NativeMemory,
+				ntdll_base,
+				FastDll::Ntdll,
+				use_native_heap,
+			);
+		}
 
 		let mut x86_ctx = X86Context::zeroed();
 		x86_ctx.core.context_flags =
@@ -1908,12 +1948,36 @@ pub unsafe extern "C" fn WowPpcLdrpInitialize(ppc_ctx: *mut u8) -> ! {
 		x86_ctx.core.seg_fs = u32::from(SEG_FS_DEFAULT);
 		x86_ctx.core.seg_gs = 0;
 
-		unsafe { enter_x86_ldr_init(teb, &x86_ctx, stack_limit, stack_base, dealloc_base) }
+		unsafe {
+			enter_x86_ldr_init(
+				teb,
+				&x86_ctx,
+				stack_limit,
+				stack_base,
+				dealloc_base,
+				native_stack_limit,
+				native_stack_base,
+			)
+		}
 	} else if let Some(pending) = unsafe { take_pending_thread_from_ctx(ppc_ctx) } {
+		let native_stack_base =
+			unsafe { read_unaligned(teb.add(TEB_STACK_BASE_OFFSET).cast::<u32>()) };
+		let native_stack_limit =
+			unsafe { read_unaligned(teb.add(TEB_STACK_LIMIT_OFFSET).cast::<u32>()) };
 		let dealloc_base = pending.x86_teb.stack_allocation_base as u32;
 		let stack_limit = pending.x86_teb.stack_limit as u32;
 		let stack_base = pending.x86_teb.stack_base as u32;
-		unsafe { enter_x86_ldr_init(teb, &pending.x86_ctx, stack_limit, stack_base, dealloc_base) }
+		unsafe {
+			enter_x86_ldr_init(
+				teb,
+				&pending.x86_ctx,
+				stack_limit,
+				stack_base,
+				dealloc_base,
+				native_stack_limit,
+				native_stack_base,
+			)
+		}
 	} else {
 		unsafe {
 			DbgPrint(
@@ -1954,6 +2018,11 @@ pub unsafe extern "C" fn WowPpcPrepareForException(
 		return 0;
 	}
 	let thread = unsafe { &mut *thread_ptr };
+	if thread.in_native_call != 0 {
+		// Let native PPC RtlDispatchException run __try/__except/__finally
+		// inside native ntdll.dll and our ..wowppc_fast_heap catch handler.
+		return 0;
+	}
 	if thread.recovery.is_null() {
 		return 0;
 	}

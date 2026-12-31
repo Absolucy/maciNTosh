@@ -5,6 +5,8 @@ pub(crate) mod dispatch;
 #[cfg(all(target_arch = "powerpc", target_os = "windows"))]
 pub mod exports;
 #[cfg(all(target_arch = "powerpc", target_os = "windows"))]
+pub mod heap;
+#[cfg(all(target_arch = "powerpc", target_os = "windows"))]
 mod image;
 pub mod path;
 #[cfg(feature = "hw-profile")]
@@ -665,6 +667,13 @@ pub mod nt {
 		) -> *mut c_void;
 		pub fn RtlAllocateHeap(heap: *mut c_void, flags: u32, size: usize) -> *mut c_void;
 		pub fn RtlFreeHeap(heap: *mut c_void, flags: u32, base: *mut c_void) -> u8;
+		pub fn RtlPcToFileHeader(pc: *const c_void, base_out: *mut *mut c_void) -> *mut c_void;
+		pub fn RtlUnwind(
+			target_frame: *mut c_void,
+			target_ip: *mut c_void,
+			exception_record: *mut c_void,
+			return_value: *mut c_void,
+		);
 		pub fn DbgPrint(fmt: *const u8, ...) -> u32;
 	}
 

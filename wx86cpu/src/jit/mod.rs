@@ -108,6 +108,7 @@ pub const EXIT_CHAIN: u32 = 2;
 pub const EXIT_INTERPRET: u32 = 3;
 pub const EXIT_BOP: u32 = 4;
 pub const EXIT_UNSIMULATE: u32 = 5;
+pub const EXIT_NATIVE_EXC: u32 = 6;
 
 /// Shared open-addressed block index. The JIT probes the same slots as Rust
 /// for indirect jumps, calls and returns. A zero PPC entry ends the search.
