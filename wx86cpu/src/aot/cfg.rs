@@ -3,7 +3,7 @@
 use crate::{
 	aot::pe::PeImage,
 	cpu::fpu::is_x87_store,
-	jit::compile::supports_x87,
+	jit::compile::{supports_cmpxchg8b, supports_x87},
 	nt4::{BOP_UNSIMULATE, BOPFL_ENDCODE},
 };
 use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKind, Register};
@@ -539,7 +539,7 @@ fn decode_one<const BLOCKS: bool>(pe: &PeImage, ip: u32) -> Option<CfgStep> {
 	if instr.is_invalid() {
 		return None;
 	}
-	if is_lifted_insn(&instr) || (BLOCKS && supports_x87(&instr)) {
+	if is_lifted_insn(&instr) || (BLOCKS && (supports_x87(&instr) || supports_cmpxchg8b(&instr))) {
 		Some(CfgStep::Insn(instr))
 	} else {
 		Some(CfgStep::Unsupported {

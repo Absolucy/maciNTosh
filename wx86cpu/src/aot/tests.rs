@@ -1167,6 +1167,7 @@ int __stdcall entry(void) {
 		let helpers = super::blocks::BlockHelpers {
 			materialize_flags: 0x1234_5678,
 			x87: 0x1234_9000,
+			cmpxchg64: 0xFFFF_EC40,
 		};
 		let block = registry.block(entry, helpers).expect("entry block");
 		assert_eq!(block.entry_eip, entry);

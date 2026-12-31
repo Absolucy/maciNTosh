@@ -179,7 +179,10 @@ pub(crate) fn compile_for<T: BlockTarget>(
 			decoder.decode_out(&mut instr);
 		}
 
-		if instr.is_invalid() || !(is_supported(&instr) || T::WOWPPC && supports_x87(&instr)) {
+		if instr.is_invalid()
+			|| !(is_supported(&instr)
+				|| (T::WOWPPC && (supports_x87(&instr) || supports_cmpxchg8b(&instr))))
+		{
 			if steps.is_empty() {
 				return CompileOutcome::InterpretOne;
 			}
@@ -394,6 +397,22 @@ fn single_movs(instr: &Instruction) -> Option<Width> {
 		(Code::Movsd_m32_m32, 1) => Some(Width::B32),
 		_ => None,
 	}
+}
+
+pub(crate) fn supports_cmpxchg8b(instr: &Instruction) -> bool {
+	instr.mnemonic() == Mnemonic::Cmpxchg8b
+		&& instr.op0_kind() == OpKind::Memory
+		&& !instr.has_rep_prefix()
+		&& !instr.has_repne_prefix()
+		&& matches!(
+			instr.memory_segment(),
+			Register::None
+				| Register::DS
+				| Register::SS
+				| Register::ES
+				| Register::CS
+				| Register::FS
+		)
 }
 
 fn is_supported(instr: &Instruction) -> bool {
@@ -762,7 +781,7 @@ fn flag_usage(instr: &Instruction) -> (u32, u32) {
 		}
 		Mnemonic::Imul | Mnemonic::Mul => (0, CF | OF),
 		Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc => (0, CF),
-		Mnemonic::Bsf | Mnemonic::Bsr => (0, ZF),
+		Mnemonic::Bsf | Mnemonic::Bsr | Mnemonic::Cmpxchg8b => (0, ZF),
 		Mnemonic::Clc | Mnemonic::Stc => (0, CF),
 		Mnemonic::Cmc => (CF, CF),
 		Mnemonic::Lahf | Mnemonic::Pushfd => (ARITH_MASK, 0),
@@ -1530,6 +1549,48 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		}
 	}
 
+	/// Calls the PowerXP 64-bit CAS user helper (`0xFFFFEC40`) directly via
+	/// `bctrl`. The helper preserves `r14..r31` and runs a UP restartable
+	/// atomic sequence for 8-byte aligned targets or kernel syscall `0x3000`
+	/// otherwise, delivering exact faults with `LR = bctrl + 4`.
+	fn emit_cmpxchg8b(&mut self, instr: &Instruction, need_flags: u32) {
+		let ip = instr.ip32();
+		if need_flags != 0 {
+			self.materialize_flags_if_needed();
+		}
+		self.emit_linear_addr(instr, R_S0, R_S7);
+		self.em.mr(R_S1, R_EAX);
+		self.em.mr(R_S2, R_EDX);
+		self.em.mr(R_S3, R_EBX);
+		self.em.mr(R_S4, R_ECX);
+		if T::OFFLINE {
+			self.target.helper(self.em.len());
+			self.em.li32_fixed(R_S8, 2);
+		} else {
+			self.em.li32(R_S8, self.helpers.cmpxchg64_code);
+		}
+		self.em.mtctr(R_S8);
+		self.record_fault(ip);
+		self.em.bctrl();
+		self.live_cr = 0;
+		self.em.mtlr(R_EXIT);
+
+		self.em.cmpwi(R_S2, 0);
+		let mismatch = self.em.beq_placeholder();
+		if need_flags != 0 {
+			self.em.ori(R_EFLAGS, R_EFLAGS, ZF as u16);
+		}
+		let done = self.em.b_placeholder();
+		self.em.patch_here(mismatch);
+		self.em.mr(R_EAX, R_S0);
+		self.em.mr(R_EDX, R_S1);
+		if need_flags != 0 {
+			// Clear ZF (x86 bit 6 = PPC bit 25) without disturbing other flags.
+			self.em.rlwinm(R_EFLAGS, R_EFLAGS, 0, 26, 24);
+		}
+		self.em.patch_here(done);
+	}
+
 	/// Forward copies and byte comparisons in VC6 string routines. Commit
 	/// registers one element at a time and keep the original flags until a
 	/// comparison finishes, so a fault can restart at the same x86 EIP.
@@ -1785,6 +1846,11 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			self.em.subfic(R_S1, R_S1, width.bytes() as i16);
 			self.em.add(R_ESI, R_ESI, R_S1);
 			self.em.add(R_EDI, R_EDI, R_S1);
+			return false;
+		}
+
+		if T::WOWPPC && m == Mnemonic::Cmpxchg8b {
+			self.emit_cmpxchg8b(instr, need_flags);
 			return false;
 		}
 

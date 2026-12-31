@@ -111,6 +111,8 @@ pub struct JitHelpers {
 	pub materialize_flags_code: u32,
 	/// Direct code address of the WOWPPC x87 block helper.
 	pub x87_code: u32,
+	/// Direct code address of the PowerXP 64-bit CAS user helper (`0xFFFFEC40`).
+	pub cmpxchg64_code: u32,
 }
 
 /// NT 4.0 PowerPC `CONTEXT` layout (`winnt.h`, 464 bytes).
@@ -332,7 +334,24 @@ pub fn rollback_from_ppc_context(
 	ctx: &ContextPpc,
 	faults: &[FaultEntry],
 ) -> bool {
-	let Ok(idx) = faults.binary_search_by_key(&ctx.iar, |e| e.ppc_pc) else {
+	rollback_from_ppc_context_with_helper(cpu, ctx, faults, None)
+}
+
+/// Like `rollback_from_ppc_context`, also unwinding faults raised inside a
+/// leaf helper called directly from JIT code via `bctrl` (where `ctx.lr - 4`
+/// identifies the recorded `bctrl` fault entry).
+pub fn rollback_from_ppc_context_with_helper(
+	cpu: &mut CpuState,
+	ctx: &ContextPpc,
+	faults: &[FaultEntry],
+	helper_range: Option<core::ops::Range<u32>>,
+) -> bool {
+	let lookup_pc = if helper_range.is_some_and(|r| r.contains(&ctx.iar)) {
+		ctx.lr.wrapping_sub(4)
+	} else {
+		ctx.iar
+	};
+	let Ok(idx) = faults.binary_search_by_key(&lookup_pc, |e| e.ppc_pc) else {
 		return false;
 	};
 	for i in 0..8 {

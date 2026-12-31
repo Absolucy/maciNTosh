@@ -72,7 +72,7 @@ aot=wx86cpu/target/release/wx86-aot
 
 Install the rebuilt `wowppc.dll` in `C:\WINDOWS\system32` and put `app.exe.aot.dll` and `helper.dll.aot.dll` beside the corresponding x86 files. Block sidecars use the same instruction set on G3 and G4. For system DLLs, compile the exact retail XP SP1 x86 files and install the translations in `C:\WINDOWS\SysWOW32`. PowerXP's `--syswow32-dir` image option includes adjacent sidecars. Its default CD cache stages only the original file list.
 
-**Update the runtime before installing new XP block sidecars.** Version 3 blocks access the x87 state in `CpuState` directly. Older runtimes reject them and fall back to live translation. The new runtime accepts existing v2 blocks and LLVM function sidecars. Rebuild old blocks to compile more x87 instructions. LLVM functions still use the v2 ABI. To generate one for comparison, pass `--wowppc --llvm-functions`. The LLVM tuning and sharding options apply to function code generation.
+**Update the runtime before installing new XP block sidecars.** Version 4 blocks add the `cmpxchg64` helper slot for compiled `CMPXCHG8B` instructions on top of v3 direct `CpuState` x87 access. Older runtimes and older v2/v3 block sidecars do not match v4, so rebuild existing XP block sidecars when updating `wowppc.dll` (mismatched sidecars fall back to live JIT). LLVM function sidecars still use the v2 ABI. To generate one for comparison, pass `--wowppc --llvm-functions`. The LLVM tuning and sharding options apply to function code generation.
 
 The compiler limits each executable section to bytes backed by the PE file. The loader can populate the zero-filled tail with new code. That code runs through the live JIT. In particular, regenerate old FMOD Ex sidecars or remove them from the BYOND bin directory before starting Dream Seeker.
 
@@ -116,6 +116,14 @@ For [integer memory transfers](src/jit/compile/memory.rs), a signed displacement
 The [condition emitter](src/jit/compile/conditions.rs) can test a saved result or compare saved operands without unpacking EFLAGS. It uses CR5 for the result and CR6 and CR7 for signed and unsigned comparisons. Alignment guards can use CR0 without destroying those conditions. A new flag producer or a native helper invalidates the cached comparisons. The saved lazy operands remain available for fault recovery and the next chained block. Unhandled conditions such as parity still use the full flags helper.
 
 Two consecutive conditional jumps can share a comparison in one block. An unsigned branch reached from another block can also reuse a pending 32-bit subtraction after checking for an incoming borrow. The runtime patches nearby direct links to decrement the block budget and use one conditional branch. Longer links keep the two-branch sequence. Existing sidecars get the shorter links when loaded by the updated runtime. Rebuild them for the other changes.
+
+### Kernel-assisted CMPXCHG8B on PowerXP
+
+32-bit PowerPC lacks a 64-bit `lwarx`/`stwcx.` pair, so WOWPPC routes `CMPXCHG8B` and `LOCK CMPXCHG8B` across Tier 0, Tier 1 JIT, and v4 packed block AOT through PowerXP's kernel-owned user helper at `0xFFFFEC40` (discovered via the `PXPH` header at `0xFFFFEC00` in `KIPCR2`).
+
+- **Fast path (8-byte aligned on UP):** Runs in user mode inside a kernel-monitored Restartable Atomic Sequence (`sync`, `lwz`/`lwz`, compare, raw 64-bit `lfd`/`stfd` commit with Intel-required writeback on mismatch, `sync`). Async user interrupts and recoverable page faults (COW, demand-zero, page-in) inside the sequence rewind `IAR` back to the start of the sequence in `real0.s`.
+- **Syscall path (unaligned, page-crossing, SMP, or `/NOPOWERXPRAS`):** Enters PowerXP's unused Table 3 extension syscall `0x3000` (`NtPowerXpCompareExchange64`), which locks each spanned user page separately, executes an indivisible 64-bit CAS (parking other CPUs via IPI on SMP), and raises a standard NT exception on fault when `POWERXP_CAS64_RAISE_ON_FAULT` is set.
+- **SEH and fallback:** `WowPpcPrepareForException` recognizes faults originating inside `[0xFFFFEC40, HelperEnd)` and rolls back to the faulting x86 `CMPXCHG8B` instruction via `LR - 4`, preserving all guest registers and non-`ZF` flags. Older kernels without the `PXPH` header fall back to an in-process non-atomic helper. NT 4.0 Wx86 is unchanged and continues to execute `CMPXCHG8B` in Tier 0.
 
 ### NT 4.0 ahead-of-time translation
 

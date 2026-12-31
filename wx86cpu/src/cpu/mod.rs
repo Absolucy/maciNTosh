@@ -102,6 +102,22 @@ pub trait Memory {
 		}
 	}
 
+	fn atomic_cmpxchg64(&mut self, addr: u32, expected: u64, new: u64) -> Result<u64, u64> {
+		let cur_lo = self.read_u32(addr);
+		let cur_hi = self.read_u32(addr.wrapping_add(4));
+		let cur = u64::from(cur_lo) | (u64::from(cur_hi) << 32);
+		if cur == expected {
+			self.write_u32(addr, new as u32);
+			self.write_u32(addr.wrapping_add(4), (new >> 32) as u32);
+			Ok(cur)
+		} else {
+			// x86 CMPXCHG8B still writes back on mismatch (COW/RO fault).
+			self.write_u32(addr, cur_lo);
+			self.write_u32(addr.wrapping_add(4), cur_hi);
+			Err(cur)
+		}
+	}
+
 	fn atomic_xadd32(&mut self, addr: u32, delta: u32) -> u32 {
 		let cur = self.read_u32(addr);
 		self.write_u32(addr, cur.wrapping_add(delta));

@@ -28,9 +28,9 @@ use pelite::{
 
 pub const AOT_MAGIC: u32 = u32::from_le_bytes(*b"W86A");
 pub const AOT_VERSION: u32 = 2;
-/// Blocks that embed the x87 state offsets must never run on a v2 DLL.
-/// The new helper still accepts v2 block calls. LLVM functions stay at v2.
-pub const BLOCK_VERSION: u32 = 3;
+/// Blocks embed the x87 state offsets and helper slot table (materialize_flags,
+/// x87, cmpxchg64). LLVM functions stay at v2.
+pub const BLOCK_VERSION: u32 = 4;
 
 /// Set in `AotHeader.flags` when the `.aot.dll` uses RVA entries and applies
 /// `base_delta` to all `.reloc`-marked operands so it can run at any load base.

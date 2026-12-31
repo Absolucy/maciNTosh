@@ -212,16 +212,18 @@ impl CpuState {
 			}
 			Mnemonic::Cmpxchg8b => {
 				let addr = self.linear_addr(instr);
-				let cur_lo = mem.read_u32(addr);
-				let cur_hi = mem.read_u32(addr.wrapping_add(4));
-				if cur_lo == self.regs[REG_EAX] && cur_hi == self.regs[REG_EDX] {
-					mem.write_u32(addr, self.regs[REG_EBX]);
-					mem.write_u32(addr.wrapping_add(4), self.regs[REG_ECX]);
-					self.eflags |= ZF;
-				} else {
-					self.regs[REG_EAX] = cur_lo;
-					self.regs[REG_EDX] = cur_hi;
-					self.eflags &= !ZF;
+				let expected =
+					u64::from(self.regs[REG_EAX]) | (u64::from(self.regs[REG_EDX]) << 32);
+				let desired = u64::from(self.regs[REG_EBX]) | (u64::from(self.regs[REG_ECX]) << 32);
+				match mem.atomic_cmpxchg64(addr, expected, desired) {
+					Ok(_) => {
+						self.eflags |= ZF;
+					}
+					Err(obs) => {
+						self.regs[REG_EAX] = obs as u32;
+						self.regs[REG_EDX] = (obs >> 32) as u32;
+						self.eflags &= !ZF;
+					}
 				}
 				self.eip = next_eip;
 			}

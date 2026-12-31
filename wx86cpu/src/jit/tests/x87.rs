@@ -39,6 +39,7 @@ fn check(code: &[u8], fault: Option<u32>, setup: impl Fn(&mut CpuState, &mut Tes
 	let helpers = JitHelpers {
 		materialize_flags_code: VM_HELPER_MAT_FLAGS_VA,
 		x87_code: VM_X87_VA,
+		cmpxchg64_code: super::VM_CMPXCHG64_VA,
 	};
 	let CompileOutcome::Block(live) = compile_for(&ram, CODE_BASE, helpers, &mut Live::<true>)
 	else {

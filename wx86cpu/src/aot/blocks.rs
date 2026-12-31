@@ -23,6 +23,7 @@ const SLOTS: usize = 16;
 pub struct BlockHelpers {
 	pub materialize_flags: u32,
 	pub x87: u32,
+	pub cmpxchg64: u32,
 }
 
 fn take<'a, const N: usize>(src: &mut &'a [u8]) -> Option<&'a [u8; N]> {
@@ -249,6 +250,7 @@ fn decode(
 		let address = match *lo as u16 {
 			0 => helpers.materialize_flags,
 			1 => helpers.x87,
+			2 => helpers.cmpxchg64,
 			_ => return None,
 		};
 		*hi = (*hi & 0xffff0000) | (address >> 16);
@@ -416,6 +418,7 @@ mod tests {
 	const HELPERS: BlockHelpers = BlockHelpers {
 		materialize_flags: 0x6010_5840,
 		x87: 0x6010_8090,
+		cmpxchg64: 0xFFFF_EC40,
 	};
 
 	fn sample(i: usize) -> OfflineBlock {

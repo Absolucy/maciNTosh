@@ -560,6 +560,7 @@ unsafe fn run_jit(cpu: &mut CpuState, cache: &mut JitCache) {
 	let helpers = JitHelpers {
 		materialize_flags_code: materialize_flags_code_addr(),
 		x87_code: 0,
+		cmpxchg64_code: 0,
 	};
 
 	cpu.enter_running(&mut host);

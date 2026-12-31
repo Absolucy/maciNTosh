@@ -19,7 +19,7 @@ use crate::{
 			R_BUDGET, R_CPU, R_DISPATCH, R_EFLAGS, R_EXIT, R_FSBASE, R_LAZY_LHS, R_LAZY_OP,
 			R_LAZY_RES, R_LAZY_RHS, x86_gpr,
 		},
-		rollback_from_ppc_context,
+		rollback_from_ppc_context, rollback_from_ppc_context_with_helper,
 	},
 };
 
@@ -34,6 +34,8 @@ const VM_DISPATCH_VA: u32 = 0x7900_0000;
 const VM_EXIT_VA: u32 = 0x7A00_0000;
 const VM_HELPER_MAT_FLAGS_VA: u32 = 0x7B00_0000;
 const VM_X87_VA: u32 = 0x7C00_0000;
+const VM_CMPXCHG64_VA: u32 = 0x7D00_0000;
+const VM_CMPXCHG64_END: u32 = 0x7D00_0100;
 
 struct TestMem {
 	ram: Vec<u8>,
@@ -114,6 +116,7 @@ struct PpcVm {
 	pc: u32,
 	insns_executed: u64,
 	x87_calls: u32,
+	cmpxchg64_calls: u32,
 }
 
 enum VmStop {
@@ -313,6 +316,49 @@ impl PpcVm {
 					reason: self.gpr[4],
 					payload: self.gpr[5],
 				});
+			}
+			if self.pc == VM_CMPXCHG64_VA {
+				self.cmpxchg64_calls += 1;
+				let addr = self.gpr[3];
+				let exp_lo = self.gpr[4];
+				let exp_hi = self.gpr[5];
+				let des_lo = self.gpr[6];
+				let des_hi = self.gpr[7];
+				let Some(obs_lo) = self.read_mem_u32(mem, cpu, dispatch, addr) else {
+					return VmStop::Fault {
+						iar: VM_CMPXCHG64_VA + 0x14,
+					};
+				};
+				let Some(obs_hi) = self.read_mem_u32(mem, cpu, dispatch, addr.wrapping_add(4))
+				else {
+					return VmStop::Fault {
+						iar: VM_CMPXCHG64_VA + 0x18,
+					};
+				};
+				let (write_lo, write_hi, exchanged) = if obs_lo == exp_lo && obs_hi == exp_hi {
+					(des_lo, des_hi, 1u32)
+				} else {
+					(obs_lo, obs_hi, 0u32)
+				};
+				if !self.write_mem_u32(mem, cpu, addr, write_lo)
+					|| !self.write_mem_u32(mem, cpu, addr.wrapping_add(4), write_hi)
+				{
+					return VmStop::Fault {
+						iar: VM_CMPXCHG64_VA + 0x40,
+					};
+				}
+				self.gpr[3] = obs_lo;
+				self.gpr[4] = obs_hi;
+				self.gpr[5] = exchanged;
+				// Clobber remaining volatile registers to verify ABI hygiene.
+				self.gpr[0] = 0xDEAD_0000;
+				for (r, slot) in self.gpr.iter_mut().enumerate().take(13).skip(6) {
+					*slot = 0xDEAD_0000 | (r as u32);
+				}
+				self.cr = 0xA5A5_A5A5;
+				self.ctr = 0xDEAD_C700;
+				self.pc = self.lr;
+				continue;
 			}
 			if self.pc == VM_HELPER_MAT_FLAGS_VA || self.pc == VM_X87_VA {
 				self.gpr[3] = if self.pc == VM_X87_VA {
@@ -890,6 +936,7 @@ fn run_jit_vm(
 	let helpers = JitHelpers {
 		materialize_flags_code: VM_HELPER_MAT_FLAGS_VA,
 		x87_code: VM_X87_VA,
+		cmpxchg64_code: VM_CMPXCHG64_VA,
 	};
 	let mut vm = PpcVm::default();
 
@@ -1118,6 +1165,7 @@ fn jit_seh_fault_rollback_reconstructs_exact_eip_gprs_and_eflags() {
 	let helpers = JitHelpers {
 		materialize_flags_code: VM_HELPER_MAT_FLAGS_VA,
 		x87_code: VM_X87_VA,
+		cmpxchg64_code: VM_CMPXCHG64_VA,
 	};
 	let CompileOutcome::Block(buf) = compile_block(&mem, CODE_BASE, helpers) else {
 		panic!("expected JIT block");
@@ -1182,6 +1230,7 @@ fn jit_flush_range_only_invalidates_overlapping_blocks() {
 	let helpers = JitHelpers {
 		materialize_flags_code: VM_HELPER_MAT_FLAGS_VA,
 		x87_code: VM_X87_VA,
+		cmpxchg64_code: VM_CMPXCHG64_VA,
 	};
 	let CompileOutcome::Block(buf) = compile_block(&mem, CODE_BASE, helpers) else {
 		panic!("expected JIT block");
@@ -1420,6 +1469,7 @@ fn offline_block(mem: &mut TestMem, code: &[u8]) -> CompiledBlockBuf {
 		let addr = match block.code[pos + 1] as u16 {
 			0 => VM_HELPER_MAT_FLAGS_VA,
 			1 => VM_X87_VA,
+			2 => VM_CMPXCHG64_VA,
 			_ => panic!("unknown helper"),
 		};
 		block.code[pos] |= addr >> 16;
@@ -1434,6 +1484,7 @@ fn compile_both(code: &[u8]) -> [CompiledBlockBuf; 2] {
 	let CompileOutcome::Block(live) = compile_block(&mem, CODE_BASE, JitHelpers {
 		materialize_flags_code: VM_HELPER_MAT_FLAGS_VA,
 		x87_code: VM_X87_VA,
+		cmpxchg64_code: VM_CMPXCHG64_VA,
 	}) else {
 		panic!("expected native block");
 	};
@@ -1966,6 +2017,7 @@ fn packed_x87_compare_matches_interpreter_and_retains_fault_state() {
 	let helpers = BlockHelpers {
 		materialize_flags: VM_HELPER_MAT_FLAGS_VA,
 		x87: VM_X87_VA,
+		cmpxchg64: VM_CMPXCHG64_VA,
 	};
 	let block = table
 		.lookup(CODE_BASE, 0, MEM_SIZE as u32, 0, helpers)
@@ -2023,4 +2075,138 @@ fn packed_x87_compare_matches_interpreter_and_retains_fault_state() {
 	);
 	assert_eq!(cpu.fpu.fip, CODE_BASE);
 	assert!(!cpu.fpu.is_empty(0));
+}
+
+#[test]
+fn wowppc_cmpxchg8b_lockstep_and_flags() {
+	// Exercises LOCK CMPXCHG8B and unlocked CMPXCHG8B in both match and
+	// mismatch cases, verifying ZF update, preservation of CF/PF/AF/SF/OF
+	// across pending lazy flags, and raw 64-bit SNaN/word-order bit patterns.
+	#[rustfmt::skip]
+	let code: &[u8] = &[
+		0xBF, 0x00, 0x20, 0x00, 0x00, // mov edi, 0x2000
+		0xB8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+		0xBA, 0x00, 0x00, 0xF0, 0x7F, // mov edx, 0x7FF00000 (SNaN hi)
+		0xBB, 0x04, 0x03, 0x02, 0x01, // mov ebx, 0x01020304
+		0xB9, 0x08, 0x07, 0x06, 0x05, // mov ecx, 0x05060708
+		0x6A, 0x01,                   // push 1
+		0x5E,                         // pop esi
+		0x83, 0xEE, 0x02,             // sub esi, 2 (lazy: CF=1, SF=1, AF=1, PF=1, ZF=0, OF=0)
+		0xF0, 0x0F, 0xC7, 0x0F,       // lock cmpxchg8b qword ptr [edi] -> MATCH (ZF=1, others kept)
+		0x75, 0x02,                   // jne +2 (not taken)
+		0xB0, 0xAA,                   // mov al, 0xAA (causes next cmpxchg8b to miss)
+		0x0F, 0xC7, 0x0F,             // cmpxchg8b qword ptr [edi] -> MISS (ZF=0, EDX:EAX=05060708:01020304)
+		0x74, 0x02,                   // je +2 (not taken)
+		0x83, 0xC6, 0x00,             // add esi, 0 (keep block alive)
+		0xF0, 0x0F, 0xC7, 0x4F, 0x04, // lock cmpxchg8b qword ptr [edi+4] -> 4-byte aligned MISS
+	];
+	let setup = |_: &mut CpuState, mem: &mut TestMem| {
+		mem.write_u32(0x2000, 1);
+		mem.write_u32(0x2004, 0x7FF0_0000);
+		mem.write_u32(0x2008, 0xDEAD_BEEF);
+	};
+	assert_matches_interp(code, setup);
+
+	// Also verify offline packed block roundtrip compiles straight-line
+	// CMPXCHG8B instructions natively into one block using helper slot 2.
+	#[rustfmt::skip]
+	let straight: &[u8] = &[
+		0xBF, 0x00, 0x20, 0x00, 0x00, // mov edi, 0x2000
+		0xB8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+		0xBA, 0x00, 0x00, 0xF0, 0x7F, // mov edx, 0x7FF00000
+		0xBB, 0x04, 0x03, 0x02, 0x01, // mov ebx, 0x01020304
+		0xB9, 0x08, 0x07, 0x06, 0x05, // mov ecx, 0x05060708
+		0xF0, 0x0F, 0xC7, 0x0F,       // lock cmpxchg8b [edi] -> MATCH
+		0xB0, 0xAA,                   // mov al, 0xAA
+		0x0F, 0xC7, 0x0F,             // cmpxchg8b [edi] -> MISS
+		0xF0, 0x0F, 0xC7, 0x4F, 0x04, // lock cmpxchg8b [edi+4] -> MISS
+	];
+	let mut mem = TestMem::new();
+	setup(&mut CpuState::new(STACK_TOP, TEB_ADDR), &mut mem);
+	let offline = offline_block(&mut mem, straight);
+	assert_eq!(offline.end_eip, CODE_BASE + straight.len() as u32);
+	let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+	cpu.eip = CODE_BASE;
+	let mut vm = PpcVm::default();
+	let VmStop::Exit(_) = vm.run(VM_CODE_VA, &mut cpu, &mut mem, &offline.code, &[]) else {
+		panic!("expected clean block exit");
+	};
+	assert_eq!(vm.cmpxchg64_calls, 3);
+	assert_eq!(mem.read_u32(0x2000), 0x0102_0304);
+	assert_eq!(mem.read_u32(0x2004), 0x0506_0708);
+	assert_eq!(cpu.regs[REG_EAX], 0x0506_0708);
+	assert_eq!(cpu.regs[2], 0xDEAD_BEEF); // EDX
+}
+
+#[test]
+fn wowppc_cmpxchg8b_fault_rolls_back_via_helper_lr() {
+	// Verify that a fault raised inside the kernel CMPXCHG64 helper (on both
+	// an unmapped address and a read-only mismatch writeback) rolls back via
+	// LR - 4 to the exact CMPXCHG8B EIP with all pre-fault registers and lazy
+	// flags intact.
+	#[rustfmt::skip]
+	let code: &[u8] = &[
+		0xB8, 0x11, 0x00, 0x00, 0x00, // mov eax, 0x11
+		0xBA, 0x22, 0x00, 0x00, 0x00, // mov edx, 0x22
+		0xBB, 0x33, 0x00, 0x00, 0x00, // mov ebx, 0x33
+		0xB9, 0x44, 0x00, 0x00, 0x00, // mov ecx, 0x44
+		0x83, 0xC0, 0x01,             // add eax, 1 (EAX=0x12, lazy PF=1, ZF=0)
+		0xF0, 0x0F, 0xC7, 0x0E,       // lock cmpxchg8b [esi] (offset +23)
+	];
+	let fault_eip = CODE_BASE + 23;
+	for (addr, ro) in [(0x0020_0000u32, None), (0x2000u32, Some(0x2000u32))] {
+		let mut mem = TestMem::new();
+		mem.write_u32(0x2000, 0x9999_9999);
+		mem.write_u32(0x2004, 0x8888_8888);
+		let block = offline_block(&mut mem, code);
+		let mut code_buf = vec![0u32; 4096];
+		let mut cache = JitCache::new(code_buf.as_mut_ptr(), VM_CODE_VA, code_buf.len());
+		let entry = cache.install_block(block, |_, _| {}).unwrap();
+		let dispatch_slice =
+			unsafe { core::slice::from_raw_parts(cache.dispatch_table_ptr(), DISPATCH_TABLE_LEN) };
+		let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+		cpu.eip = CODE_BASE;
+		cpu.regs[6] = addr; // ESI
+		let mut vm = PpcVm {
+			read_only: ro,
+			..PpcVm::default()
+		};
+		let VmStop::Fault { iar } = vm.run(
+			entry,
+			&mut cpu,
+			&mut mem,
+			cache.code_slice(),
+			dispatch_slice,
+		) else {
+			panic!("expected fault for addr={addr:#x} ro={ro:?}");
+		};
+		assert!((VM_CMPXCHG64_VA..VM_CMPXCHG64_END).contains(&iar));
+		let ctx = ContextPpc {
+			fpr: vm.fpr,
+			fpscr: 0.0,
+			gpr: vm.gpr,
+			cr: vm.cr,
+			xer: 0,
+			msr: 0,
+			iar,
+			lr: vm.lr,
+			ctr: vm.ctr,
+			context_flags: 0,
+			fill: [0; 3],
+			dr: [0; 8],
+		};
+		assert!(rollback_from_ppc_context_with_helper(
+			&mut cpu,
+			&ctx,
+			cache.faults(),
+			Some(VM_CMPXCHG64_VA..VM_CMPXCHG64_END),
+		));
+		assert_eq!(cpu.eip, fault_eip);
+		assert_eq!(cpu.regs[REG_EAX], 0x12);
+		assert_eq!(cpu.regs[2], 0x22); // EDX untouched
+		assert_eq!(cpu.regs[3], 0x33); // EBX untouched
+		assert_eq!(cpu.regs[1], 0x44); // ECX untouched
+		assert_ne!(cpu.get_eflags() & crate::cpu::flags::PF, 0);
+		assert_eq!(cpu.get_eflags() & crate::cpu::flags::ZF, 0);
+	}
 }

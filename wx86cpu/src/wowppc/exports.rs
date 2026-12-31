@@ -14,7 +14,7 @@ use crate::{
 		EXIT_UNSIMULATE, JitHelpers,
 		cache::{JitCache, MrswLock},
 		compile::{CompileOutcome, compile_block},
-		rollback_from_ppc_context,
+		rollback_from_ppc_context_with_helper,
 		trampoline::{flush_icache_range, jit_enter_ppc, materialize_flags_code_addr},
 	},
 	nt4::{
@@ -52,6 +52,189 @@ use core::{
 	ptr::{null_mut, read_unaligned, write_unaligned},
 	sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
+
+const POWERXP_USER_HELPER_VA: u32 = 0xFFFF_EC00;
+const POWERXP_USER_HELPER_MAGIC: u32 = 0x5058_5048; // "PXPH"
+const POWERXP_UHF_CMPXCHG64_SYSCALL: u32 = 1 << 0;
+
+#[repr(C)]
+struct PowerXpUserHelperHeader {
+	magic: u32,
+	version: u32,
+	header_size: u32,
+	features: u32,
+	cmpxchg64_entry: u32,
+	cmpxchg64_syscall: u32,
+	ras_start: u32,
+	ras_commit: u32,
+	helper_end: u32,
+	cmpxchg64_syscall_entry: u32,
+}
+
+unsafe extern "C" {
+	fn wowppc_invoke_cmpxchg64_raw(
+		entry: u32,
+		addr: u32,
+		exp_lo: u32,
+		exp_hi: u32,
+		des_lo: u32,
+		des_hi: u32,
+		out_obs: *mut u64,
+	) -> u32;
+	fn wowppc_cmpxchg64_fallback_bounds(out_bounds: *mut [u32; 2]);
+}
+
+// Invokes the kernel-owned 64-bit CAS user helper (or fallback) from Rust
+// (Tier 0 / LLVM AOT) with a valid WinNT PPC stack frame and home area.
+// Also provides a leaf fallback matching the exact register ABI if run on an
+// older kernel without the PXPH helper block at 0xFFFFEC00.
+global_asm!(
+	".section .rdata,\"dr\"",
+	".p2align 2, 0x0",
+	".globl wowppc_invoke_cmpxchg64_raw",
+	"wowppc_invoke_cmpxchg64_raw:",
+	".long ..wowppc_invoke_cmpxchg64_raw",
+	".long .toc",
+	".globl wowppc_cmpxchg64_fallback_bounds",
+	"wowppc_cmpxchg64_fallback_bounds:",
+	".long ..wowppc_cmpxchg64_fallback_bounds",
+	".long .toc",
+	".text",
+	".p2align 2",
+	".globl ..wowppc_invoke_cmpxchg64_raw",
+	"..wowppc_invoke_cmpxchg64_raw:",
+	"mflr 0",
+	"stwu 1, -80(1)",
+	"stw 0, 76(1)",
+	"stw 9, 64(1)",
+	"mtctr 3",
+	"mr 3, 4",
+	"mr 4, 5",
+	"mr 5, 6",
+	"mr 6, 7",
+	"mr 7, 8",
+	"bctrl",
+	"lwz 9, 64(1)",
+	"stw 3, 0(9)",
+	"stw 4, 4(9)",
+	"mr 3, 5",
+	"lwz 0, 76(1)",
+	"mtlr 0",
+	"addi 1, 1, 80",
+	"blr",
+	".p2align 2",
+	".globl ..wowppc_cmpxchg64_fallback_bounds",
+	"..wowppc_cmpxchg64_fallback_bounds:",
+	"mflr 0",
+	"bl 1f",
+	"1:",
+	"mflr 4",
+	"mtlr 0",
+	"addi 5, 4, .Lwowppc_cas64_fb_start - 1b",
+	"addi 6, 4, .Lwowppc_cas64_fb_end - 1b",
+	"stw 5, 0(3)",
+	"stw 6, 4(3)",
+	"blr",
+	".p2align 2",
+	".Lwowppc_cas64_fb_start:",
+	"sync",
+	"andi. 0, 3, 3",
+	"bne- .Lwowppc_cas64_fb_unaligned",
+	"lwz 8, 0(3)",
+	"lwz 9, 4(3)",
+	"cmpw 0, 8, 4",
+	"cmpw 1, 9, 5",
+	"bne 0, .Lwowppc_cas64_fb_miss_w",
+	"bne 1, .Lwowppc_cas64_fb_miss_w",
+	"stw 6, 0(3)",
+	"stw 7, 4(3)",
+	"li 10, 1",
+	"b .Lwowppc_cas64_fb_done",
+	".Lwowppc_cas64_fb_miss_w:",
+	"stw 8, 0(3)",
+	"stw 9, 4(3)",
+	"li 10, 0",
+	"b .Lwowppc_cas64_fb_done",
+	".Lwowppc_cas64_fb_unaligned:",
+	"lbz 8, 0(3)",
+	"lbz 0, 1(3)",
+	"rlwimi 8, 0, 8, 16, 23",
+	"lbz 0, 2(3)",
+	"rlwimi 8, 0, 16, 8, 15",
+	"lbz 0, 3(3)",
+	"rlwimi 8, 0, 24, 0, 7",
+	"lbz 9, 4(3)",
+	"lbz 0, 5(3)",
+	"rlwimi 9, 0, 8, 16, 23",
+	"lbz 0, 6(3)",
+	"rlwimi 9, 0, 16, 8, 15",
+	"lbz 0, 7(3)",
+	"rlwimi 9, 0, 24, 0, 7",
+	"cmpw 0, 8, 4",
+	"cmpw 1, 9, 5",
+	"bne 0, .Lwowppc_cas64_fb_miss_b",
+	"bne 1, .Lwowppc_cas64_fb_miss_b",
+	"mr 11, 6",
+	"mr 12, 7",
+	"li 10, 1",
+	"b .Lwowppc_cas64_fb_store_b",
+	".Lwowppc_cas64_fb_miss_b:",
+	"mr 11, 8",
+	"mr 12, 9",
+	"li 10, 0",
+	".Lwowppc_cas64_fb_store_b:",
+	"stb 11, 0(3)",
+	"srwi 0, 11, 8",
+	"stb 0, 1(3)",
+	"srwi 0, 11, 16",
+	"stb 0, 2(3)",
+	"srwi 0, 11, 24",
+	"stb 0, 3(3)",
+	"stb 12, 4(3)",
+	"srwi 0, 12, 8",
+	"stb 0, 5(3)",
+	"srwi 0, 12, 16",
+	"stb 0, 6(3)",
+	"srwi 0, 12, 24",
+	"stb 0, 7(3)",
+	".Lwowppc_cas64_fb_done:",
+	"sync",
+	"mr 3, 8",
+	"mr 4, 9",
+	"mr 5, 10",
+	"blr",
+	".Lwowppc_cas64_fb_end:",
+);
+
+static CMPXCHG64_ENTRY: AtomicU32 = AtomicU32::new(0);
+static CMPXCHG64_RANGE_START: AtomicU32 = AtomicU32::new(0);
+static CMPXCHG64_RANGE_END: AtomicU32 = AtomicU32::new(0);
+
+fn resolve_cmpxchg64_helper() -> (u32, core::ops::Range<u32>) {
+	let cached = CMPXCHG64_ENTRY.load(Ordering::Acquire);
+	if cached != 0 {
+		let start = CMPXCHG64_RANGE_START.load(Ordering::Relaxed);
+		let end = CMPXCHG64_RANGE_END.load(Ordering::Relaxed);
+		return (cached, start..end);
+	}
+	let hdr = unsafe { read_unaligned(POWERXP_USER_HELPER_VA as *const PowerXpUserHelperHeader) };
+	let (entry, start, end) = if hdr.magic == POWERXP_USER_HELPER_MAGIC
+		&& hdr.version >= 1
+		&& (hdr.features & POWERXP_UHF_CMPXCHG64_SYSCALL) != 0
+		&& hdr.cmpxchg64_entry >= POWERXP_USER_HELPER_VA
+		&& hdr.helper_end > hdr.cmpxchg64_entry
+	{
+		(hdr.cmpxchg64_entry, POWERXP_USER_HELPER_VA, hdr.helper_end)
+	} else {
+		let mut bounds = [0u32; 2];
+		unsafe { wowppc_cmpxchg64_fallback_bounds(&mut bounds) };
+		(bounds[0], bounds[0], bounds[1])
+	};
+	CMPXCHG64_RANGE_START.store(start, Ordering::Relaxed);
+	CMPXCHG64_RANGE_END.store(end, Ordering::Relaxed);
+	CMPXCHG64_ENTRY.store(entry, Ordering::Release);
+	(entry, start..end)
+}
 
 const X86_STACK_RESERVE: usize = 0x0010_0000; // 1 MiB
 const X86_STACK_COMMIT: usize = 0x0002_0000; // 128 KiB initial commit
@@ -712,6 +895,24 @@ impl Memory for NativeMemory {
 	}
 
 	#[inline]
+	fn atomic_cmpxchg64(&mut self, addr: u32, expected: u64, new: u64) -> Result<u64, u64> {
+		let (entry, _) = resolve_cmpxchg64_helper();
+		let mut obs = 0u64;
+		let exchanged = unsafe {
+			wowppc_invoke_cmpxchg64_raw(
+				entry,
+				addr,
+				expected as u32,
+				(expected >> 32) as u32,
+				new as u32,
+				(new >> 32) as u32,
+				&mut obs,
+			)
+		};
+		if exchanged != 0 { Ok(obs) } else { Err(obs) }
+	}
+
+	#[inline]
 	fn atomic_xadd32(&mut self, addr: u32, delta: u32) -> u32 {
 		if (addr & 3) == 0 {
 			let cell = unsafe { &*(addr as *const AtomicU32) };
@@ -904,13 +1105,16 @@ unsafe extern "C" fn sim_loop_body(raw_arg: *mut c_void) {
 	let thread_ptr = args.thread;
 	let host_ptr = args.host;
 	let mut mem = NativeMemory;
+	let (cmpxchg64_code, _) = resolve_cmpxchg64_helper();
 	let helpers = JitHelpers {
 		materialize_flags_code: materialize_flags_code_addr(),
 		x87_code: unsafe { *(crate::cpu::fpu::block::execute as *const () as *const u32) },
+		cmpxchg64_code,
 	};
 	let block_helpers = crate::aot::blocks::BlockHelpers {
 		materialize_flags: helpers.materialize_flags_code,
 		x87: helpers.x87_code,
+		cmpxchg64: helpers.cmpxchg64_code,
 	};
 
 	// Delay patching a direct JIT exit until the normal dispatcher has
@@ -1647,10 +1851,16 @@ pub unsafe extern "C" fn WowPpcPrepareForException(
 		// Retrying that interval could duplicate stores already performed.
 		JIT_LOCK.unlock_read();
 	} else if tier == IN_JIT {
+		let (_, helper_range) = resolve_cmpxchg64_helper();
 		let rolled_back = unsafe {
-			(*core::ptr::addr_of!(JIT_CACHE))
-				.as_ref()
-				.is_some_and(|c| rollback_from_ppc_context(&mut thread.cpu, ppc_ctx, c.faults()))
+			(*core::ptr::addr_of!(JIT_CACHE)).as_ref().is_some_and(|c| {
+				rollback_from_ppc_context_with_helper(
+					&mut thread.cpu,
+					ppc_ctx,
+					c.faults(),
+					Some(helper_range),
+				)
+			})
 		};
 		JIT_LOCK.unlock_read();
 		if !rolled_back {

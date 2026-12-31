@@ -229,6 +229,7 @@ mod tests {
 				JitHelpers {
 					materialize_flags_code: HELPER,
 					x87_code: HELPER,
+					cmpxchg64_code: HELPER,
 				},
 				&mut Live::<true>,
 			) else {
@@ -266,6 +267,7 @@ mod tests {
 		let helpers = BlockHelpers {
 			materialize_flags: 0x60101234,
 			x87: 0x60105678,
+			cmpxchg64: 0xFFFFEC40,
 		};
 		let mut table = unsafe { BlockTable::new(&blob) }.unwrap();
 		let rva = ENTRY - BASE;
@@ -289,6 +291,7 @@ mod tests {
 			JitHelpers {
 				materialize_flags_code: helpers.materialize_flags,
 				x87_code: helpers.x87,
+				cmpxchg64_code: helpers.cmpxchg64,
 			},
 			&mut Live::<true>,
 		) else {
