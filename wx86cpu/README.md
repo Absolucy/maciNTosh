@@ -125,6 +125,60 @@ The stock archive has no `.git/logs/HEAD`. Its revision helper can report that f
 
 ## BYOND 334
 
+### Profiling WOWPPC on a G4
+
+Build a separate diagnostic runtime and keep its generated `build/wowppc.map` with the captures. From the maciNTosh root, with PowerXP already built, run the following commands.
+
+```sh
+make -C wx86cpu wowppc-profile
+dll="$PWD/wx86cpu/build/wowppc.dll"
+cd ~/Code/compiler-stuff/nt5-kernel-build
+python3 -P build.py --link
+python3 -P qemu_boot/build_usb.py --ntfs --wowppc-dll "$dll" --byond506 ~/Documents/References/other-crap/506.1251_byond.zip out/xp-profile.img
+```
+
+Use Direct USB or a persistent IDE installation. The rebuilt Mac99 HAL delivers ProfileTime interrupts from the decrementer and the kernel handles multiple profile objects and exclusive end addresses. Older HALs can produce empty histograms even when NtStartProfile succeeds. A normal `make -C wx86cpu wowppc.dll` excludes the instrumentation. The separate `profile` feature only logs AOT registration and loads on XP.
+
+Run the x86 program normally. Each process creates `C:\WP<pid>-<time>.WPF` with a 16 MiB cap and takes two NT profile slots (eight system-wide). Budget about 4 MiB of locked cache counters plus the runtime histogram per process. Collect a minute or more of representative work and close the program normally. Copy the files before reinstalling. Checkpoints run approximately every five seconds during active dispatch and on termination calls. An idle or blocked program can delay a checkpoint. Hard resets can lose buffered writes.
+
+```sh
+python3 wx86cpu/tools/wpf.py --map wx86cpu/build/wowppc.map --timeline captures/*.WPF
+python3 wx86cpu/tools/wpf.py --since 30 --until 90 --offsets --top 30 captures/*.WPF
+```
+
+The reader uses Python 3.10+ and optionally GNU `c++filt` for Rust names. Time filters select whole batches by their ending time. Process CPU times are cumulative through the last checkpoint. Compare elapsed time with user and kernel CPU time before interpreting the PC percentages. Use a separate uninstrumented run for speed comparisons.
+
+- **AOT and JIT** identify the installed block containing the interrupted PC, even in a mixed chain. The address is the x86 block entry relative to the guest module. `--offsets` adds the 8-byte PowerPC bucket within the block. Cache flushes drain samples before addresses get reused.
+- **NAT** covers the native WOWPPC image, including compiler, interpreter, helpers and profiling overhead. Function names use the nearest preceding symbol. Percentages cover captured PCs only. Kernel, wait time, other DLLs and legacy LLVM sidecar bodies are outside these ranges. Timer sampling can alias periodic loops. Hardware events come from the optional driver below.
+- **PROB, SIDE, CHNK, MISS** count image probes, registrations, cold chunk fetch attempts and packed lookups that fell through to JIT. **AINS/JINS** count new installs, **ABYT/JBYT** padded bytes. **LLVM** counts legacy function-chain entries.
+- **COMP, SKIP, LINK, RACE, FAIL** count compile attempts, interpreter-only results, patched links, stale installs and failed installs. **INVA, FLSH, FULL** distinguish invalidation requests, actual cache resets and capacity resets. **RYLD/WYLD** count reader/writer wait callbacks.
+- **FALL** counts fallback entries, which can each handle multiple instructions. **LOST** counts entries omitted from the bounded site table. **FORC, FAUL, RETR** count forced single steps, native exception recoveries and shared-page retries. Site counts use the guest address and can conflate mappings reused within a checkpoint.
+- **Wall ms** totals time-base deltas across threads. Probe, packed lookup and installation include lock waits, and probe and lookup can include I/O. The totals can overlap. The 32-bit interval counters wrap after about 172 accumulated seconds at 25 MHz. Exit reasons count returns to the dispatcher, so linked transitions within a chain are invisible to these counts.
+
+### Polling the G4 performance monitor
+
+Build the diagnostic DLL and PowerXP kernel/HAL as above. For a profiling USB image, add the following in `nt5-kernel-build` with `dll` set to the absolute path of `wx86cpu/build/wowppc.dll`.
+
+```sh
+python3 -P drivers/build_drivers.py g4pmu
+python3 -P qemu_boot/build_usb.py --ntfs --g4-pmu --wowppc-dll "$dll" --byond506 ~/Documents/References/other-crap/506.1251_byond.zip out/xp-pmu.img
+```
+
+The profiler opens `\Device\G4Pmu` and takes a baseline on process startup. Run `python3 wx86cpu/tools/wpf.py --timeline captures/*.WPF` with the matching native map. The PVR line identifies the processor. QEMU, unsupported CPUs, occupied monitors, missing drivers and access failures leave timer sampling available. Ordinary builds never open the device.
+
+**Scope and interpretation.** The PMU counts user-mode work on the entire CPU, including other applications. Overlapping readers share the same counters. Avoid adding their totals or assigning an interval's misses to a particular guest PC. Close unrelated applications, measure an idle baseline and compare repeated runs with consistent inputs. Samples and counters include profiler overhead. The four groups rotate at a nominal 10 ms. The reader displays observed counts for each group's actual time window without extrapolating. Group duration includes time in the kernel even though the counters exclude it. Wait for several rotations before interpreting ratios.
+
+| Group | Four counters in register order |
+|---|---|
+| General | cycles, L1 data misses, completed PPC instructions, mispredicted branches |
+| Fetch | L1 instruction miss fetches, L1 instruction reloads, completed PPC instructions, cycles |
+| MMU | cycles, instruction TLB misses, data TLB misses, completed PPC instructions |
+| Atomics | cycles, load-reserve, store-conditional, successful store-conditional |
+
+IPC and misses per thousand instructions (MPKI) use only simultaneous counts from the same group. Completed PPC instructions exclude folded branches. L1 data misses include touches. A rejected interval means the poll was too late or a counter reached its high bit. Short runs can show unavailable ratios. See the [MPC7410/MPC7400 manual, chapter 11](https://www.nxp.com/docs/en/reference-manual/MPC7410UM.pdf#page=513).
+
+WPF1 stores a `PMU1` row (PVR, device status or NTSTATUS, current reader count) followed on success by 28 `PMC ` rows. Each contains `group * 8 + field` and a cumulative unsigned 64-bit total, low word first. Fields 0–3 follow the table, then time-base ticks, accepted intervals and rejected intervals. The reader subtracts the preceding snapshot before applying the time filter. Old WPF files still work.
+
 ### PowerXP performance
 
 To reproduce the block translation, run the following command on the timer-fixed BYOND 334 DLL. Install the new `wowppc.dll` and the resulting `byond.dll.aot.dll` together. The `--base` value sets the PE preference for comparison with the original sidecar. The block loader can map its data anywhere.

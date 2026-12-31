@@ -2,10 +2,10 @@ LLVM_BIN ?= /opt/llvm-ppc-nt/bin
 export LLVM_BIN
 LIBTOOL := $(LLVM_BIN)/llvm-lib
 PPC := powerpcle-pc-windows-msvc
-RUST_SOURCES := $(wildcard src/*.rs src/*/*.rs src/jit/compile/*.rs)
+RUST_SOURCES := $(wildcard src/*.rs src/*/*.rs src/jit/compile/*.rs src/wowppc/profile/*.rs)
 OUT_DLL := target/$(PPC)/release/wx86cpu.dll
 
-.PHONY: all wowppc test clean
+.PHONY: all wowppc wowppc-profile test clean
 all: wx86cpu.dll
 
 build:
@@ -27,6 +27,13 @@ wowppc.dll: wowppc.def link_wowppc.sh Cargo.toml $(RUST_SOURCES)
 	cargo +nt-ppc rustc --lib --crate-type cdylib --features wowppc --target $(PPC) --release \
 		-Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem
 	cp -f $(OUT_DLL) $@
+
+# Separate target directory keeps the instrumented DLL out of normal images.
+wowppc-profile: | build
+	RUSTFLAGS="-Clinker=$(CURDIR)/link_wowppc.sh -Clink-arg=/map:$(CURDIR)/build/wowppc.map" \
+	cargo +nt-ppc rustc --target-dir target/profile --lib --crate-type cdylib --features hw-profile --target $(PPC) --release \
+		-Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem
+	cp -f target/profile/$(PPC)/release/wx86cpu.dll build/wowppc.dll
 
 test:
 	cargo nextest run

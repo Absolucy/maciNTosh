@@ -126,6 +126,8 @@ impl BlockTable {
 			.checked_sub(1)?;
 		let slot = &mut self.slots[i % SLOTS];
 		if slot.chunk != Some(i) {
+			#[cfg(feature = "hw-profile")]
+			crate::wowppc::profile::CHNK.inc();
 			let source = range(self.len, &self.index, i)?;
 			if source.len() > lz4_flex::block::get_maximum_output_size(MAX_CHUNK) {
 				return None;

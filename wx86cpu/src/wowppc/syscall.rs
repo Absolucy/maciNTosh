@@ -353,6 +353,12 @@ pub unsafe fn dispatch_int2e(thread: *mut WowPpcThread) -> SyscallAction {
 	let args = arg_ptr as *const u32;
 	let words = safe_arg_words(arg_ptr, stack_limit, stack_base);
 
+	#[cfg(feature = "hw-profile")]
+	{
+		super::profile::syscall(num);
+		// XP SP1 NtTerminateProcess and NtTerminateThread may never return.
+		super::exports::checkpoint(matches!(num, 0x101 | 0x102));
+	}
 	let status = match num {
 		SYS_CALLBACK_RETURN => {
 			let result = unsafe { read_unaligned(args) };

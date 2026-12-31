@@ -7,6 +7,8 @@ pub mod exports;
 #[cfg(all(target_arch = "powerpc", target_os = "windows"))]
 mod image;
 pub mod path;
+#[cfg(feature = "hw-profile")]
+pub(crate) mod profile;
 #[cfg(any(test, all(target_arch = "powerpc", target_os = "windows")))]
 pub(crate) mod sidecar;
 #[cfg(all(target_arch = "powerpc", target_os = "windows"))]

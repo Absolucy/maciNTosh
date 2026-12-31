@@ -31,7 +31,11 @@ The PowerXP harness builds this script as `hd:4,\xp-menu` on the recovery volume
 
 Use the PowerXP harness's `netflash/build.sh` and its recovery USB stick for this layout. The generic boot menu installer below targets a separate partition. The NetFlash menu lives alongside the recovery loader, so replacing XP leaves the menu intact.
 
-NetFlash sets `boot-device` and `auto-boot?` after verifying a recovery installation or update. XP-only flashes leave them alone. If automatic configuration fails, test `boot hd:4,\xp-menu` in Open Firmware, then press **O**. Record the old value with `printenv boot-device` before setting the startup path.
+To update Ethernet Recovery, run `python3 netflash/serve.py HOST_IP --update-recovery` in the PowerXP harness and choose **2** on the SSD menu. The client runs from RAM, saves a rollback copy there and replaces only the HFS recovery volume. Keep a recovery stick available in case of power loss.
+
+Both FAT16 and NTFS installations keep recovery at `hd:4`. To replace the FAT16 Windows installation on a stock NetFlash SSD with the split NTFS image, back up all XP files and use `--ntfs --switch-layout`. Later XP updates use `--ntfs` alone. The loader on MBR partition 1 detects the marker and starts Windows on NTFS partition 2.
+
+NetFlash sets `boot-device` and `auto-boot?` after verifying a USB-based recovery installation or update. SSD self-updates and XP-only flashes leave them alone. If automatic configuration fails, test `boot hd:4,\xp-menu` in Open Firmware, then press **O**. Record the old value with `printenv boot-device` before setting the startup path.
 
 ```forth
 setenv boot-device hd:4,\xp-menu

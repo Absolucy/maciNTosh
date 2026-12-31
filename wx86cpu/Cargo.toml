@@ -14,6 +14,7 @@ path = "src/bin/wx86_aot.rs"
 [features]
 profile = []
 wowppc = []
+hw-profile = ["wowppc"]
 
 [dependencies]
 iced-x86 = { version = "1.22", default-features = false, features = [

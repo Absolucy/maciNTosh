@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+//! ProfileTime counts interrupted PCs, including the interiors of linked
+//! chains. Keep ownership of the address map with the translation cache.
+
+#![cfg_attr(not(target_arch = "powerpc"), allow(dead_code))]
+
+extern crate alloc;
+#[cfg(all(target_arch = "powerpc", target_os = "windows"))]
+pub(crate) mod nt;
+pub(super) mod pmu;
+
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+const BUCKET: usize = 8; // install_block pads to pairs of PowerPC words.
+type Record = [u32; 4];
+
+pub(crate) struct Counter(AtomicU32);
+
+impl Counter {
+	#[inline]
+	pub fn add(&self, n: u32) {
+		self.0.fetch_add(n, Relaxed);
+	}
+
+	#[inline]
+	pub fn inc(&self) {
+		self.add(1);
+	}
+}
+
+macro_rules! counters {
+	($($name:ident),*) => {
+		$(pub(crate) static $name: Counter = Counter(AtomicU32::new(0));)*
+		const METRICS: &[(&str, &Counter)] = &[$((stringify!($name), &$name)),*];
+	};
+}
+
+counters!(
+	FULL, LINK, FLSH, INVA, RYLD, WYLD, FAUL, RETR, FORC, FALL, LOST, PROB, SIDE, MISS, CHNK, COMP,
+	SKIP, RACE, FAIL, LLVM, PTIM, ATIM, JTIM, ITIM, AINS, JINS, ABYT, JBYT
+);
+
+pub(crate) static EXITS: [Counter; 6] = [const { Counter(AtomicU32::new(0)) }; 6];
+static SERVICES: [Counter; 1024] = [const { Counter(AtomicU32::new(0)) }; 1024];
+
+pub(crate) fn syscall(num: u32) {
+	let slot = match num {
+		0..=283 => num,
+		0x1000..=0x129a => num - 0x1000 + 284,
+		_ => return,
+	};
+	SERVICES[slot as usize].inc();
+}
+
+// Never lock or allocate on fallback. Keys stay assigned for process lifetime.
+// Report untracked events explicitly if four probes fail.
+static SITES: [(AtomicU32, Counter); 4096] =
+	[const { (AtomicU32::new(0), Counter(AtomicU32::new(0))) }; 4096];
+
+pub(crate) fn fallback(eip: u32) {
+	FALL.inc();
+	let start = (eip.wrapping_mul(0x9e37_79b9) >> 20) as usize;
+	for i in 0..4 {
+		let (key, hits) = &SITES[(start + i) & (SITES.len() - 1)];
+		let found = key.load(Relaxed);
+		if eip != 0
+			&& (found == eip
+				|| (found == 0 && key.compare_exchange(0, eip, Relaxed, Relaxed).is_ok()))
+		{
+			hits.inc();
+			return;
+		}
+	}
+	LOST.inc();
+}
+
+#[derive(Default)]
+struct Batch {
+	rows: Vec<Record>,
+	dropped: u32,
+}
+
+impl Batch {
+	fn push(&mut self, tag: &[u8; 4], a: u32, b: u32, n: u32) {
+		if self.rows.len() >= 16384 {
+			self.dropped += 1;
+			return;
+		}
+		self.rows.push([u32::from_le_bytes(*tag), a, b, n]);
+	}
+
+	fn counter(&mut self, tag: &[u8; 4], id: u32, counter: &Counter) {
+		if counter.0.load(Relaxed) != 0 {
+			self.push(tag, id, 0, counter.0.swap(0, Relaxed));
+		}
+	}
+}
+
+struct Block {
+	eip: u32,
+	start: usize,
+	aot: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Recording {
+	// Storage stays at a fixed address for the lifetime of the NT profile
+	// objects. NT updates these through a locked kernel alias.
+	cache: Vec<AtomicU32>,
+	native: Vec<AtomicU32>,
+	blocks: Vec<Block>,
+	used: usize,
+	batch: Batch,
+}
+
+impl Recording {
+	pub fn installed(&mut self, eip: u32, bytes: usize, aot: bool) {
+		if aot {
+			AINS.inc();
+			ABYT.add(bytes as u32);
+		} else {
+			JINS.inc();
+			JBYT.add(bytes as u32);
+		}
+		self.blocks.push(Block {
+			eip,
+			start: self.used,
+			aot,
+		});
+		self.used += bytes / BUCKET;
+	}
+
+	// Always called with exclusive access, so no thread can execute in
+	// the cache while we drain it or reuse a PC for another guest block.
+	fn drain_cache(&mut self) {
+		for (i, slot) in self.cache.iter().take(self.used).enumerate() {
+			if slot.load(Relaxed) == 0 {
+				continue;
+			}
+			let block = &self.blocks[self.blocks.partition_point(|b| b.start <= i) - 1];
+			self.batch.push(
+				if block.aot { b"AOT " } else { b"JIT " },
+				block.eip,
+				((i - block.start) * BUCKET) as u32,
+				slot.swap(0, Relaxed),
+			);
+		}
+	}
+
+	pub fn reset_cache(&mut self) {
+		self.drain_cache();
+		self.blocks.clear();
+		self.used = 0;
+		FLSH.inc();
+	}
+
+	pub fn module(&mut self, start: u32, end: u32, name: &[u16]) {
+		self.batch.push(b"MOD ", start, end, 0);
+		for chunk in name.chunks(8) {
+			let mut bytes = [0; 8];
+			for (b, &c) in bytes.iter_mut().zip(chunk) {
+				*b = u8::try_from(c)
+					.ok()
+					.filter(u8::is_ascii_graphic)
+					.unwrap_or(b'_');
+			}
+			let bits = u64::from_le_bytes(bytes);
+			self.batch
+				.push(b"NAME", start, bits as u32, (bits >> 32) as u32);
+		}
+	}
+
+	pub fn snapshot(
+		&mut self,
+		timestamp: u64,
+		cpu: Option<(u32, u32)>,
+		pmu: Option<pmu::Snapshot>,
+		force: bool,
+	) -> Vec<Record> {
+		self.drain_cache();
+		for (i, slot) in self.native.iter().enumerate() {
+			if slot.load(Relaxed) != 0 {
+				self.batch
+					.push(b"NAT ", (i * BUCKET) as u32, 0, slot.swap(0, Relaxed));
+			}
+		}
+		for &(name, counter) in METRICS {
+			self.batch
+				.counter(name.as_bytes().try_into().unwrap(), 0, counter);
+		}
+		for (i, counter) in EXITS.iter().enumerate() {
+			self.batch.counter(b"EXIT", i as u32, counter);
+		}
+		for (i, counter) in SERVICES.iter().enumerate() {
+			self.batch.counter(
+				b"CALL",
+				if i < 284 { i } else { i - 284 + 0x1000 } as u32,
+				counter,
+			);
+		}
+		for (key, hits) in &SITES {
+			if hits.0.load(Relaxed) != 0 {
+				self.batch.counter(b"SITE", key.load(Relaxed), hits);
+			}
+		}
+		if let Some(totals) = pmu {
+			totals.append(&mut self.batch);
+		}
+		if let Some((kernel, user)) = cpu {
+			self.batch.push(b"CPU ", kernel, user, 0);
+		}
+		let mut batch = core::mem::take(&mut self.batch);
+		let tag = if force { *b"STOP" } else { *b"TIME" };
+		batch.rows.push([
+			u32::from_le_bytes(tag),
+			timestamp as u32,
+			(timestamp >> 32) as u32,
+			batch.dropped,
+		]);
+		batch.rows
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::Recording;
+	use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+	#[test]
+	fn separates_linked_blocks_and_reused_addresses() {
+		let mut p = Recording {
+			cache: (0..6).map(|_| AtomicU32::new(0)).collect(),
+			..Recording::default()
+		};
+		p.installed(0x1000, 16, true);
+		p.installed(0x2000, 32, false);
+		p.cache[1].store(3, Relaxed);
+		p.cache[2].store(4, Relaxed);
+		p.cache[5].store(5, Relaxed);
+		p.reset_cache();
+		p.installed(0x3000, 16, false);
+		p.cache[1].store(6, Relaxed);
+		let rows = p.snapshot(1, None, None, false);
+		let aot = u32::from_le_bytes(*b"AOT ");
+		let jit = u32::from_le_bytes(*b"JIT ");
+		assert_eq!(rows[..4], [
+			[aot, 0x1000, 8, 3],
+			[jit, 0x2000, 0, 4],
+			[jit, 0x2000, 24, 5],
+			[jit, 0x3000, 8, 6]
+		]);
+		assert!(
+			p.snapshot(2, None, None, true)
+				.iter()
+				.all(|r| r[0] != aot && r[0] != jit)
+		);
+	}
+}

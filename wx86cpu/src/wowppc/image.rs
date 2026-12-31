@@ -256,7 +256,7 @@ struct MappedName {
 
 /// Query the actual section file name. The x86 loader may still be starting
 /// up or may have opened a System32 path redirected to SysWOW32.
-fn open_sidecar(base: u32) -> Option<(MappedImage, AotHeader)> {
+fn mapped_name(base: u32) -> Option<(MappedName, Range<usize>)> {
 	let mut buf = MappedName {
 		name: UnicodeString {
 			length: 0,
@@ -285,6 +285,23 @@ fn open_sidecar(base: u32) -> Option<(MappedImage, AotHeader)> {
 	}
 	let start = offset / 2;
 	let end = start + usize::from(buf.name.length) / 2;
+	buf.path.get(start..end)?;
+	Some((buf, start..end))
+}
+
+#[cfg(feature = "hw-profile")]
+pub(super) fn basename(base: u32) -> Option<Vec<u16>> {
+	let (buf, range) = mapped_name(base)?;
+	Some(
+		buf.path[range]
+			.rsplit(|c| *c == b'\\' as u16)
+			.next()?
+			.to_vec(),
+	)
+}
+
+fn open_sidecar(base: u32) -> Option<(MappedImage, AotHeader)> {
+	let (mut buf, Range { start, end }) = mapped_name(base)?;
 	let suffix = utf16!(".aot.dll");
 	buf.path
 		.get_mut(end..end + suffix.len())?

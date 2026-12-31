@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 extern crate alloc;
+#[cfg(feature = "hw-profile")]
+use super::profile::{self, nt::ticks};
 use crate::{
 	aot::{AOT_EXIT_BOP, AOT_EXIT_INTERPRET, AotRegistry},
 	cpu::{
@@ -494,6 +496,8 @@ pub struct WowPpcThread {
 unsafe fn lock_read_nt() {
 	let mut spins = 0u32;
 	JIT_LOCK.lock_read(|| {
+		#[cfg(feature = "hw-profile")]
+		profile::RYLD.inc();
 		spins = spins.wrapping_add(1);
 		unsafe {
 			if spins <= 16 {
@@ -510,6 +514,8 @@ unsafe fn lock_read_nt() {
 unsafe fn lock_write_nt() {
 	let mut spins = 0u32;
 	JIT_LOCK.lock_write(|| {
+		#[cfg(feature = "hw-profile")]
+		profile::WYLD.inc();
 		spins = spins.wrapping_add(1);
 		unsafe {
 			if spins <= 16 {
@@ -522,7 +528,25 @@ unsafe fn lock_write_nt() {
 	});
 }
 
+#[cfg(feature = "hw-profile")]
+pub(super) fn checkpoint(force: bool) {
+	let Some(now) = profile::nt::begin(force) else {
+		return;
+	};
+	let cpu = profile::nt::cpu_ms();
+	let pmu = profile::pmu::read();
+	unsafe { lock_write_nt() };
+	let rows = unsafe { (*core::ptr::addr_of_mut!(JIT_CACHE)).as_mut() }
+		.and_then(|c| c.profile.as_mut())
+		.map(|p| p.snapshot(now, cpu, pmu, force))
+		.unwrap_or_default();
+	JIT_LOCK.unlock_write();
+	profile::nt::write(&rows);
+}
+
 pub unsafe fn flush_translations(base: u32, len: u32) {
+	#[cfg(feature = "hw-profile")]
+	profile::INVA.inc();
 	let freed = unsafe {
 		lock_write_nt();
 		INVALIDATIONS.fetch_add(1, Ordering::Relaxed);
@@ -545,15 +569,26 @@ pub unsafe fn flush_translations(base: u32, len: u32) {
 /// Probe without holding the translation lock across I/O or guest memory
 /// accesses. A racing flush requires a fresh lookup, even on a negative hit.
 unsafe fn probe_aot(eip: u32, epoch: u32) -> bool {
+	#[cfg(feature = "hw-profile")]
+	profile::PROB.inc();
 	let Some(mut probe) = image::probe(eip) else {
 		return false;
 	};
+	#[cfg(feature = "hw-profile")]
+	let name = image::basename(probe.range.start);
 	unsafe { lock_write_nt() };
 	let mut retry = epoch != INVALIDATIONS.load(Ordering::Relaxed);
 	let mut registered = false;
 	if !retry && let Some(registry) = unsafe { (*core::ptr::addr_of_mut!(AOT_REGISTRY)).as_mut() } {
 		retry = registry.is_eip_probed(eip);
 		if !retry {
+			#[cfg(feature = "hw-profile")]
+			if let Some(name) = name
+				&& let Some(cache) = unsafe { (*core::ptr::addr_of_mut!(JIT_CACHE)).as_mut() }
+				&& let Some(p) = cache.profile.as_mut()
+			{
+				p.module(probe.range.start, probe.range.end, &name);
+			}
 			registry.mark_probed_range(probe.range.start, probe.range.end);
 			if let Some(sidecar) = &mut probe.sidecar {
 				registered = registry.register_image(
@@ -569,6 +604,8 @@ unsafe fn probe_aot(eip: u32, epoch: u32) -> bool {
 	// Drop duplicate and rejected views outside the lock. The registry owns
 	// successful mappings until flush_translations removes them.
 	if registered && let Some(sidecar) = probe.sidecar {
+		#[cfg(feature = "hw-profile")]
+		profile::SIDE.inc();
 		let _base = sidecar.image.into_raw();
 		#[cfg(feature = "profile")]
 		log_hex("[wowppc] AOT guest/native/entries", &[
@@ -895,7 +932,16 @@ unsafe extern "C" fn sim_loop_body(raw_arg: *mut c_void) {
 	// Delay patching a direct JIT exit until the normal dispatcher has
 	// handled hooks, sidecar discovery and the AOT lookup for its target.
 	let mut pending_chain = None;
+	#[cfg(feature = "hw-profile")]
+	let mut poll = 0u32;
 	loop {
+		#[cfg(feature = "hw-profile")]
+		{
+			poll = poll.wrapping_add(1);
+			if poll & 4095 == 0 {
+				checkpoint(false);
+			}
+		}
 		let chain = pending_chain.take();
 		if unsafe { (*host_ptr).stop } {
 			return;
@@ -936,6 +982,8 @@ unsafe extern "C" fn sim_loop_body(raw_arg: *mut c_void) {
 			};
 		let cpu = unsafe { &mut (*thread_ptr).cpu };
 		if force_t0 {
+			#[cfg(feature = "hw-profile")]
+			profile::FORC.inc();
 			if cpu.step(&mut mem, unsafe { &mut *host_ptr }) == StepOutcome::Unsimulate {
 				unsafe { (*host_ptr).stop = true };
 				return;
@@ -955,6 +1003,8 @@ unsafe extern "C" fn sim_loop_body(raw_arg: *mut c_void) {
 			})
 		});
 		if let Some(reason) = aot_exit {
+			#[cfg(feature = "hw-profile")]
+			profile::LLVM.inc();
 			JIT_LOCK.unlock_read();
 			// The lifter leaves EIP on the BOP or unsupported instruction.
 			// Let the interpreter advance it and issue any callbacks unlocked.
@@ -987,6 +1037,10 @@ unsafe extern "C" fn sim_loop_body(raw_arg: *mut c_void) {
 					unsafe { jit_enter_ppc(entry, cpu, cache.dispatch_table_ptr(), BLOCK_BUDGET) };
 				cpu.jit_in_code.store(0, Ordering::Release);
 				JIT_LOCK.unlock_read();
+				#[cfg(feature = "hw-profile")]
+				if let Some(counter) = profile::EXITS.get(exit.reason as usize) {
+					counter.inc();
+				}
 				match exit.reason {
 					EXIT_UNSIMULATE => {
 						unsafe { (*host_ptr).stop = true };
@@ -1010,15 +1064,39 @@ unsafe extern "C" fn sim_loop_body(raw_arg: *mut c_void) {
 				let probe = eip & 0xFFFF_F000 != 0x7FFE_0000
 					&& registry.is_some_and(|r| !r.is_eip_probed(eip));
 				JIT_LOCK.unlock_read();
-				if probe && unsafe { probe_aot(eip, epoch) } {
-					continue;
+				if probe {
+					#[cfg(feature = "hw-profile")]
+					let before = ticks();
+					let retry = unsafe { probe_aot(eip, epoch) };
+					#[cfg(feature = "hw-profile")]
+					profile::PTIM.add(ticks().wrapping_sub(before));
+					if retry {
+						continue;
+					}
 				}
 
 				// Fetch guest bytes outside the lock: an invalid EIP can fault.
 				// Skip the cold lookup for opcodes without a native block.
+				let compile = || {
+					#[cfg(feature = "hw-profile")]
+					let before = ticks();
+					let result = compile_block(&mem, eip, helpers);
+					#[cfg(feature = "hw-profile")]
+					{
+						profile::JTIM.add(ticks().wrapping_sub(before));
+						profile::COMP.inc();
+						if matches!(result, CompileOutcome::InterpretOne) {
+							profile::SKIP.inc();
+						}
+					}
+					result
+				};
+				let mut from_aot = false;
 				let block = if !have_jit || interpreter_only(&mem, eip, packed) {
 					CompileOutcome::InterpretOne
 				} else if packed {
+					#[cfg(feature = "hw-profile")]
+					let before = ticks();
 					unsafe { lock_write_nt() };
 					let block = unsafe {
 						(*core::ptr::addr_of_mut!(AOT_REGISTRY))
@@ -1034,18 +1112,29 @@ unsafe extern "C" fn sim_loop_body(raw_arg: *mut c_void) {
 							log_hex("[wowppc] AOT blocks/eip", &[n, eip]);
 						}
 					}
-					block.map_or_else(|| compile_block(&mem, eip, helpers), CompileOutcome::Block)
+					from_aot = block.is_some();
+					#[cfg(feature = "hw-profile")]
+					{
+						profile::ATIM.add(ticks().wrapping_sub(before));
+						if !from_aot {
+							profile::MISS.inc();
+						}
+					}
+					block.map_or_else(compile, CompileOutcome::Block)
 				} else {
-					compile_block(&mem, eip, helpers)
+					compile()
 				};
 				if let CompileOutcome::Block(buf) = block {
+					#[cfg(feature = "hw-profile")]
+					let before = ticks();
 					unsafe { lock_write_nt() };
 					let stale = epoch != INVALIDATIONS.load(Ordering::Relaxed);
 					let mut installed = false;
 					if !stale
 						&& let Some(cache) =
 							unsafe { (*core::ptr::addr_of_mut!(JIT_CACHE)).as_mut() }
-						&& let Some(ppc) = cache.install_block(buf, flush_icache_range)
+						&& let Some(ppc) =
+							cache.install_block_from(buf, from_aot, flush_icache_range)
 					{
 						installed = true;
 						if let Some((expected, slot, target)) = chain
@@ -1055,12 +1144,23 @@ unsafe extern "C" fn sim_loop_body(raw_arg: *mut c_void) {
 						}
 					}
 					JIT_LOCK.unlock_write();
+					#[cfg(feature = "hw-profile")]
+					{
+						profile::ITIM.add(ticks().wrapping_sub(before));
+						if stale {
+							profile::RACE.inc();
+						} else if !installed {
+							profile::FAIL.inc();
+						}
+					}
 					if stale || installed {
 						continue;
 					}
 				}
 			}
 		}
+		#[cfg(feature = "hw-profile")]
+		profile::fallback(cpu.eip);
 		if cpu.step_fallback(&mut mem, unsafe { &mut *host_ptr }) == StepOutcome::Unsimulate {
 			unsafe { (*host_ptr).stop = true };
 			return;
@@ -1241,7 +1341,7 @@ unsafe fn alloc_exit_trampoline() -> Result<u32, i32> {
 }
 
 /// Keep the smaller cache available on memory-constrained machines.
-unsafe fn init_jit_cache() {
+unsafe fn init_jit_cache(_peb: *mut u8) {
 	for capacity in [CODE_CACHE_BYTES, CODE_CACHE_BYTES / 2] {
 		let mut buf: *mut c_void = null_mut();
 		let mut size = capacity;
@@ -1261,6 +1361,13 @@ unsafe fn init_jit_cache() {
 				buf as u32,
 				capacity / core::mem::size_of::<u32>(),
 			);
+			#[cfg(feature = "hw-profile")]
+			let cache = {
+				let exe = unsafe { read_unaligned(_peb.add(PEB_IMAGE_BASE_OFFSET).cast::<u32>()) };
+				let mut cache = cache;
+				cache.profile = profile::nt::start(buf as u32, capacity, exe);
+				cache
+			};
 			unsafe {
 				*core::ptr::addr_of_mut!(JIT_CACHE) = Some(cache);
 			}
@@ -1345,6 +1452,8 @@ unsafe fn enter_x86_ldr_init(
 	};
 	unsafe {
 		run_sim_loop_guarded(thread_ptr, &mut host);
+		#[cfg(feature = "hw-profile")]
+		checkpoint(true);
 		NtTerminateProcess(CURRENT_PROCESS, 0);
 	}
 	loop {
@@ -1398,7 +1507,7 @@ pub unsafe extern "C" fn WowPpcLdrpInitialize(ppc_ctx: *mut u8) -> ! {
 		unsafe {
 			init_private_heap();
 			*core::ptr::addr_of_mut!(AOT_REGISTRY) = Some(AotRegistry::new());
-			init_jit_cache();
+			init_jit_cache(peb);
 		}
 
 		let ntdll_base = match unsafe { map_x86_ntdll() } {
@@ -1546,6 +1655,8 @@ pub unsafe extern "C" fn WowPpcPrepareForException(
 	let ppc_ctx = unsafe { &mut *context_record.cast::<ContextPpc>() };
 	let rec = unsafe { &*thread.recovery };
 
+	#[cfg(feature = "hw-profile")]
+	profile::FAUL.inc();
 	let tier = thread.cpu.jit_in_code.swap(0, Ordering::AcqRel);
 	if tier == IN_AOT {
 		// LLVM keeps guest values in locals until the next sync point.
@@ -1571,6 +1682,8 @@ pub unsafe extern "C" fn WowPpcPrepareForException(
 			&& er.number_parameters >= 2
 			&& (er.exception_information[1] & 0xFFFF_F000) == 0x7FFE_0000
 		{
+			#[cfg(feature = "hw-profile")]
+			profile::RETR.inc();
 			thread.force_interpret_one = true;
 			unsafe {
 				restore_ppc_recovery(ppc_ctx, rec);

@@ -101,6 +101,8 @@ struct ChainSlotRecord {
 }
 
 pub struct JitCache {
+	#[cfg(feature = "hw-profile")]
+	pub(crate) profile: Option<crate::wowppc::profile::Recording>,
 	code_base: *mut u32,
 	code_base_va: u32,
 	code_cap_words: usize,
@@ -124,6 +126,8 @@ impl JitCache {
 			.ok()
 			.expect("dispatch table length matches DISPATCH_TABLE_LEN");
 		Self {
+			#[cfg(feature = "hw-profile")]
+			profile: None,
 			code_base,
 			code_base_va,
 			code_cap_words: cap_words,
@@ -196,6 +200,10 @@ impl JitCache {
 	/// Resets the entire translation cache, invalidating all blocks, chain
 	/// slots, fault entries, and dispatch entries.
 	pub fn flush_all(&mut self) {
+		#[cfg(feature = "hw-profile")]
+		if let Some(profile) = &mut self.profile {
+			profile.reset_cache();
+		}
 		// In PowerPC swizzled little-endian mode (MSR[LE]=1), 32-bit stores XOR
 		// their physical address by 4. Clearing the old span in 8-byte pairs
 		// ensures both halves of every pair are written so QEMU's TCG dirty
@@ -247,6 +255,15 @@ impl JitCache {
 		buf: CompiledBlockBuf,
 		flush_icache: impl FnOnce(*const u32, usize),
 	) -> Option<u32> {
+		self.install_block_from(buf, false, flush_icache)
+	}
+
+	pub(crate) fn install_block_from(
+		&mut self,
+		buf: CompiledBlockBuf,
+		_from_aot: bool,
+		flush_icache: impl FnOnce(*const u32, usize),
+	) -> Option<u32> {
 		let padded_len = buf.code.len() + (buf.code.len() & 1);
 		if padded_len > self.code_cap_words {
 			return None;
@@ -256,6 +273,8 @@ impl JitCache {
 		}
 		if self.code_len_words + padded_len > self.code_cap_words || self.blocks.len() >= MAX_BLOCKS
 		{
+			#[cfg(feature = "hw-profile")]
+			crate::wowppc::profile::FULL.inc();
 			self.flush_all();
 		}
 
@@ -302,6 +321,10 @@ impl JitCache {
 			ppc_entry,
 		};
 
+		#[cfg(feature = "hw-profile")]
+		if let Some(profile) = &mut self.profile {
+			profile.installed(buf.entry_eip, padded_len * 4, _from_aot);
+		}
 		self.code_len_words += padded_len;
 		flush_icache(dst_ptr, padded_len * 4);
 		Some(ppc_entry)
@@ -365,6 +388,8 @@ impl JitCache {
 				p.write_volatile(p.read_volatile());
 			}
 		}
+		#[cfg(feature = "hw-profile")]
+		crate::wowppc::profile::LINK.inc();
 		rec.patched = true;
 		flush_icache(
 			unsafe { self.code_base.add(pair_start) },
