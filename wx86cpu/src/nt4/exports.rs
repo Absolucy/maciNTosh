@@ -560,6 +560,7 @@ unsafe fn run_jit(cpu: &mut CpuState, cache: &mut JitCache) {
 		materialize_flags_code: materialize_flags_code_addr(),
 		x87_code: 0,
 		cmpxchg64_code: 0,
+		syscall_code: 0,
 	};
 
 	cpu.enter_running(&mut host);
@@ -854,7 +855,7 @@ pub unsafe extern "C" fn CpuResetToConsistentState(exception_pointers: *mut c_vo
 				{
 					let ep = &*(exception_pointers as *const ExceptionPointers);
 					if !ep.context_record.is_null() {
-						cache.rollback_context(&mut *cpu, &*ep.context_record, None);
+						cache.rollback_context(&mut *cpu, &*ep.context_record, &[]);
 					}
 				}
 				JIT_LOCK.unlock_read();

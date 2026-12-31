@@ -26,6 +26,7 @@ pub struct BlockHelpers {
 	pub materialize_flags: u32,
 	pub x87: u32,
 	pub cmpxchg64: u32,
+	pub syscall: u32,
 }
 
 fn take<'a, const N: usize>(src: &mut &'a [u8]) -> Option<&'a [u8; N]> {
@@ -280,6 +281,7 @@ fn decode(
 			0 => helpers.materialize_flags,
 			1 => helpers.x87,
 			2 => helpers.cmpxchg64,
+			3 => helpers.syscall,
 			_ => return None,
 		};
 		*hi = (*hi & 0xffff0000) | (address >> 16);
@@ -470,6 +472,7 @@ mod tests {
 		materialize_flags: 0x6010_5840,
 		x87: 0x6010_8090,
 		cmpxchg64: 0xFFFF_EC40,
+		syscall: 0x6010_A000,
 	};
 
 	fn sample(i: usize) -> OfflineBlock {

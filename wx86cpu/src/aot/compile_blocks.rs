@@ -230,6 +230,7 @@ mod tests {
 					materialize_flags_code: HELPER,
 					x87_code: HELPER,
 					cmpxchg64_code: HELPER,
+					syscall_code: HELPER,
 				},
 				&mut Live::<true>,
 			) else {
@@ -268,6 +269,7 @@ mod tests {
 			materialize_flags: 0x60101234,
 			x87: 0x60105678,
 			cmpxchg64: 0xFFFFEC40,
+			syscall: 0x60109ABC,
 		};
 		let mut table = unsafe { BlockTable::new(&blob) }.unwrap();
 		let rva = ENTRY - BASE;
@@ -292,6 +294,7 @@ mod tests {
 				materialize_flags_code: helpers.materialize_flags,
 				x87_code: helpers.x87,
 				cmpxchg64_code: helpers.cmpxchg64,
+				syscall_code: helpers.syscall,
 			},
 			&mut Live::<true>,
 		) else {
@@ -320,6 +323,7 @@ mod tests {
 					materialize_flags: 0,
 					x87: 0,
 					cmpxchg64: 0,
+					syscall: 0,
 				})
 				.unwrap();
 			assert_eq!(packed.dispatch, Some(expected));

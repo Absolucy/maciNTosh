@@ -289,7 +289,6 @@ fn mapped_name(base: u32) -> Option<(MappedName, Range<usize>)> {
 	Some((buf, start..end))
 }
 
-#[cfg(feature = "hw-profile")]
 pub(super) fn basename(base: u32) -> Option<Vec<u16>> {
 	let (buf, range) = mapped_name(base)?;
 	Some(

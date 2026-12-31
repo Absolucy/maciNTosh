@@ -193,19 +193,15 @@ impl JitCache {
 		&self,
 		cpu: &mut crate::cpu::CpuState,
 		ctx: &crate::jit::ContextPpc,
-		helper_range: Option<core::ops::Range<u32>>,
+		helper_ranges: &[core::ops::Range<u32>],
 	) -> bool {
-		crate::jit::rollback_from_ppc_context_with_helper(
-			cpu,
-			ctx,
-			&self.hot_faults,
-			helper_range.clone(),
-		) || crate::jit::rollback_from_ppc_context_with_helper(
-			cpu,
-			ctx,
-			&self.cold_faults,
-			helper_range,
-		)
+		crate::jit::rollback_from_ppc_context_with_helper(cpu, ctx, &self.hot_faults, helper_ranges)
+			|| crate::jit::rollback_from_ppc_context_with_helper(
+				cpu,
+				ctx,
+				&self.cold_faults,
+				helper_ranges,
+			)
 	}
 
 	#[inline]

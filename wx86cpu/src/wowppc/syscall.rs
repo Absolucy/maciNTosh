@@ -3,7 +3,7 @@
 extern crate alloc;
 use crate::{
 	cpu::{CpuState, REG_EAX, REG_EDX},
-	jit::ContextPpc,
+	jit::{ContextPpc, EXIT_DISPATCH, OFF_EFLAGS, OFF_EIP, OFF_REGS, intercepted_syscall_words},
 	wowppc::{
 		CURRENT_PROCESS, CURRENT_THREAD, ExceptionRecord, FNID_CALLWINDOWPROC, FNID_EDIT,
 		GCL_WNDPROC, GWL_WNDPROC, InitialTeb, IoStatusBlock, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
@@ -27,6 +27,7 @@ use alloc::vec;
 use core::{
 	arch::global_asm,
 	ffi::c_void,
+	mem::offset_of,
 	ptr::{copy_nonoverlapping, null_mut, read_unaligned, write_unaligned},
 	sync::atomic::{AtomicU32, Ordering},
 };
@@ -118,9 +119,258 @@ pub enum SyscallAction {
 	},
 }
 
+/// Shared addresses read by `wowppc_fast_syscall` through
+/// `CpuState.fast_sc_ctx`.
+#[repr(C)]
+pub struct FastSyscallCtx {
+	pub lock_state: *const u32,
+	pub cache_gen: *const u32,
+	pub lock_slow_code: u32,
+	pub profile_code: u32,
+}
+
+unsafe impl Sync for FastSyscallCtx {}
+
+const _: () = {
+	assert!(offset_of!(FastSyscallCtx, lock_state) == 0);
+	assert!(offset_of!(FastSyscallCtx, cache_gen) == 4);
+	assert!(offset_of!(FastSyscallCtx, lock_slow_code) == 8);
+	assert!(offset_of!(FastSyscallCtx, profile_code) == 12);
+	assert!(offset_of!(CpuState, fast_sc_ctx) < 32768);
+	assert!(offset_of!(CpuState, jit_in_code) < 32768);
+	assert!(offset_of!(CpuState, suspend_req) < 32768);
+};
+
 unsafe extern "C" {
 	fn wowppc_raw_syscall_raw(num: u32, args: *const u32, words: u32) -> i32;
+	fn wowppc_fast_syscall_bounds(out_bounds: *mut [u32; 3]);
 }
+
+/// Returns `(entry_va, load_fault_range)` for the JIT/AOT fast-path syscall
+/// helper. Faults inside `load_fault_range` happen while `JIT_LOCK` is held
+/// and `LR = bctrl + 4`, so `WowPpcPrepareForException` rolls back cleanly to
+/// the x86 syscall stub entry.
+pub fn fast_syscall_helper() -> (u32, core::ops::Range<u32>) {
+	let mut bounds = [0u32; 3];
+	unsafe { wowppc_fast_syscall_bounds(&mut bounds) };
+	(bounds[0], bounds[1]..bounds[2])
+}
+
+// Direct JIT/AOT pass-through syscall helper.
+//
+// Called from JIT/AOT code via `bctrl` with:
+//   - r3 = XP SP1 syscall number (0..=0x129A)
+//   - r4 = exact argument word count (0..=18)
+//   - r18 (R_ESP) = 4-byte aligned x86 stack pointer (return address at
+//     [r18+0])
+//   - r22 (R_CPU) = &mut CpuState (with fast_sc_ctx populated)
+//   - r2  = wowppc.dll TOC, r31 (R_EXIT) = trampoline exit, LR = bctrl + 4
+//   - JIT_LOCK reader lock held, cpu.jit_in_code == IN_JIT (1)
+//
+// Frame layout (160 bytes, 16-byte aligned):
+//   [r1 + 0..56]    WinNT PPC linkage + parameter save area (callee-owned)
+//   [r1 + 56..96]   syscall stack args 9..18 (read by KiSystemServiceDispatch)
+//   [r1 + 96..128]  syscall reg args 0..7 (private across lock_slow/profile
+// calls)   [r1 + 128]      saved LR (bctrl + 4)
+//   [r1 + 132]      saved r2 (TOC)
+//   [r1 + 136]      saved popped_ret ([r18 + 0])
+//   [r1 + 140]      saved pop_bytes = (arg_words + 1) * 4
+//   [r1 + 144]      saved cache_gen
+//   [r1 + 148]      saved num
+//   [r1 + 152]      saved arg_words
+global_asm!(
+	".section .rdata,\"dr\"",
+	".p2align 2, 0x0",
+	".globl wowppc_fast_syscall_bounds",
+	"wowppc_fast_syscall_bounds:",
+	".long ..wowppc_fast_syscall_bounds",
+	".long .toc",
+	".text",
+	".p2align 2, 0x0",
+	"..wowppc_fast_syscall:",
+	"stwu 1, -160(1)",
+	"mflr 0",
+	"stw 0, 128(1)",
+	"stw 2, 132(1)",
+	"stw 3, 148(1)",
+	"stw 4, 152(1)",
+	"addi 5, 4, 1",
+	"slwi 5, 5, 2",
+	"stw 5, 140(1)",
+	".Lwowppc_fast_sc_load_start:",
+	"lwz 5, 0(18)",
+	"stw 5, 136(1)",
+	"cmpwi 4, 8",
+	"ble .Lfast_sc_reg_copy",
+	"subi 0, 4, 8",
+	"mtctr 0",
+	"addi 11, 18, 32",
+	"addi 12, 1, 52",
+	".Lfast_sc_stk_loop:",
+	"lwzu 0, 4(11)",
+	"stwu 0, 4(12)",
+	"bdnz .Lfast_sc_stk_loop",
+	".Lfast_sc_reg_copy:",
+	"cmpwi 4, 0",
+	"beq .Lfast_sc_load_done",
+	"mr 5, 4",
+	"cmpwi 5, 8",
+	"ble .Lfast_sc_reg_cnt",
+	"li 5, 8",
+	".Lfast_sc_reg_cnt:",
+	"mtctr 5",
+	"mr 11, 18",
+	"addi 12, 1, 92",
+	".Lfast_sc_reg_loop:",
+	"lwzu 0, 4(11)",
+	"stwu 0, 4(12)",
+	"bdnz .Lfast_sc_reg_loop",
+	".Lfast_sc_load_done:",
+	".Lwowppc_fast_sc_load_end:",
+	"lwz 11, {off_fast_sc_ctx}(22)",
+	"lwz 12, 4(11)",
+	"lwz 6, 0(12)",
+	"stw 6, 144(1)",
+	"stw 14, {off_r0}(22)",
+	"stw 15, {off_r1}(22)",
+	"stw 16, {off_r2}(22)",
+	"stw 17, {off_r3}(22)",
+	"stw 18, {off_r4}(22)",
+	"stw 19, {off_r5}(22)",
+	"stw 20, {off_r6}(22)",
+	"stw 21, {off_r7}(22)",
+	"lwz 5, 136(1)",
+	"stw 5, {off_eip}(22)",
+	"stw 23, {off_efl}(22)",
+	"sync",
+	"li 0, 0",
+	"stw 0, {off_jit_in_code}(22)",
+	"lwz 12, 0(11)",
+	".Lfast_sc_unlock:",
+	"lwarx 6, 0, 12",
+	"subi 6, 6, 1",
+	"stwcx. 6, 0, 12",
+	"bne- .Lfast_sc_unlock",
+	"lwz 0, 12(11)",
+	"cmpwi 0, 0",
+	"beq+ .Lfast_sc_no_prof",
+	"mtctr 0",
+	"lwz 3, 148(1)",
+	"bctrl",
+	".Lfast_sc_no_prof:",
+	"lwz 2, 148(1)",
+	"lwz 12, 152(1)",
+	"li 3, 0",
+	"li 4, 0",
+	"li 5, 0",
+	"li 6, 0",
+	"li 7, 0",
+	"li 8, 0",
+	"li 9, 0",
+	"li 10, 0",
+	"cmpwi 12, 1",
+	"blt .Lfast_sc_do",
+	"lwz 3, 96(1)",
+	"cmpwi 12, 2",
+	"blt .Lfast_sc_do",
+	"lwz 4, 100(1)",
+	"cmpwi 12, 3",
+	"blt .Lfast_sc_do",
+	"lwz 5, 104(1)",
+	"cmpwi 12, 4",
+	"blt .Lfast_sc_do",
+	"lwz 6, 108(1)",
+	"cmpwi 12, 5",
+	"blt .Lfast_sc_do",
+	"lwz 7, 112(1)",
+	"cmpwi 12, 6",
+	"blt .Lfast_sc_do",
+	"lwz 8, 116(1)",
+	"cmpwi 12, 7",
+	"blt .Lfast_sc_do",
+	"lwz 9, 120(1)",
+	"cmpwi 12, 8",
+	"blt .Lfast_sc_do",
+	"lwz 10, 124(1)",
+	".Lfast_sc_do:",
+	"bl .Lfast_sc_trap",
+	"lwz 2, 132(1)",
+	"mr 14, 3",
+	"addi 16, 18, 4",
+	"lwz 5, 140(1)",
+	"add 18, 18, 5",
+	"lwz 11, {off_fast_sc_ctx}(22)",
+	"lwz 12, 0(11)",
+	".Lfast_sc_relock:",
+	"lwarx 6, 0, 12",
+	"cmpwi 6, 0",
+	"blt- .Lfast_sc_relock_slow",
+	"addi 6, 6, 1",
+	"stwcx. 6, 0, 12",
+	"bne- .Lfast_sc_relock",
+	"isync",
+	"b .Lfast_sc_check_gen",
+	".Lfast_sc_relock_slow:",
+	"lwz 0, 8(11)",
+	"mtctr 0",
+	"bctrl",
+	"lwz 11, {off_fast_sc_ctx}(22)",
+	".Lfast_sc_check_gen:",
+	"lwz 12, 4(11)",
+	"lwz 6, 0(12)",
+	"lwz 7, 144(1)",
+	"lwz 8, {off_suspend}(22)",
+	"cmpw 6, 7",
+	"bne- .Lfast_sc_bail",
+	"cmpwi 8, 0",
+	"bne- .Lfast_sc_bail",
+	"li 0, 1",
+	"stw 0, {off_jit_in_code}(22)",
+	"lwz 3, 136(1)",
+	"lwz 0, 128(1)",
+	"mtlr 0",
+	"addi 1, 1, 160",
+	"blr",
+	".Lfast_sc_bail:",
+	"lwz 3, 136(1)",
+	"li 4, {exit_dispatch}",
+	"li 5, 0",
+	"addi 1, 1, 160",
+	"mtctr 31",
+	"bctr",
+	".Lfast_sc_trap:",
+	"sc",
+	"blr",
+	".p2align 2, 0x0",
+	".globl ..wowppc_fast_syscall_bounds",
+	"..wowppc_fast_syscall_bounds:",
+	"mflr 0",
+	"bl 1f",
+	"1:",
+	"mflr 4",
+	"mtlr 0",
+	"addi 5, 4, ..wowppc_fast_syscall - 1b",
+	"addi 6, 4, .Lwowppc_fast_sc_load_start - 1b",
+	"addi 7, 4, .Lwowppc_fast_sc_load_end - 1b",
+	"stw 5, 0(3)",
+	"stw 6, 4(3)",
+	"stw 7, 8(3)",
+	"blr",
+	off_fast_sc_ctx = const offset_of!(CpuState, fast_sc_ctx),
+	off_r0 = const OFF_REGS,
+	off_r1 = const OFF_REGS + 4,
+	off_r2 = const OFF_REGS + 8,
+	off_r3 = const OFF_REGS + 12,
+	off_r4 = const OFF_REGS + 16,
+	off_r5 = const OFF_REGS + 20,
+	off_r6 = const OFF_REGS + 24,
+	off_r7 = const OFF_REGS + 28,
+	off_eip = const OFF_EIP,
+	off_efl = const OFF_EFLAGS,
+	off_jit_in_code = const offset_of!(CpuState, jit_in_code),
+	off_suspend = const offset_of!(CpuState, suspend_req),
+	exit_dispatch = const EXIT_DISPATCH,
+);
 
 // Generic NT / Win32k PowerPC syscall trampoline.
 //
@@ -351,7 +601,10 @@ pub unsafe fn dispatch_int2e(thread: *mut WowPpcThread) -> SyscallAction {
 		)
 	};
 	let args = arg_ptr as *const u32;
-	let words = safe_arg_words(arg_ptr, stack_limit, stack_base);
+	let mut words = safe_arg_words(arg_ptr, stack_limit, stack_base);
+	if let Some(exact) = intercepted_syscall_words(num) {
+		words = words.min(exact);
+	}
 
 	#[cfg(feature = "hw-profile")]
 	{

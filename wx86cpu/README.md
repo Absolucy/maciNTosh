@@ -137,6 +137,26 @@ The JIT and block compiler also handle `DIV` and `IDIV` with 32-bit memory divis
 - **Syscall path (unaligned, page-crossing, SMP, or `/NOPOWERXPRAS`):** Enters PowerXP's unused Table 3 extension syscall `0x3000` (`NtPowerXpCompareExchange64`), which locks each spanned user page separately, executes an indivisible 64-bit CAS (parking other CPUs via IPI on SMP), and raises a standard NT exception on fault when `POWERXP_CAS64_RAISE_ON_FAULT` is set.
 - **SEH and fallback:** `WowPpcPrepareForException` recognizes faults originating inside `[0xFFFFEC40, HelperEnd)` and rolls back to the faulting x86 `CMPXCHG8B` instruction via `LR - 4`, preserving all guest registers and non-`ZF` flags. Older kernels without the `PXPH` header fall back to an in-process non-atomic helper. NT 4.0 Wx86 is unchanged and continues to execute `CMPXCHG8B` in Tier 0.
 
+### Fast syscalls and system DLL exports on PowerXP
+
+WOWPPC accelerates retail XP SP1 system calls and hot stateless exports from x86 `ntdll.dll`, `kernel32.dll`, and `msvcrt.dll` directly inside `JitCache` without modifying guest PE images or the PowerXP kernel. NT 4.0 Wx86 is unchanged.
+
+- **Direct pass-through syscalls:** The shared JIT and block AOT compiler recognizes the 13-to-15-byte XP SP1 syscall stub (`mov eax, <num>; mov edx, 0x7FFE0300; call edx; ret [N]`) for pass-through NT (`0x0000..=0x011B`) and Win32k (`0x1000..=0x129A`) services outside the 37 WOWPPC-intercepted services. Instead of exiting to the dispatcher, stepping the `0x7FFE0300` gate, and copying a fixed 16 stack words, the fused block calls `..wowppc_fast_syscall`, reads only the exact `N / 4` argument words while holding `JIT_LOCK`, syncs `CpuState`, unlocks `JIT_LOCK` around the PowerPC `sc` instruction, relocks with a cache-generation and suspend check, and returns straight through the shared `RETN` predictor. Intercepted syscalls remain on `dispatch_int2e` with exact argument word counts. Recompile `SysWOW32` sidecars with `wx86-aot --wowppc` to fuse pass-through stubs offline; existing v4/v5/v6 sidecars keep working.
+- **Native system DLL exports:** On startup (for `ntdll.dll`) and on first image probe (for `kernel32.dll` and `msvcrt.dll`), WOWPPC scans each DLL's PE32 export directory (skipping forwarders and cleaning up entries on unmap) and installs native PowerPC blocks for 37 stateless exports. Sixteen inline blocks handle `GetTickCount` (reading `0xFFFFE000`/`0xFFFFE004` directly without shared-page faults or Tier 0 `shrd`), TEB getters (`RtlGetLastWin32Error`, `RtlSetLastWin32Error`, `GetCurrentProcessId`, `GetCurrentThreadId`), `TlsGetValue`/`TlsSetValue` (slots `< 64`), `Interlocked*`, `RtlFirstEntrySList`, and uncontended/recursive `RtlEnterCriticalSection`/`RtlLeaveCriticalSection`/`RtlTryEnterCriticalSection`. Twenty-one memory and string exports (`memcpy`, `memmove`, `RtlMoveMemory`, `memset`, `RtlZeroMemory`, `RtlFillMemory`, `RtlFillMemoryUlong`, `memcmp`, `RtlCompareMemory`, `RtlCompareMemoryUlong`, `memchr`, `strlen`, `strcmp`, `strncmp`, `strcpy`, `strchr`, `strrchr`, `wcslen`, `wcscmp`, `wcsncmp`, `wcscpy`, `wcschr`) call 18 pure-leaf PowerPC routines in a single `PAGE_EXECUTE_READ` page using 16-byte unrolled copies/fills and 4-byte SWAR scans.
+- **Fallback and SEH:** Contended critical sections, uninitialized critical sections, and TLS slots `>= 64` bail cleanly to x86 code via `EXIT_INTERPRET` without losing state. Hardware faults inside `..wowppc_fast_syscall` argument loads or the native leaf page roll back through `LR - 4` in `WowPpcPrepareForException` to the guest export or stub entry point for normal x86 `FS:[0]` SEH delivery.
+
+Verified on single untraced PowerXP SP1 IDE boots in QEMU 7400 (512 MiB, networking disabled, JIT only, one VM at a time) against the previous `wowppc.dll`. The live x86 test harness also verified contended cross-thread critical sections, blocking `WaitForSingleObject`, Win32k `SendMessageA` nested `WowPpcUserCallback`, and x86 SEH recovery from `strlen(NULL)` in both `ntdll.dll` and `msvcrt.dll` (rolling `EIP` back to each export's entry point). Physical G3 and G4 timings remain unmeasured.
+
+| Microbenchmark (guest `GetTickCount`) | Before | After | Speedup |
+|---|---:|---:|---:|
+| 100k `NtQueryPerformanceCounter` (2-arg syscall) | 1,210 ms | 880 ms | 1.38x |
+| 100k `NtYieldExecution` (0-arg syscall) | 1,380 ms | 1,070 ms | 1.29x |
+| 50k `GetTickCount` | 5,020 ms | 10 ms | ~500x |
+| 200k uncontended `Enter`/`TryEnter`/2x `LeaveCriticalSection` | 80 ms | 60 ms | 1.33x |
+| 200k `TlsGetValue` + `InterlockedIncrement` + `InterlockedCompareExchange` | 30 ms | 20 ms | 1.50x |
+| 40k x 1 KiB `ntdll` `memcpy` + `strlen` + `memcmp` | 930 ms | 90 ms | 10.3x |
+| 40k x 1 KiB `msvcrt` `memcpy` + `strlen` + `memcmp` | 920 ms | 90 ms | 10.2x |
+
 ### NT 4.0 ahead-of-time translation
 
 Pre-translate a 32-bit x86 `.exe` or `.dll` on Linux into a sidecar PowerPC `.aot.dll` (drop it next to the PE on NT 4.0 PowerPC):

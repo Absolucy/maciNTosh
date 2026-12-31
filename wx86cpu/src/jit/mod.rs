@@ -3,6 +3,11 @@
 pub mod cache;
 pub mod compile;
 mod dispatch;
+#[cfg(any(
+	test,
+	all(feature = "wowppc", target_arch = "powerpc", target_os = "windows")
+))]
+pub(crate) mod fast_exports;
 pub mod ppc;
 #[cfg(any(
 	feature = "wowppc",
@@ -10,10 +15,15 @@ pub mod ppc;
 ))]
 mod shared;
 #[cfg(any(
+	test,
+	all(feature = "wowppc", target_arch = "powerpc", target_os = "windows")
+))]
+pub(crate) use shared::intercepted_syscall_words;
+#[cfg(any(
 	feature = "wowppc",
 	not(all(target_arch = "powerpc", target_os = "windows"))
 ))]
-pub(crate) use shared::x86_shared_byte;
+pub(crate) use shared::{is_passthrough_syscall, x86_shared_byte};
 #[cfg(test)]
 mod tests;
 #[cfg(all(target_arch = "powerpc", target_os = "windows"))]
@@ -134,6 +144,8 @@ pub struct JitHelpers {
 	/// Direct code address of the PowerXP 64-bit CAS user helper
 	/// (`0xFFFFEC40`).
 	pub cmpxchg64_code: u32,
+	/// Direct code address of the WOWPPC fast-path syscall helper.
+	pub syscall_code: u32,
 }
 
 /// NT 4.0 PowerPC `CONTEXT` layout (`winnt.h`, 464 bytes).
@@ -355,7 +367,7 @@ pub fn rollback_from_ppc_context(
 	ctx: &ContextPpc,
 	faults: &[FaultEntry],
 ) -> bool {
-	rollback_from_ppc_context_with_helper(cpu, ctx, faults, None)
+	rollback_from_ppc_context_with_helper(cpu, ctx, faults, &[])
 }
 
 /// Like `rollback_from_ppc_context`, also unwinding faults raised inside a
@@ -365,9 +377,9 @@ pub fn rollback_from_ppc_context_with_helper(
 	cpu: &mut CpuState,
 	ctx: &ContextPpc,
 	faults: &[FaultEntry],
-	helper_range: Option<core::ops::Range<u32>>,
+	helper_ranges: &[core::ops::Range<u32>],
 ) -> bool {
-	let lookup_pc = if helper_range.is_some_and(|r| r.contains(&ctx.iar)) {
+	let lookup_pc = if helper_ranges.iter().any(|r| r.contains(&ctx.iar)) {
 		ctx.lr.wrapping_sub(4)
 	} else {
 		ctx.iar

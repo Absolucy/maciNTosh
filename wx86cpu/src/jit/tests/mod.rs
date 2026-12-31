@@ -2,6 +2,7 @@
 
 mod comparisons;
 mod dispatch;
+mod fast_paths;
 mod lazy;
 mod scalar;
 mod transfers;
@@ -38,6 +39,9 @@ const VM_HELPER_MAT_FLAGS_VA: u32 = 0x7B00_0000;
 const VM_X87_VA: u32 = 0x7C00_0000;
 const VM_CMPXCHG64_VA: u32 = 0x7D00_0000;
 const VM_CMPXCHG64_END: u32 = 0x7D00_0100;
+const VM_SYSCALL_VA: u32 = 0x7E00_0000;
+const VM_SYSCALL_END: u32 = 0x7E00_0100;
+const VM_LEAF_VA: u32 = 0x7F00_0000;
 
 struct TestMem {
 	ram: Vec<u8>,
@@ -120,6 +124,12 @@ struct PpcVm {
 	mat_flags_calls: u32,
 	x87_calls: u32,
 	cmpxchg64_calls: u32,
+	syscalls: Vec<(u32, Vec<u32>)>,
+	syscall_ret: u32,
+	syscall_flush_bail: bool,
+	tick_low: u32,
+	tick_mult: u32,
+	leaf_code: Vec<u32>,
 }
 
 enum VmStop {
@@ -198,6 +208,12 @@ impl PpcVm {
 		dispatch: &[DispatchEntry],
 		addr: u32,
 	) -> Option<u32> {
+		if addr == 0xFFFF_E000 {
+			return Some(self.tick_low);
+		}
+		if addr == 0xFFFF_E004 {
+			return Some(self.tick_mult);
+		}
 		if (VM_CPU_VA..VM_CPU_VA + 0x8000).contains(&addr) {
 			let off = (addr - VM_CPU_VA) as i16;
 			return Some(read_cpu_u32(cpu, off));
@@ -398,8 +414,55 @@ impl PpcVm {
 				continue;
 			}
 
-			let word_idx = ((self.pc - VM_CODE_VA) / 4) as usize;
-			let insn = code[word_idx];
+			if self.pc == VM_SYSCALL_VA {
+				let num = self.gpr[3];
+				let arg_words = self.gpr[4];
+				let esp = self.gpr[crate::jit::ppc::R_ESP as usize];
+				let Some(popped_ret) = self.read_mem_u32(mem, cpu, dispatch, esp) else {
+					return VmStop::Fault {
+						iar: VM_SYSCALL_VA + 0x10,
+					};
+				};
+				let mut args = Vec::with_capacity(arg_words as usize);
+				for i in 0..arg_words {
+					let addr = esp.wrapping_add(4 + i * 4);
+					let Some(w) = self.read_mem_u32(mem, cpu, dispatch, addr) else {
+						return VmStop::Fault {
+							iar: VM_SYSCALL_VA + 0x20,
+						};
+					};
+					args.push(w);
+				}
+				self.syscalls.push((num, args));
+				self.gpr[crate::jit::ppc::R_EAX as usize] = self.syscall_ret;
+				self.gpr[crate::jit::ppc::R_EDX as usize] = esp.wrapping_add(4);
+				self.gpr[crate::jit::ppc::R_ESP as usize] = esp.wrapping_add(4 + arg_words * 4);
+				self.gpr[0] = 0xDEAD_0000;
+				for (r, slot) in self.gpr.iter_mut().enumerate().take(13).skip(6) {
+					*slot = 0xDEAD_0000 | (r as u32);
+				}
+				self.cr = 0xA5A5_A5A5;
+				self.ctr = 0xDEAD_C700;
+				self.gpr[3] = popped_ret;
+				if self.syscall_flush_bail {
+					self.gpr[4] = crate::jit::EXIT_DISPATCH;
+					self.gpr[5] = 0;
+					self.pc = VM_EXIT_VA;
+				} else {
+					self.pc = self.lr;
+				}
+				continue;
+			}
+
+			let insn = if !self.leaf_code.is_empty()
+				&& self.pc >= VM_LEAF_VA
+				&& self.pc < VM_LEAF_VA + (self.leaf_code.len() * 4) as u32
+			{
+				self.leaf_code[((self.pc - VM_LEAF_VA) / 4) as usize]
+			} else {
+				let word_idx = ((self.pc - VM_CODE_VA) / 4) as usize;
+				code[word_idx]
+			};
 			let cur_pc = self.pc;
 			self.pc = self.pc.wrapping_add(4);
 			self.insns_executed += 1;
@@ -959,6 +1022,7 @@ fn run_jit_vm(
 		materialize_flags_code: VM_HELPER_MAT_FLAGS_VA,
 		x87_code: VM_X87_VA,
 		cmpxchg64_code: VM_CMPXCHG64_VA,
+		syscall_code: 0,
 	};
 	let mut vm = PpcVm::default();
 
@@ -1189,6 +1253,7 @@ fn jit_seh_fault_rollback_reconstructs_exact_eip_gprs_and_eflags() {
 		materialize_flags_code: VM_HELPER_MAT_FLAGS_VA,
 		x87_code: VM_X87_VA,
 		cmpxchg64_code: VM_CMPXCHG64_VA,
+		syscall_code: 0,
 	};
 	let CompileOutcome::Block(buf) = compile_block(&mem, CODE_BASE, helpers) else {
 		panic!("expected JIT block");
@@ -1254,6 +1319,7 @@ fn jit_flush_range_only_invalidates_overlapping_blocks() {
 		materialize_flags_code: VM_HELPER_MAT_FLAGS_VA,
 		x87_code: VM_X87_VA,
 		cmpxchg64_code: VM_CMPXCHG64_VA,
+		syscall_code: 0,
 	};
 	let CompileOutcome::Block(buf) = compile_block(&mem, CODE_BASE, helpers) else {
 		panic!("expected JIT block");
@@ -1495,6 +1561,7 @@ fn offline_block(mem: &mut TestMem, code: &[u8]) -> CompiledBlockBuf {
 			0 => VM_HELPER_MAT_FLAGS_VA,
 			1 => VM_X87_VA,
 			2 => VM_CMPXCHG64_VA,
+			3 => VM_SYSCALL_VA,
 			_ => panic!("unknown helper"),
 		};
 		block.code[pos] |= addr >> 16;
@@ -1510,6 +1577,7 @@ fn compile_both(code: &[u8]) -> [CompiledBlockBuf; 2] {
 		materialize_flags_code: VM_HELPER_MAT_FLAGS_VA,
 		x87_code: VM_X87_VA,
 		cmpxchg64_code: VM_CMPXCHG64_VA,
+		syscall_code: VM_SYSCALL_VA,
 	}) else {
 		panic!("expected native block");
 	};
@@ -2054,6 +2122,7 @@ fn packed_x87_compare_matches_interpreter_and_retains_fault_state() {
 		materialize_flags: VM_HELPER_MAT_FLAGS_VA,
 		x87: VM_X87_VA,
 		cmpxchg64: VM_CMPXCHG64_VA,
+		syscall: VM_SYSCALL_VA,
 	};
 	let block = table
 		.lookup(CODE_BASE, 0, MEM_SIZE as u32, 0, helpers)
@@ -2231,11 +2300,12 @@ fn wowppc_cmpxchg8b_fault_rolls_back_via_helper_lr() {
 			fill: [0; 3],
 			dr: [0; 8],
 		};
+		let helper_range = VM_CMPXCHG64_VA..VM_CMPXCHG64_END;
 		assert!(rollback_from_ppc_context_with_helper(
 			&mut cpu,
 			&ctx,
 			cache.faults(),
-			Some(VM_CMPXCHG64_VA..VM_CMPXCHG64_END),
+			core::slice::from_ref(&helper_range),
 		));
 		assert_eq!(cpu.eip, fault_eip);
 		assert_eq!(cpu.regs[REG_EAX], 0x12);
@@ -2281,6 +2351,7 @@ fn jit_cache_splits_hot_and_cold_pages_with_relocation_and_fault_rollback() {
 		materialize_flags_code: VM_HELPER_MAT_FLAGS_VA,
 		x87_code: VM_X87_VA,
 		cmpxchg64_code: VM_CMPXCHG64_VA,
+		syscall_code: 0,
 	};
 	let CompileOutcome::Block(b1) = compile_block(&mem, block1_eip, helpers) else {
 		panic!("expected block 1");
@@ -2390,7 +2461,7 @@ fn jit_cache_splits_hot_and_cold_pages_with_relocation_and_fault_rollback() {
 			lr: vm.lr,
 			..unsafe { core::mem::zeroed() }
 		};
-		assert!(cache.rollback_context(&mut cpu, &ctx, None));
+		assert!(cache.rollback_context(&mut cpu, &ctx, &[]));
 		assert_eq!(cpu.eip, block1_eip + 4, "exact faulting MOV EIP");
 		assert_eq!(cpu.regs[REG_EAX], 0xDEAD_BEEF, "faulting dst untouched");
 		assert_eq!(cpu.regs[1], 0);
@@ -2438,6 +2509,6 @@ fn jit_cache_splits_hot_and_cold_pages_with_relocation_and_fault_rollback() {
 		lr: vm.lr,
 		..unsafe { core::mem::zeroed() }
 	};
-	assert!(cache.rollback_context(&mut cpu, &ctx, None));
+	assert!(cache.rollback_context(&mut cpu, &ctx, &[]));
 	assert_eq!(cpu.eip, block1_eip + 4);
 }

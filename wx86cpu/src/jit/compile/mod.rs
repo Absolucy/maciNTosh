@@ -137,6 +137,18 @@ pub(crate) fn compile_for<T: BlockTarget>(
 		return CompileOutcome::InterpretOne;
 	}
 
+	#[cfg(any(
+		feature = "wowppc",
+		not(all(target_arch = "powerpc", target_os = "windows"))
+	))]
+	if T::WOWPPC
+		&& first_byte == 0xB8
+		&& (T::OFFLINE || helpers.syscall_code != 0)
+		&& let Some(block) = try_xp_syscall_stub(mem, entry_eip, helpers, target)
+	{
+		return CompileOutcome::Block(block);
+	}
+
 	let entry_page = entry_eip & !0xFFF;
 	let mut steps: Vec<DecodedStep> = Vec::with_capacity(16);
 	let mut cur_eip = entry_eip;
@@ -363,6 +375,81 @@ pub(crate) fn compile_for<T: BlockTarget>(
 	}
 
 	c.finish(entry_eip, cur_eip)
+}
+
+#[cfg(any(
+	feature = "wowppc",
+	not(all(target_arch = "powerpc", target_os = "windows"))
+))]
+fn try_xp_syscall_stub<T: BlockTarget>(
+	mem: &impl Memory,
+	entry_eip: u32,
+	helpers: JitHelpers,
+	target: &mut T,
+) -> Option<CompiledBlockBuf> {
+	// XP SP1 ntdll/user32/gdi32 stubs are 13 or 15 bytes on one page:
+	//   b8 lo hi 00 00         mov eax, <num>
+	//   ba 00 03 fe 7f         mov edx, 0x7FFE0300
+	//   ff d2                  call edx
+	//   c3 | c2 pop_lo pop_hi  ret [pop_bytes]
+	let page_rem = 4096 - (entry_eip as usize & 0xFFF);
+	if page_rem < 13 {
+		return None;
+	}
+	let mut bytes = [0u8; 15];
+	let fetch = page_rem.min(15);
+	mem.read_bytes(entry_eip, &mut bytes[..fetch]);
+	if bytes[0] != 0xB8
+		|| bytes[3] != 0
+		|| bytes[4] != 0
+		|| bytes[5..12] != [0xBA, 0x00, 0x03, 0xFE, 0x7F, 0xFF, 0xD2]
+	{
+		return None;
+	}
+	let (stub_len, pop_bytes) = match bytes[12] {
+		0xC3 => (13u32, 0u32),
+		0xC2 if fetch >= 15 => (15u32, u32::from(u16::from_le_bytes([bytes[13], bytes[14]]))),
+		_ => return None,
+	};
+	if (pop_bytes & 3) != 0 || pop_bytes > 72 {
+		return None;
+	}
+	let num = u32::from(u16::from_le_bytes([bytes[1], bytes[2]]));
+	if !crate::jit::is_passthrough_syscall(num) {
+		return None;
+	}
+
+	let mut c = BlockCompiler {
+		em: PpcEmitter::new(),
+		target,
+		helpers,
+		faults: Vec::new(),
+		chain_slots: Vec::new(),
+		dispatch: None,
+		lazy: LazyState::Unknown,
+		live_cr: 0,
+		aligned_gprs: 0,
+		cold_exits: Vec::new(),
+		unaligned: Vec::new(),
+	};
+	c.guard_stack_alignment(entry_eip, R_ESP);
+	c.em.li(R_S0, num as i16);
+	c.em.li(R_S1, (pop_bytes / 4) as i16);
+	if T::OFFLINE {
+		c.target.helper(c.em.len());
+		c.em.li32_fixed(R_S8, 3);
+	} else {
+		c.em.li32(R_S8, c.helpers.syscall_code);
+	}
+	c.em.mtctr(R_S8);
+	c.record_fault(entry_eip);
+	c.em.bctrl();
+	c.em.mtlr(R_EXIT);
+	c.emit_indirect_dispatch(R_S0, true);
+	let CompileOutcome::Block(block) = c.finish(entry_eip, entry_eip.wrapping_add(stub_len)) else {
+		unreachable!()
+	};
+	Some(block)
 }
 
 #[cfg(any(

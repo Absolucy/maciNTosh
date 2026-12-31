@@ -14,6 +14,9 @@ use crate::{
 		EXIT_UNSIMULATE, JitHelpers,
 		cache::{JitCache, MrswLock},
 		compile::{CompileOutcome, compile_block},
+		fast_exports::{
+			FastDll, FastExportTable, LeafAddresses, build_leaf_library, compile_fast_export,
+		},
 		trampoline::{flush_icache_range, jit_enter_ppc, materialize_flags_code_addr},
 	},
 	nt4::{
@@ -37,10 +40,12 @@ use crate::{
 		image,
 		nt::{
 			DbgPrint, NtAllocateVirtualMemory, NtCallbackReturn, NtDelayExecution,
-			NtTerminateProcess, NtUnmapViewOfSection, NtYieldExecution, init_private_heap,
-			log_ascii, log_hex, nt_current_teb,
+			NtProtectVirtualMemory, NtTerminateProcess, NtUnmapViewOfSection, NtYieldExecution,
+			init_private_heap, log_ascii, log_hex, nt_current_teb,
 		},
-		syscall::{SyscallAction, cpu_to_x86_context, dispatch_int2e},
+		syscall::{
+			FastSyscallCtx, SyscallAction, cpu_to_x86_context, dispatch_int2e, fast_syscall_helper,
+		},
 	},
 };
 use alloc::boxed::Box;
@@ -251,6 +256,15 @@ static X86_APC_RET_TRAMPOLINE: AtomicU32 = AtomicU32::new(0);
 static JIT_LOCK: MrswLock = MrswLock::new();
 static mut JIT_CACHE: Option<JitCache> = None;
 static mut AOT_REGISTRY: Option<AotRegistry> = None;
+static CACHE_GENERATION: AtomicU32 = AtomicU32::new(1);
+static mut LEAF_ADDRS: Option<LeafAddresses> = None;
+static mut FAST_EXPORTS: FastExportTable = FastExportTable::new();
+static mut FAST_SC_CTX: FastSyscallCtx = FastSyscallCtx {
+	lock_state: core::ptr::null(),
+	cache_gen: core::ptr::null(),
+	lock_slow_code: 0,
+	profile_code: 0,
+};
 // Includes invalidations that race an in-flight first probe or compilation,
 // even when neither cache contained any translations to discard yet.
 static INVALIDATIONS: AtomicU32 = AtomicU32::new(0);
@@ -734,7 +748,9 @@ pub unsafe fn flush_translations(base: u32, len: u32) {
 		INVALIDATIONS.fetch_add(1, Ordering::Relaxed);
 		if let Some(cache) = (*core::ptr::addr_of_mut!(JIT_CACHE)).as_mut() {
 			cache.flush_range(base, len);
+			CACHE_GENERATION.store(cache.generation(), Ordering::Release);
 		}
+		(*core::ptr::addr_of_mut!(FAST_EXPORTS)).remove_range(base, len);
 		let freed = (*core::ptr::addr_of_mut!(AOT_REGISTRY))
 			.as_mut()
 			.map(|registry| registry.invalidate_range(base, len));
@@ -756,24 +772,39 @@ unsafe fn probe_aot(eip: u32, epoch: u32) -> bool {
 	let Some(mut probe) = image::probe(eip) else {
 		return false;
 	};
-	#[cfg(feature = "hw-profile")]
 	let name = image::basename(probe.range.start);
+	let dll_exports = name
+		.as_deref()
+		.and_then(FastDll::from_utf16_basename)
+		.filter(|&d| !matches!(d, FastDll::Ntdll))
+		.map(|dll| {
+			let mut tmp = FastExportTable::new();
+			tmp.register_pe_exports(&NativeMemory, probe.range.start, dll);
+			tmp
+		});
 	unsafe { lock_write_nt() };
 	let mut retry = epoch != INVALIDATIONS.load(Ordering::Relaxed);
-	let mut registered = false;
+	let mut sidecar_registered = false;
+	let mut fast_registered = false;
 	if !retry && let Some(registry) = unsafe { (*core::ptr::addr_of_mut!(AOT_REGISTRY)).as_mut() } {
 		retry = registry.is_eip_probed(eip);
 		if !retry {
 			#[cfg(feature = "hw-profile")]
-			if let Some(name) = name
+			if let Some(ref name) = name
 				&& let Some(cache) = unsafe { (*core::ptr::addr_of_mut!(JIT_CACHE)).as_mut() }
 				&& let Some(p) = cache.profile.as_mut()
 			{
-				p.module(probe.range.start, probe.range.end, &name);
+				p.module(probe.range.start, probe.range.end, name);
 			}
 			registry.mark_probed_range(probe.range.start, probe.range.end);
+			if let Some(extra) = dll_exports
+				&& !extra.is_empty()
+			{
+				unsafe { (*core::ptr::addr_of_mut!(FAST_EXPORTS)).extend(extra) };
+				fast_registered = true;
+			}
 			if let Some(sidecar) = &mut probe.sidecar {
-				registered = registry.register_image(
+				sidecar_registered = registry.register_image(
 					sidecar.image.base,
 					probe.range.start,
 					&sidecar.header,
@@ -785,7 +816,7 @@ unsafe fn probe_aot(eip: u32, epoch: u32) -> bool {
 	JIT_LOCK.unlock_write();
 	// Drop duplicate and rejected views outside the lock. The registry owns
 	// successful mappings until flush_translations removes them.
-	if registered && let Some(sidecar) = probe.sidecar {
+	if sidecar_registered && let Some(sidecar) = probe.sidecar {
 		#[cfg(feature = "hw-profile")]
 		profile::SIDE.inc();
 		let _base = sidecar.image.into_raw();
@@ -796,7 +827,7 @@ unsafe fn probe_aot(eip: u32, epoch: u32) -> bool {
 			sidecar.header.entry_count,
 		]);
 	}
-	retry || registered
+	retry || sidecar_registered || fast_registered
 }
 
 extern "C" fn aot_read_shared(addr: u32, bytes: u32) -> u64 {
@@ -1097,6 +1128,62 @@ struct SimRunArgs {
 	host: *mut WowPpcHost,
 }
 
+extern "C" fn wowppc_fast_sc_lock_slow() {
+	unsafe { lock_read_nt() };
+}
+
+#[cfg(feature = "hw-profile")]
+extern "C" fn wowppc_fast_sc_profile(num: u32) {
+	profile::syscall(num);
+}
+
+unsafe fn init_fast_helpers() {
+	unsafe {
+		let ctx = &mut *core::ptr::addr_of_mut!(FAST_SC_CTX);
+		ctx.lock_state = JIT_LOCK.state_ptr();
+		ctx.cache_gen = CACHE_GENERATION.as_ptr();
+		ctx.lock_slow_code = *(wowppc_fast_sc_lock_slow as *const () as *const u32);
+		#[cfg(feature = "hw-profile")]
+		{
+			ctx.profile_code = *(wowppc_fast_sc_profile as *const () as *const u32);
+		}
+	}
+
+	let lib = build_leaf_library();
+	let byte_len = lib.code.len() * core::mem::size_of::<u32>();
+	let mut base: *mut c_void = null_mut();
+	let mut region = byte_len.next_multiple_of(0x1000);
+	let st = unsafe {
+		NtAllocateVirtualMemory(
+			CURRENT_PROCESS,
+			&mut base,
+			0,
+			&mut region,
+			MEM_COMMIT | MEM_RESERVE,
+			PAGE_EXECUTE_READWRITE,
+		)
+	};
+	if st < 0 || base.is_null() {
+		return;
+	}
+	unsafe {
+		core::ptr::copy_nonoverlapping(lib.code.as_ptr(), base.cast::<u32>(), lib.code.len());
+		flush_icache_range(base.cast::<u32>(), byte_len);
+		const PAGE_EXECUTE_READ: u32 = 0x20;
+		let mut prot_base = base;
+		let mut prot_size = region;
+		let mut old_prot = 0u32;
+		let _ = NtProtectVirtualMemory(
+			CURRENT_PROCESS,
+			&mut prot_base,
+			&mut prot_size,
+			PAGE_EXECUTE_READ,
+			&mut old_prot,
+		);
+		*core::ptr::addr_of_mut!(LEAF_ADDRS) = Some(lib.addresses(base as u32));
+	}
+}
+
 /// Core AOT, JIT and interpreter loop, executed inside
 /// `wowppc_call_guarded`.
 unsafe extern "C" fn sim_loop_body(raw_arg: *mut c_void) {
@@ -1105,15 +1192,18 @@ unsafe extern "C" fn sim_loop_body(raw_arg: *mut c_void) {
 	let host_ptr = args.host;
 	let mut mem = NativeMemory;
 	let (cmpxchg64_code, _) = resolve_cmpxchg64_helper();
+	let (syscall_code, _) = fast_syscall_helper();
 	let helpers = JitHelpers {
 		materialize_flags_code: materialize_flags_code_addr(),
 		x87_code: unsafe { *(crate::cpu::fpu::block::execute as *const () as *const u32) },
 		cmpxchg64_code,
+		syscall_code,
 	};
 	let block_helpers = crate::aot::blocks::BlockHelpers {
 		materialize_flags: helpers.materialize_flags_code,
 		x87: helpers.x87_code,
 		cmpxchg64: helpers.cmpxchg64_code,
+		syscall: helpers.syscall_code,
 	};
 
 	// Delay patching a direct JIT exit until the normal dispatcher has
@@ -1183,12 +1273,19 @@ unsafe extern "C" fn sim_loop_body(raw_arg: *mut c_void) {
 		}
 
 		unsafe { lock_read_nt() };
+		let fast_kind = unsafe { (*core::ptr::addr_of!(FAST_EXPORTS)).lookup(eip) };
 		let registry = unsafe { (*core::ptr::addr_of!(AOT_REGISTRY)).as_ref() };
-		let aot_exit = registry.and_then(|r| unsafe {
-			run_aot(r, cpu, aot_read_shared, |ip| {
-				translate_ppc_user_pfn(ip).is_some() || get_long_wndproc_index(ip).is_some()
+		let aot_exit = if fast_kind.is_some() {
+			None
+		} else {
+			registry.and_then(|r| unsafe {
+				run_aot(r, cpu, aot_read_shared, |ip| {
+					translate_ppc_user_pfn(ip).is_some()
+						|| get_long_wndproc_index(ip).is_some()
+						|| (*core::ptr::addr_of!(FAST_EXPORTS)).lookup(ip).is_some()
+				})
 			})
-		});
+		};
 		if let Some(reason) = aot_exit {
 			#[cfg(feature = "hw-profile")]
 			profile::LLVM.inc();
@@ -1288,6 +1385,10 @@ unsafe extern "C" fn sim_loop_body(raw_arg: *mut c_void) {
 				let mut from_aot = false;
 				let block = if !have_jit {
 					CompileOutcome::InterpretOne
+				} else if let Some(kind) = fast_kind
+					&& let Some(leaves) = unsafe { (*core::ptr::addr_of!(LEAF_ADDRS)).as_ref() }
+				{
+					CompileOutcome::Block(compile_fast_export(eip, kind, leaves))
 				} else if packed {
 					#[cfg(feature = "hw-profile")]
 					let before = ticks();
@@ -1330,6 +1431,7 @@ unsafe extern "C" fn sim_loop_body(raw_arg: *mut c_void) {
 						&& let Some(ppc) =
 							cache.install_block_from(buf, from_aot, flush_icache_range)
 					{
+						CACHE_GENERATION.store(cache.generation(), Ordering::Release);
 						installed = true;
 						if let Some((expected, slot, target)) = chain
 							&& target == eip
@@ -1563,6 +1665,7 @@ unsafe fn init_jit_cache(_peb: *mut u8) {
 				cache
 			};
 			unsafe {
+				CACHE_GENERATION.store(cache.generation(), Ordering::Release);
 				*core::ptr::addr_of_mut!(JIT_CACHE) = Some(cache);
 			}
 			return;
@@ -1627,6 +1730,7 @@ unsafe fn enter_x86_ldr_init(
 		pfn_ret_stack: [0; 8],
 		pfn_ret_depth: 0,
 	});
+	thread.cpu.fast_sc_ctx = core::ptr::addr_of!(FAST_SC_CTX).cast::<c_void>();
 	thread.cpu.eip = X86_USER_APC_DISP.load(Ordering::Acquire);
 	let thread_ptr = &mut *thread as *mut WowPpcThread;
 	unsafe {
@@ -1703,6 +1807,7 @@ pub unsafe extern "C" fn WowPpcLdrpInitialize(ppc_ctx: *mut u8) -> ! {
 			init_private_heap();
 			*core::ptr::addr_of_mut!(AOT_REGISTRY) = Some(AotRegistry::new());
 			init_jit_cache(peb);
+			init_fast_helpers();
 		}
 
 		let ntdll_base = match unsafe { map_x86_ntdll() } {
@@ -1715,6 +1820,13 @@ pub unsafe extern "C" fn WowPpcLdrpInitialize(ppc_ctx: *mut u8) -> ! {
 				}
 			},
 		};
+		unsafe {
+			(*core::ptr::addr_of_mut!(FAST_EXPORTS)).register_pe_exports(
+				&NativeMemory,
+				ntdll_base,
+				FastDll::Ntdll,
+			);
+		}
 		let ldr_init = match unsafe { lookup_pe32_export(ntdll_base, b"LdrInitializeThunk") } {
 			Some(addr) => addr,
 			None => unsafe {
@@ -1858,11 +1970,15 @@ pub unsafe extern "C" fn WowPpcPrepareForException(
 		// Retrying that interval could duplicate stores already performed.
 		JIT_LOCK.unlock_read();
 	} else if tier == IN_JIT {
-		let (_, helper_range) = resolve_cmpxchg64_helper();
+		let (_, cas_range) = resolve_cmpxchg64_helper();
+		let (_, sc_range) = fast_syscall_helper();
+		let leaf_range = unsafe { (*core::ptr::addr_of!(LEAF_ADDRS)).as_ref() }
+			.map_or(0..0, |l| l.range.clone());
+		let ranges = [cas_range, sc_range, leaf_range];
 		let rolled_back = unsafe {
 			(*core::ptr::addr_of!(JIT_CACHE))
 				.as_ref()
-				.is_some_and(|c| c.rollback_context(&mut thread.cpu, ppc_ctx, Some(helper_range)))
+				.is_some_and(|c| c.rollback_context(&mut thread.cpu, ppc_ctx, &ranges))
 		};
 		JIT_LOCK.unlock_read();
 		if !rolled_back {
