@@ -41,6 +41,7 @@ const VM_CMPXCHG64_VA: u32 = 0x7D00_0000;
 const VM_CMPXCHG64_END: u32 = 0x7D00_0100;
 const VM_SYSCALL_VA: u32 = 0x7E00_0000;
 const VM_SYSCALL_END: u32 = 0x7E00_0100;
+const VM_DIV64_VA: u32 = 0x7E80_0000;
 const VM_LEAF_VA: u32 = 0x7F00_0000;
 const VM_FAST_HEAP_VA: u32 = 0x7F80_0000;
 
@@ -125,6 +126,7 @@ struct PpcVm {
 	mat_flags_calls: u32,
 	x87_calls: u32,
 	cmpxchg64_calls: u32,
+	div64_calls: u32,
 	syscalls: Vec<(u32, Vec<u32>)>,
 	syscall_ret: u32,
 	syscall_flush_bail: bool,
@@ -377,6 +379,25 @@ impl PpcVm {
 				// Clobber remaining volatile registers to verify ABI hygiene.
 				self.gpr[0] = 0xDEAD_0000;
 				for (r, slot) in self.gpr.iter_mut().enumerate().take(13).skip(6) {
+					*slot = 0xDEAD_0000 | (r as u32);
+				}
+				self.cr = 0xA5A5_A5A5;
+				self.ctr = 0xDEAD_C700;
+				self.pc = self.lr;
+				continue;
+			}
+			if self.pc == VM_DIV64_VA {
+				assert_eq!(self.gpr[3], VM_CPU_VA);
+				self.div64_calls += 1;
+				self.gpr[3] = crate::jit::jit_div64_32(
+					cpu,
+					self.gpr[4],
+					self.gpr[5],
+					self.gpr[6],
+					self.gpr[7],
+				);
+				self.gpr[0] = 0xDEAD_0000;
+				for (r, slot) in self.gpr.iter_mut().enumerate().take(13).skip(4) {
 					*slot = 0xDEAD_0000 | (r as u32);
 				}
 				self.cr = 0xA5A5_A5A5;
@@ -929,13 +950,27 @@ fn ppc_mask(mb: u32, me: u32) -> u32 {
 }
 
 fn return_word(off: i16) -> Option<(usize, usize)> {
+	if off < super::OFF_RETURNS {
+		return None;
+	}
 	let index = (off - super::OFF_RETURNS) as usize / 4;
 	(index < 2 * super::RETURN_SLOTS).then_some((index / 2, index % 2))
+}
+
+fn indirect_word(off: i16) -> Option<(usize, usize)> {
+	if off < super::OFF_INDIRECTS {
+		return None;
+	}
+	let index = (off - super::OFF_INDIRECTS) as usize / 4;
+	(index < 2 * super::INDIRECT_SLOTS).then_some((index / 2, index % 2))
 }
 
 fn read_cpu_u32(cpu: &CpuState, off: i16) -> u32 {
 	if let Some((slot, word)) = return_word(off) {
 		return cpu.returns[slot][word];
+	}
+	if let Some((slot, word)) = indirect_word(off) {
+		return cpu.indirects[slot][word];
 	}
 	if (OFF_REGS..OFF_REGS + 32).contains(&off) {
 		return cpu.regs[((off - OFF_REGS) / 4) as usize];
@@ -988,6 +1023,10 @@ fn read_cpu_u32(cpu: &CpuState, off: i16) -> u32 {
 fn write_cpu_u32(cpu: &mut CpuState, off: i16, val: u32) {
 	if let Some((slot, word)) = return_word(off) {
 		cpu.returns[slot][word] = val;
+		return;
+	}
+	if let Some((slot, word)) = indirect_word(off) {
+		cpu.indirects[slot][word] = val;
 		return;
 	}
 	if (OFF_REGS..OFF_REGS + 32).contains(&off) {
@@ -1069,6 +1108,7 @@ fn run_jit_vm(
 		x87_code: VM_X87_VA,
 		cmpxchg64_code: VM_CMPXCHG64_VA,
 		syscall_code: 0,
+		div64_code: VM_DIV64_VA,
 	};
 	let mut vm = PpcVm::default();
 
@@ -1300,6 +1340,7 @@ fn jit_seh_fault_rollback_reconstructs_exact_eip_gprs_and_eflags() {
 		x87_code: VM_X87_VA,
 		cmpxchg64_code: VM_CMPXCHG64_VA,
 		syscall_code: 0,
+		div64_code: VM_DIV64_VA,
 	};
 	let CompileOutcome::Block(buf) = compile_block(&mem, CODE_BASE, helpers) else {
 		panic!("expected JIT block");
@@ -1366,6 +1407,7 @@ fn jit_flush_range_only_invalidates_overlapping_blocks() {
 		x87_code: VM_X87_VA,
 		cmpxchg64_code: VM_CMPXCHG64_VA,
 		syscall_code: 0,
+		div64_code: VM_DIV64_VA,
 	};
 	let CompileOutcome::Block(buf) = compile_block(&mem, CODE_BASE, helpers) else {
 		panic!("expected JIT block");
@@ -1469,6 +1511,7 @@ fn jit_cache_install_pads_to_8_bytes_and_flush_clears_old_code() {
 
 	let block = crate::jit::compile::CompiledBlockBuf {
 		dispatch: None,
+		ic_slot: None,
 		entry_eip: 0x1000,
 		end_eip: 0x1005,
 		cold_offset: 3,
@@ -1608,6 +1651,7 @@ fn offline_block(mem: &mut TestMem, code: &[u8]) -> CompiledBlockBuf {
 			1 => VM_X87_VA,
 			2 => VM_CMPXCHG64_VA,
 			3 => VM_SYSCALL_VA,
+			4 => VM_DIV64_VA,
 			_ => panic!("unknown helper"),
 		};
 		block.code[pos] |= addr >> 16;
@@ -1624,6 +1668,7 @@ fn compile_both(code: &[u8]) -> [CompiledBlockBuf; 2] {
 		x87_code: VM_X87_VA,
 		cmpxchg64_code: VM_CMPXCHG64_VA,
 		syscall_code: VM_SYSCALL_VA,
+		div64_code: VM_DIV64_VA,
 	}) else {
 		panic!("expected native block");
 	};
@@ -2169,6 +2214,7 @@ fn packed_x87_compare_matches_interpreter_and_retains_fault_state() {
 		x87: VM_X87_VA,
 		cmpxchg64: VM_CMPXCHG64_VA,
 		syscall: VM_SYSCALL_VA,
+		div64: VM_DIV64_VA,
 	};
 	let block = table
 		.lookup(CODE_BASE, 0, MEM_SIZE as u32, 0, helpers)
@@ -2398,6 +2444,7 @@ fn jit_cache_splits_hot_and_cold_pages_with_relocation_and_fault_rollback() {
 		x87_code: VM_X87_VA,
 		cmpxchg64_code: VM_CMPXCHG64_VA,
 		syscall_code: 0,
+		div64_code: VM_DIV64_VA,
 	};
 	let CompileOutcome::Block(b1) = compile_block(&mem, block1_eip, helpers) else {
 		panic!("expected block 1");
@@ -2526,6 +2573,7 @@ fn jit_cache_splits_hot_and_cold_pages_with_relocation_and_fault_rollback() {
 		faults: Vec::new(),
 		chain_slots: Vec::new(),
 		dispatch: None,
+		ic_slot: None,
 	};
 	assert!(cache.install_block(filler, |_, _| {}).is_some());
 	let CompileOutcome::Block(mut b3) = compile_block(&mem, block1_eip, helpers) else {

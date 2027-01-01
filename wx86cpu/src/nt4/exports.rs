@@ -561,6 +561,7 @@ unsafe fn run_jit(cpu: &mut CpuState, cache: &mut JitCache) {
 		x87_code: 0,
 		cmpxchg64_code: 0,
 		syscall_code: 0,
+		div64_code: unsafe { *(crate::jit::jit_div64_32 as *const () as *const u32) },
 	};
 
 	cpu.enter_running(&mut host);

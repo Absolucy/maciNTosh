@@ -23,9 +23,9 @@ use crate::{
 		LAZY_SHL32, LAZY_SHR8, LAZY_SHR16, LAZY_SHR32, LAZY_SUB8, LAZY_SUB16, LAZY_SUB32,
 		OFF_MXCSR, OFF_SCRATCH_F64, OFF_XMM,
 		ppc::{
-			BO_FALSE, BranchFixup, CR0_EQ, PpcEmitter, R_CPU, R_EAX, R_EBP, R_EBX, R_ECX, R_EDI,
-			R_EDX, R_EFLAGS, R_ESI, R_ESP, R_EXIT, R_FSBASE, R_LAZY_LHS, R_LAZY_OP, R_LAZY_RES,
-			R_LAZY_RHS, R_S0, R_S1, R_S2, R_S3, R_S4, R_S5, R_S6, R_S7, R_S8, x86_gpr,
+			BO_FALSE, BranchFixup, CR0_EQ, PpcEmitter, R_BUDGET, R_CPU, R_EAX, R_EBP, R_EBX, R_ECX,
+			R_EDI, R_EDX, R_EFLAGS, R_ESI, R_ESP, R_EXIT, R_FSBASE, R_LAZY_LHS, R_LAZY_OP,
+			R_LAZY_RES, R_LAZY_RHS, R_S0, R_S1, R_S2, R_S3, R_S4, R_S5, R_S6, R_S7, R_S8, x86_gpr,
 		},
 	},
 	nt4::BOP_UNSIMULATE,
@@ -44,11 +44,21 @@ const MAX_BLOCK_INSNS: usize = 64;
 /// three leading nops and put the ID at +6 instead.
 pub const CHAIN_SLOT_INSNS: usize = 7;
 pub const LEGACY_SLOT_INSNS: usize = 10;
+pub const IC_SLOT_INSNS: usize = 7;
+/// Tagged in `EXIT_CHAIN` payload bit 31 to distinguish inline monomorphic
+/// cache slots (`CALL`/`JMP [abs32]`) from regular direct chain slots.
+pub const IC_SLOT_FLAG: u32 = 0x8000_0000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DispatchFixup {
 	pub word: usize,
 	pub is_return: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IcSlotDesc {
+	pub hot_word: usize,
+	pub cold_miss_word: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -68,6 +78,7 @@ pub struct CompiledBlockBuf {
 	pub faults: Vec<FaultEntry>,
 	pub chain_slots: Vec<ChainSlotDesc>,
 	pub dispatch: Option<DispatchFixup>,
+	pub ic_slot: Option<IcSlotDesc>,
 }
 
 pub enum CompileOutcome {
@@ -288,10 +299,14 @@ pub(crate) fn compile_for<T: BlockTarget>(
 		faults: Vec::new(),
 		chain_slots: Vec::new(),
 		dispatch: None,
+		pending_ic: None,
 		lazy: LazyState::Unknown,
 		live_cr: 0,
 		aligned_gprs: 0,
 		cold_exits: Vec::new(),
+		cold_div64: Vec::new(),
+		x87_slow: Vec::new(),
+		cold_rep_movsd: Vec::new(),
 		unaligned: Vec::new(),
 	};
 
@@ -415,7 +430,11 @@ fn try_xp_syscall_stub<T: BlockTarget>(
 		return None;
 	}
 	let num = u32::from(u16::from_le_bytes([bytes[1], bytes[2]]));
-	if !crate::jit::is_passthrough_syscall(num) {
+	// NtQueryInformationFile (0x0097) and NtSetInformationFile (0x00e0) only
+	// need interception when args[2] (FileInformation) is not 8-byte aligned
+	// for PowerPC iomgr LARGE_INTEGER probes.
+	let align_io_buf = matches!(num, 0x0097 | 0x00E0) && pop_bytes == 20;
+	if !crate::jit::is_passthrough_syscall(num) && !align_io_buf {
 		return None;
 	}
 
@@ -426,13 +445,24 @@ fn try_xp_syscall_stub<T: BlockTarget>(
 		faults: Vec::new(),
 		chain_slots: Vec::new(),
 		dispatch: None,
+		pending_ic: None,
 		lazy: LazyState::Unknown,
 		live_cr: 0,
 		aligned_gprs: 0,
 		cold_exits: Vec::new(),
+		cold_div64: Vec::new(),
+		x87_slow: Vec::new(),
+		cold_rep_movsd: Vec::new(),
 		unaligned: Vec::new(),
 	};
 	c.guard_stack_alignment(entry_eip, R_ESP);
+	if align_io_buf {
+		c.record_fault(entry_eip);
+		c.em.lwz(R_S2, R_ESP, 12);
+		c.em.andi_dot(R_S2, R_S2, 7);
+		let unaligned_io = c.em.bne_placeholder();
+		c.branch_to_cold_exit(unaligned_io, entry_eip, EXIT_INTERPRET);
+	}
 	c.em.li(R_S0, num as i16);
 	c.em.li(R_S1, (pop_bytes / 4) as i16);
 	if T::OFFLINE {
@@ -498,6 +528,25 @@ fn single_movs(instr: &Instruction) -> Option<Width> {
 	}
 }
 
+/// Plain 32-bit unprefixed `STOSB`/`STOSW`/`STOSD`.
+fn single_stos(instr: &Instruction) -> Option<Width> {
+	match (instr.code(), instr.len()) {
+		(Code::Stosb_m8_AL, 1) => Some(Width::B8),
+		(Code::Stosw_m16_AX, 2) => Some(Width::B16),
+		(Code::Stosd_m32_EAX, 1) => Some(Width::B32),
+		_ => None,
+	}
+}
+
+#[cfg(not(all(target_arch = "powerpc", target_os = "windows")))]
+pub(crate) fn supports_block_string(instr: &Instruction) -> bool {
+	single_movs(instr).is_some()
+		|| single_stos(instr).is_some()
+		|| ((instr.has_rep_prefix() || instr.has_repne_prefix())
+			&& instr.code() == Code::Scasw_AX_m16
+			&& instr.len() == 3)
+}
+
 pub(crate) fn supports_cmpxchg8b(instr: &Instruction) -> bool {
 	instr.mnemonic() == Mnemonic::Cmpxchg8b
 		&& instr.op0_kind() == OpKind::Memory
@@ -515,10 +564,13 @@ pub(crate) fn supports_cmpxchg8b(instr: &Instruction) -> bool {
 }
 
 fn is_supported(instr: &Instruction) -> bool {
-	if single_movs(instr).is_some() {
+	if single_movs(instr).is_some() || single_stos(instr).is_some() {
 		return true;
 	}
 	if instr.has_rep_prefix() || instr.has_repne_prefix() {
+		if instr.code() == Code::Scasw_AX_m16 && instr.len() == 3 {
+			return true;
+		}
 		// Only the two-byte forms use the default address size, plain
 		// segments and no extra prefixes. This also excludes SSE2 MOVSD.
 		return instr.len() == 2
@@ -811,7 +863,11 @@ fn is_terminator(instr: &Instruction) -> bool {
 
 fn may_fault(instr: &Instruction) -> bool {
 	// String operands are implicit. An empty comparison preserves flags.
-	if instr.has_rep_prefix() || instr.has_repne_prefix() || single_movs(instr).is_some() {
+	if instr.has_rep_prefix()
+		|| instr.has_repne_prefix()
+		|| single_movs(instr).is_some()
+		|| single_stos(instr).is_some()
+	{
 		return true;
 	}
 	if matches!(
@@ -1090,6 +1146,20 @@ struct ColdExit {
 	reason: u32,
 }
 
+struct ColdDiv64 {
+	branch: BranchFixup,
+	resume: usize,
+	ip: u32,
+	divisor: u8,
+	signed: bool,
+}
+
+struct ColdRepMovsd {
+	branch: BranchFixup,
+	done: usize,
+	ip: u32,
+}
+
 struct BlockCompiler<'a, T> {
 	em: PpcEmitter,
 	target: &'a mut T,
@@ -1097,13 +1167,25 @@ struct BlockCompiler<'a, T> {
 	faults: Vec<FaultEntry>,
 	chain_slots: Vec<ChainSlotDesc>,
 	dispatch: Option<DispatchFixup>,
+	pending_ic: Option<(usize, BranchFixup, BranchFixup)>,
 	lazy: LazyState,
 	live_cr: u8,
 	/// Bitmask of 32-bit x86 GPRs (`1 << REG_*`) proven 4-byte aligned on all
 	/// paths reaching the current instruction.
 	aligned_gprs: u8,
 	cold_exits: Vec<ColdExit>,
+	cold_div64: Vec<ColdDiv64>,
+	x87_slow: Vec<x87::X87Slow>,
+	cold_rep_movsd: Vec<ColdRepMovsd>,
 	unaligned: Vec<memory::Unaligned>,
+}
+
+fn is_abs32_mem(instr: &Instruction) -> bool {
+	instr.op0_kind() == OpKind::Memory
+		&& instr.memory_base() == Register::None
+		&& instr.memory_index() == Register::None
+		&& instr.memory_segment() != Register::FS
+		&& instr.memory_displ_size() != 2
 }
 
 fn imm32_operand(instr: &Instruction, idx: u32) -> Option<u32> {
@@ -1121,6 +1203,7 @@ fn uses_aligned_esp_slot(instr: &Instruction) -> bool {
 	) || instr.has_rep_prefix()
 		|| instr.has_repne_prefix()
 		|| single_movs(instr).is_some()
+		|| single_stos(instr).is_some()
 	{
 		return false;
 	}
@@ -1170,10 +1253,92 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		}
 	}
 
+	fn emit_cold_div64(&mut self) {
+		for cold in core::mem::take(&mut self.cold_div64) {
+			self.em.patch_here(cold.branch);
+			// Move divisor first in case it came from a memory load in R_S2.
+			self.em.mr(R_S3, cold.divisor);
+			self.em.mr(R_S0, R_CPU);
+			self.em.mr(R_S1, R_EAX);
+			self.em.mr(R_S2, R_EDX);
+			self.em.li(R_S4, i16::from(cold.signed));
+			if T::OFFLINE {
+				self.target.helper(self.em.len());
+				self.em.li32_fixed(R_S8, 4);
+			} else {
+				self.em.li32(R_S8, self.helpers.div64_code);
+			}
+			self.em.mtctr(R_S8);
+			self.em.bctrl();
+			self.em.mtlr(R_EXIT);
+			self.em.cmpwi(R_S0, 0);
+			let ok = self.em.bne_placeholder();
+			self.emit_exit(cold.ip, EXIT_INTERPRET, 0);
+			self.em.patch_here(ok);
+			self.em.lwz(R_EAX, R_CPU, OFF_SCRATCH_F64);
+			self.em.lwz(R_EDX, R_CPU, OFF_SCRATCH_F64 + 4);
+			self.em.b_to(cold.resume);
+		}
+	}
+
+	fn emit_cold_rep_movsd(&mut self) {
+		for cold in core::mem::take(&mut self.cold_rep_movsd) {
+			self.em.patch_here(cold.branch);
+			self.em.li(R_S4, 4096);
+			self.em.mtctr(R_S4);
+			let start = self.em.len();
+			self.record_fault(cold.ip);
+			self.em.lbz(R_S0, R_ESI, 0);
+			self.record_fault(cold.ip);
+			self.em.lbz(R_S1, R_ESI, 1);
+			self.record_fault(cold.ip);
+			self.em.lbz(R_S2, R_ESI, 2);
+			self.record_fault(cold.ip);
+			self.em.lbz(R_S3, R_ESI, 3);
+			self.record_fault(cold.ip);
+			self.em.stb(R_S0, R_EDI, 0);
+			self.record_fault(cold.ip);
+			self.em.stb(R_S1, R_EDI, 1);
+			self.record_fault(cold.ip);
+			self.em.stb(R_S2, R_EDI, 2);
+			self.record_fault(cold.ip);
+			self.em.stb(R_S3, R_EDI, 3);
+			self.em.addi(R_ESI, R_ESI, 4);
+			self.em.addi(R_EDI, R_EDI, 4);
+			self.em.addic_dot(R_ECX, R_ECX, -1);
+			let more = self.em.bne_placeholder();
+			self.em.b_to(cold.done);
+			self.em.patch_here(more);
+			self.em.bdnz_to(start);
+			self.emit_exit(cold.ip, EXIT_BUDGET, 0);
+		}
+	}
+
 	fn finish(mut self, entry_eip: u32, end_eip: u32) -> CompileOutcome {
 		let cold_offset = self.em.len();
 		self.emit_cold_exits();
+		self.emit_cold_div64();
+		self.emit_x87_slow();
+		self.emit_cold_rep_movsd();
 		self.emit_unaligned_paths();
+		let ic_slot = self.pending_ic.map(|(hot_word, miss, budget)| {
+			let cold_miss_word = self.em.len();
+			self.em.patch_here(miss);
+			// First miss requests patching via EXIT_CHAIN with IC_SLOT_FLAG.
+			// Once patched, this first word becomes `b INDR` so polymorphic
+			// sites never trap back to Rust again.
+			self.em.li(R_S1, EXIT_CHAIN as i16);
+			self.em.li32_fixed(R_S2, 0);
+			self.em.blr();
+			self.em.patch_here(budget);
+			self.em.li(R_S1, EXIT_BUDGET as i16);
+			self.em.li(R_S2, 0);
+			self.em.blr();
+			IcSlotDesc {
+				hot_word,
+				cold_miss_word,
+			}
+		});
 		CompileOutcome::Block(CompiledBlockBuf {
 			entry_eip,
 			end_eip,
@@ -1182,6 +1347,7 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			faults: self.faults,
 			chain_slots: self.chain_slots,
 			dispatch: self.dispatch,
+			ic_slot,
 		})
 	}
 
@@ -1310,6 +1476,22 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		debug_assert_eq!(self.em.len() - insn_offset, LEGACY_SLOT_INSNS);
 	}
 
+	fn emit_ic_dispatch(&mut self, target_reg: u8) {
+		self.em.mr(R_S0, target_reg);
+		let hot_word = self.em.len();
+		// +0..+1: cached guest VA (0 = unpatched; page 0 is never executable)
+		self.em.li32_fixed(R_S1, 0);
+		// +2..+3: compare and branch to cold miss stub on mismatch
+		self.em.cmpw(R_S0, R_S1);
+		let miss = self.em.bne_placeholder();
+		// +4..+6: budget check + patched unconditional `b target` (BTIC-folded)
+		self.em.addic_dot(R_BUDGET, R_BUDGET, -1);
+		let budget = self.em.ble_placeholder();
+		self.em.nop();
+		debug_assert_eq!(self.em.len() - hot_word, IC_SLOT_INSNS);
+		self.pending_ic = Some((hot_word, miss, budget));
+	}
+
 	fn emit_indirect_dispatch(&mut self, target_reg: u8, is_return: bool) {
 		self.em.mr(R_S0, target_reg);
 		if T::WOWPPC {
@@ -1320,7 +1502,11 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			});
 			self.em.nop();
 		} else {
-			super::dispatch::emit_probe(&mut self.em, DISPATCH_TABLE_BITS, false);
+			super::dispatch::emit_probe(
+				&mut self.em,
+				DISPATCH_TABLE_BITS,
+				super::dispatch::ProbeMode::GlobalOnly,
+			);
 		}
 	}
 
@@ -1760,37 +1946,55 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		self.em.patch_here(done);
 	}
 
-	/// Forward copies and byte comparisons in VC6 string routines. Commit
-	/// registers one element at a time and keep the original flags until a
-	/// comparison finishes, so a fault can restart at the same x86 EIP.
+	/// Forward copies and byte/word comparisons in VC6/ntdll string routines.
+	/// Commit registers one element at a time and keep the original flags until
+	/// a comparison finishes, so a fault can restart at the same x86 EIP.
 	fn emit_rep(&mut self, instr: &Instruction) {
 		let ip = instr.ip32();
 		let m = instr.mnemonic();
-		let compare = matches!(m, Mnemonic::Scasb | Mnemonic::Cmpsb);
+		let word = m == Mnemonic::Scasw;
+		let compare = matches!(m, Mnemonic::Scasb | Mnemonic::Scasw | Mnemonic::Cmpsb);
 		let source = matches!(m, Mnemonic::Movsb | Mnemonic::Movsd | Mnemonic::Cmpsb);
 		let dword = matches!(m, Mnemonic::Movsd | Mnemonic::Stosd);
-		let delta = if dword { 4 } else { 1 };
+		let delta = if dword {
+			4
+		} else if word {
+			2
+		} else {
+			1
+		};
 		self.em.cmpwi(R_ECX, 0);
 		let empty = self.em.beq_placeholder();
 		self.em.andi_dot(R_S0, R_EFLAGS, DF as u16);
-		if dword {
-			if source {
-				self.em.or(R_S1, R_ESI, R_EDI);
+		let unaligned_movsd = if m == Mnemonic::Movsd {
+			let df_bail = self.em.bne_placeholder();
+			self.branch_to_cold_exit(df_bail, ip, EXIT_INTERPRET);
+			self.em.or(R_S1, R_ESI, R_EDI);
+			self.em.andi_dot(R_S1, R_S1, 3);
+			Some(self.em.bne_placeholder())
+		} else {
+			if dword {
+				self.em.andi_dot(R_S1, R_EDI, 3);
+				self.em.or_dot(R_S0, R_S0, R_S1);
+			} else if word {
+				self.em.andi_dot(R_S1, R_EDI, 1);
+				self.em.or_dot(R_S0, R_S0, R_S1);
 			}
-			self.em.andi_dot(R_S1, if source { R_S1 } else { R_EDI }, 3);
-			self.em.or_dot(R_S0, R_S0, R_S1);
-		}
-		let bail = self.em.bne_placeholder();
-		self.branch_to_cold_exit(bail, ip, EXIT_INTERPRET);
+			let bail = self.em.bne_placeholder();
+			self.branch_to_cold_exit(bail, ip, EXIT_INTERPRET);
+			None
+		};
 
-		// strlen starts with ECX = -1. Bound work without rejecting large
+		// strlen/wcslen start with ECX = -1. Bound work without rejecting large
 		// counts or reading past the terminator.
 		// No calls or indirect transfers inside the loop. CTR tracks the
 		// budget while ECX still commits after each successful element.
 		self.em.li(R_S4, 4096);
 		self.em.mtctr(R_S4);
-		if m == Mnemonic::Scasb {
-			self.em.andi_dot(R_S0, R_EAX, 0xFF);
+		match m {
+			Mnemonic::Scasb => self.em.andi_dot(R_S0, R_EAX, 0xFF),
+			Mnemonic::Scasw => self.em.rlwinm(R_S0, R_EAX, 0, 16, 31),
+			_ => {}
 		}
 		let start = self.em.len();
 		if source {
@@ -1804,7 +2008,11 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		self.record_fault(ip);
 		let value = if source { R_S0 } else { R_EAX };
 		if compare {
-			self.em.lbz(R_S1, R_EDI, 0);
+			if word {
+				self.em.lhz(R_S1, R_EDI, 0);
+			} else {
+				self.em.lbz(R_S1, R_EDI, 0);
+			}
 		} else if dword {
 			self.em.stw(value, R_EDI, 0);
 		} else {
@@ -1831,15 +2039,23 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		if let Some(stop) = matched {
 			self.em.patch_here(stop);
 			self.em.sub(R_S2, R_S0, R_S1);
-			self.set_lazy(LAZY_SUB8, R_S0, R_S1, R_S2);
+			self.set_lazy(if word { LAZY_SUB16 } else { LAZY_SUB8 }, R_S0, R_S1, R_S2);
 			// ECX == 0 at entry skipped the comparison.
 			self.lazy = LazyState::Unknown;
 		}
 		self.em.patch_here(empty);
+		if let Some(branch) = unaligned_movsd {
+			self.cold_rep_movsd.push(ColdRepMovsd {
+				branch,
+				done: self.em.len(),
+				ip,
+			});
+		}
 	}
 
 	/// Use hardware division when EDX:EAX is the zero- or sign-extension
-	/// of EAX. Tier 0 handles wide dividends and raises #DE at the original IP.
+	/// of EAX. Wide dividends call `jit_div64_32` out-of-line; only `#DE`
+	/// (divide-by-zero or quotient overflow) bails to Tier 0 at the original IP.
 	fn emit_div32(&mut self, instr: &Instruction) {
 		let signed = instr.mnemonic() == Mnemonic::Idiv;
 		let divisor = if instr.op0_kind() == OpKind::Memory {
@@ -1858,7 +2074,10 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		}
 		let ip = instr.ip32();
 		let wide = self.em.bne_placeholder();
-		self.branch_to_cold_exit(wide, ip, EXIT_INTERPRET);
+		let use_helper = T::OFFLINE || self.helpers.div64_code != 0;
+		if !use_helper {
+			self.branch_to_cold_exit(wide, ip, EXIT_INTERPRET);
+		}
 		if signed {
 			// Both terms are zero only for i32::MIN / -1.
 			self.em.xoris(R_S0, R_EAX, 0x8000);
@@ -1881,6 +2100,16 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		self.em.mullw(R_S1, R_S0, divisor);
 		self.em.sub(R_EDX, R_EAX, R_S1);
 		self.em.mr(R_EAX, R_S0);
+		if use_helper {
+			self.live_cr = 0;
+			self.cold_div64.push(ColdDiv64 {
+				branch: wide,
+				resume: self.em.len(),
+				ip,
+				divisor,
+				signed,
+			});
+		}
 	}
 
 	/// Check before reading even the source of a PUSH or indirect CALL.
@@ -1911,6 +2140,12 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		if let Some(width) = single_movs(instr) {
 			if width != Width::B32 {
 				self.set_gpr_aligned(REG_ESI, false);
+				self.set_gpr_aligned(REG_EDI, false);
+			}
+			return;
+		}
+		if let Some(width) = single_stos(instr) {
+			if width != Width::B32 {
 				self.set_gpr_aligned(REG_EDI, false);
 			}
 			return;
@@ -2223,6 +2458,17 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			self.em.rlwinm(R_S1, R_EFLAGS, shift, 31 - bit, 31 - bit);
 			self.em.subfic(R_S1, R_S1, width.bytes() as i16);
 			self.em.add(R_ESI, R_ESI, R_S1);
+			self.em.add(R_EDI, R_EDI, R_S1);
+			return false;
+		}
+
+		if let Some(width) = single_stos(instr) {
+			let dst_aligned = self.is_gpr_aligned(REG_EDI);
+			self.emit_store_mem(ip, R_EDI, width, R_EAX, dst_aligned);
+			let bit = (width.bytes() * 2).trailing_zeros() as u8;
+			let shift = 32 - DF.trailing_zeros() as u8 + bit;
+			self.em.rlwinm(R_S1, R_EFLAGS, shift, 31 - bit, 31 - bit);
+			self.em.subfic(R_S1, R_S1, width.bytes() as i16);
 			self.em.add(R_EDI, R_EDI, R_S1);
 			return false;
 		}
@@ -3072,7 +3318,11 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 					self.emit_chain_exit(instr.near_branch32());
 				} else {
 					self.emit_read_op(instr, 0, R_S0, R_S4);
-					self.emit_indirect_dispatch(R_S0, false);
+					if T::WOWPPC && is_abs32_mem(instr) {
+						self.emit_ic_dispatch(R_S0);
+					} else {
+						self.emit_indirect_dispatch(R_S0, false);
+					}
 				}
 				true
 			}
@@ -3087,6 +3337,8 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 				self.emit_push32(ip, R_S0);
 				if direct {
 					self.emit_chain_exit(instr.near_branch32());
+				} else if T::WOWPPC && is_abs32_mem(instr) {
+					self.emit_ic_dispatch(R_S7);
 				} else {
 					self.emit_indirect_dispatch(R_S7, false);
 				}

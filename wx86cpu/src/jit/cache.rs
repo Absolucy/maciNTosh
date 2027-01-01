@@ -4,8 +4,8 @@ extern crate alloc;
 
 use crate::jit::{
 	DISPATCH_TABLE_LEN, DispatchEntry, EXIT_BUDGET, FaultEntry, WOWPPC_DISPATCH_BITS,
-	compile::{CHAIN_SLOT_INSNS, CompiledBlockBuf},
-	dispatch::emit_probe,
+	compile::{CHAIN_SLOT_INSNS, CompiledBlockBuf, IC_SLOT_FLAG, IC_SLOT_INSNS},
+	dispatch::{ProbeMode, emit_probe},
 	dispatch_index,
 	ppc::{BO_FALSE, BO_TRUE, CR0_GT, PpcEmitter, R_BUDGET, R_S1, R_S2},
 };
@@ -16,12 +16,12 @@ use core::sync::atomic::{AtomicU32, Ordering};
 // at most half full to keep collision chains short.
 const MAX_BLOCKS: usize = DISPATCH_TABLE_LEN / 2;
 
-// Divide large caches into 32 KiB (8-page) super-chunks of 5 hot pages +
-// 3 cold pages. Every hot->cold `bc` stays within signed 16-bit displacement
+// Divide large caches into 32 KiB (8-page) super-chunks of 6 hot pages +
+// 2 cold pages. Every hot->cold `bc` stays within signed 16-bit displacement
 // (`<= 8191 * 4 = 32764` bytes), while cold stubs never share L1I lines or
 // ITLB entries with hot blocks.
 pub(crate) const CHUNK_WORDS: usize = 8192;
-pub(crate) const HOT_WORDS: usize = 5120;
+pub(crate) const HOT_WORDS: usize = 6144;
 pub(crate) const COLD_WORDS: usize = CHUNK_WORDS - HOT_WORDS;
 
 const WRITER_BIT: u32 = 0x8000_0000;
@@ -114,6 +114,13 @@ struct ChainSlotRecord {
 	patched: bool,
 }
 
+#[derive(Clone, Copy)]
+struct IcSlotRecord {
+	hot_word: usize,
+	miss_word: usize,
+	patched: bool,
+}
+
 pub struct JitCache {
 	#[cfg(feature = "hw-profile")]
 	pub(crate) profile: Option<crate::wowppc::profile::Recording>,
@@ -129,6 +136,7 @@ pub struct JitCache {
 	dispatch: Box<[DispatchEntry; DISPATCH_TABLE_LEN]>,
 	blocks: Vec<BlockRecord>,
 	chain_slots: Vec<ChainSlotRecord>,
+	ic_slots: Vec<IcSlotRecord>,
 	hot_faults: Vec<FaultEntry>,
 	cold_faults: Vec<FaultEntry>,
 }
@@ -159,6 +167,7 @@ impl JitCache {
 			dispatch,
 			blocks: Vec::with_capacity(512),
 			chain_slots: Vec::with_capacity(512),
+			ic_slots: Vec::with_capacity(256),
 			hot_faults: Vec::with_capacity(1024),
 			cold_faults: Vec::with_capacity(512),
 		}
@@ -243,11 +252,12 @@ impl JitCache {
 		(entry.ppc_entry != 0).then_some(entry.ppc_entry)
 	}
 
-	/// Only installed targets can populate the per-thread return predictor.
+	/// Only installed targets can populate the per-thread L1 dispatch tables.
 	/// Check under the reader lock before entering any chain.
 	pub fn prepare_returns(&self, cpu: &mut crate::cpu::CpuState) {
 		if self.generation != cpu.return_generation {
 			cpu.returns = super::EMPTY_RETURNS;
+			cpu.indirects = super::EMPTY_INDIRECTS;
 			cpu.return_generation = self.generation;
 		}
 	}
@@ -278,6 +288,7 @@ impl JitCache {
 		self.indirect = [None; 2];
 		self.blocks.clear();
 		self.chain_slots.clear();
+		self.ic_slots.clear();
 		self.hot_faults.clear();
 		self.cold_faults.clear();
 		self.dispatch.fill(DispatchEntry::default());
@@ -343,24 +354,39 @@ impl JitCache {
 		let hot_len = hot_raw.next_multiple_of(2);
 		let cold_len = cold_raw.next_multiple_of(2);
 		if let Some(fixup) = buf.dispatch
-			&& fixup.word >= hot_raw
+			&& (fixup.word >= hot_raw || buf.ic_slot.is_some())
+		{
+			return None;
+		}
+		if let Some(ic) = buf.ic_slot
+			&& (ic.hot_word + IC_SLOT_INSNS > hot_raw
+				|| ic.cold_miss_word + 4 > buf.code.len()
+				|| (cold_len > 0 && ic.cold_miss_word < hot_raw))
 		{
 			return None;
 		}
 
 		let build_stub = |is_return: bool| {
 			let mut em = PpcEmitter::new();
-			emit_probe(&mut em, WOWPPC_DISPATCH_BITS, is_return);
+			let mode = if is_return {
+				ProbeMode::Return
+			} else {
+				ProbeMode::Indirect
+			};
+			emit_probe(&mut em, WOWPPC_DISPATCH_BITS, mode);
 			if em.len() & 1 != 0 {
 				em.nop();
 			}
 			em.code
 		};
 
-		let mut stub = buf
+		let need_stub = buf
 			.dispatch
-			.filter(|f| self.indirect[f.is_return as usize].is_none())
-			.map(|f| build_stub(f.is_return));
+			.map(|f| f.is_return)
+			.or(buf.ic_slot.map(|_| false));
+		let mut stub = need_stub
+			.filter(|&is_ret| self.indirect[is_ret as usize].is_none())
+			.map(build_stub);
 		let mut stub_len = stub.as_ref().map_or(0, Vec::len);
 
 		let (reset, advance_chunk) = if split {
@@ -389,10 +415,10 @@ impl JitCache {
 		};
 
 		if reset {
-			if let Some(fixup) = buf.dispatch
+			if let Some(is_ret) = need_stub
 				&& stub.is_none()
 			{
-				let s = build_stub(fixup.is_return);
+				let s = build_stub(is_ret);
 				stub_len = s.len();
 				stub = Some(s);
 			}
@@ -419,7 +445,7 @@ impl JitCache {
 			0
 		};
 		let hot_flush_start_word = chunk_base + self.hot_in_chunk;
-		if let (Some(code), Some(fixup)) = (stub, buf.dispatch) {
+		if let (Some(code), Some(is_ret)) = (stub, need_stub) {
 			let stub_word = chunk_base + self.hot_in_chunk;
 			unsafe {
 				core::ptr::copy_nonoverlapping(
@@ -428,10 +454,10 @@ impl JitCache {
 					code.len(),
 				);
 			}
-			self.indirect[fixup.is_return as usize] = Some(stub_word);
+			self.indirect[is_ret as usize] = Some(stub_word);
 			#[cfg(feature = "hw-profile")]
 			if let Some(profile) = self.profile.as_mut() {
-				profile.stub_at(stub_word * 4, code.len() * 4, fixup.is_return);
+				profile.stub_at(stub_word * 4, code.len() * 4, is_ret);
 			}
 			self.hot_in_chunk += code.len();
 		}
@@ -466,6 +492,30 @@ impl JitCache {
 			let target = self.indirect[fixup.is_return as usize]?;
 			let delta = (target as i32 - (hot_start + fixup.word) as i32) * 4;
 			hot_dst[fixup.word] = PpcEmitter::encode_b(delta);
+		}
+		if let Some(ic) = buf.ic_slot {
+			let miss_word = if cold_len > 0 {
+				cold_start + (ic.cold_miss_word - hot_raw)
+			} else {
+				hot_start + ic.cold_miss_word
+			};
+			let tagged_idx = IC_SLOT_FLAG | (self.ic_slots.len() as u32);
+			unsafe {
+				self.code_base.add(miss_word + 1).write(
+					(15 << 26) | (u32::from(R_S2) << 21) | ((tagged_idx >> 16) & 0xFFFF),
+				);
+				self.code_base.add(miss_word + 2).write(
+					(24 << 26)
+						| (u32::from(R_S2) << 21)
+						| (u32::from(R_S2) << 16)
+						| (tagged_idx & 0xFFFF),
+				);
+			}
+			self.ic_slots.push(IcSlotRecord {
+				hot_word: hot_start + ic.hot_word,
+				miss_word,
+				patched: false,
+			});
 		}
 
 		// Legacy blocks begin with three nops. Compact exits put their ID
@@ -544,17 +594,27 @@ impl JitCache {
 		Some(ppc_entry)
 	}
 
-	/// Patches a direct-branch chain slot so future executions decrement
-	/// `R_BUDGET` and branch directly to `target_ppc` without exiting JIT.
+	/// Patches a direct-branch chain slot (or inline monomorphic cache slot
+	/// when `IC_SLOT_FLAG` is set) so future executions branch directly to
+	/// `target_ppc` without exiting JIT.
 	pub fn patch_chain_slot(
 		&mut self,
 		expected_gen: u32,
 		slot_idx: usize,
 		expected_target_eip: u32,
 		target_ppc: u32,
-		flush_icache: impl FnOnce(*const u32, usize),
+		mut flush_icache: impl FnMut(*const u32, usize),
 	) {
 		if self.generation != expected_gen {
+			return;
+		}
+		if (slot_idx as u32 & IC_SLOT_FLAG) != 0 {
+			self.patch_ic_slot(
+				(slot_idx as u32 & !IC_SLOT_FLAG) as usize,
+				expected_target_eip,
+				target_ppc,
+				&mut flush_icache,
+			);
 			return;
 		}
 		let Some(rec) = self.chain_slots.get_mut(slot_idx) else {
@@ -617,6 +677,71 @@ impl JitCache {
 			unsafe { self.code_base.add(pair_start) },
 			(pair_end - pair_start) * 4,
 		);
+	}
+
+	fn patch_ic_slot(
+		&mut self,
+		slot_idx: usize,
+		expected_target_eip: u32,
+		target_ppc: u32,
+		flush_icache: &mut impl FnMut(*const u32, usize),
+	) {
+		if expected_target_eip == 0 {
+			return;
+		}
+		let Some(indr_word) = self.indirect[0] else {
+			return;
+		};
+		let Some(rec) = self.ic_slots.get_mut(slot_idx) else {
+			return;
+		};
+		if rec.patched
+			|| rec.hot_word + IC_SLOT_INSNS > self.high_water_words
+			|| rec.miss_word >= self.high_water_words
+		{
+			return;
+		}
+		let branch_ppc = self.code_base_va.wrapping_add(((rec.hot_word + 6) * 4) as u32);
+		let rel_target = target_ppc.wrapping_sub(branch_ppc) as i32;
+		let rel_indr = ((indr_word as i32) - (rec.miss_word as i32)) * 4;
+		if !(-0x0200_0000..0x0200_0000).contains(&rel_target)
+			|| !(-0x0200_0000..0x0200_0000).contains(&rel_indr)
+		{
+			return;
+		}
+
+		let hot_word = rec.hot_word;
+		let miss_word = rec.miss_word;
+		let hot = unsafe { core::slice::from_raw_parts_mut(self.code_base.add(hot_word), IC_SLOT_INSNS) };
+		hot[6] = PpcEmitter::encode_b(rel_target);
+		hot[0] = (15 << 26) | (u32::from(R_S1) << 21) | ((expected_target_eip >> 16) & 0xFFFF);
+		hot[1] = (24 << 26)
+			| (u32::from(R_S1) << 21)
+			| (u32::from(R_S1) << 16)
+			| (expected_target_eip & 0xFFFF);
+		unsafe {
+			self.code_base
+				.add(miss_word)
+				.write(PpcEmitter::encode_b(rel_indr));
+		}
+
+		for (start, len) in [(hot_word, IC_SLOT_INSNS), (miss_word, 1)] {
+			let pair_start = start & !1;
+			let pair_end = (start + len + ((start + len) & 1)).min(self.high_water_words);
+			for i in pair_start..pair_end {
+				unsafe {
+					let p = self.code_base.add(i);
+					p.write_volatile(p.read_volatile());
+				}
+			}
+			flush_icache(
+				unsafe { self.code_base.add(pair_start) },
+				(pair_end - pair_start) * 4,
+			);
+		}
+		#[cfg(feature = "hw-profile")]
+		crate::wowppc::profile::LINK.inc();
+		rec.patched = true;
 	}
 }
 
@@ -699,6 +824,7 @@ mod tests {
 		slot[3..6].copy_from_slice(&[0x3C60_1234, 0x6063_5678, 0x3880_0002]);
 		let block = CompiledBlockBuf {
 			dispatch: None,
+			ic_slot: None,
 			entry_eip: 0x1000,
 			end_eip: 0x1005,
 			cold_offset: slot.len(),

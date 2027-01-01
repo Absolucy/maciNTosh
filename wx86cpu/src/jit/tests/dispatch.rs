@@ -19,8 +19,11 @@ fn memory_division_preserves_flags_and_operand_aliases() {
 		(0x30, 31, 0, 3, true),
 		(0x38, 31, 0, (-3i32) as u32, true),
 		(0x30, 31, 0, 0, false),
-		(0x30, 31, 1, 3, false),
-		(0x38, 31, 1, 3, false),
+		(0x30, 31, 1, 3, true),
+		(0x38, 31, 1, 3, true),
+		(0x38, (-31i32) as u32, (-2i32) as u32, (-7i32) as u32, true),
+		(0x30, 31, 3, 3, false), // wide unsigned quotient overflow -> #DE
+		(0x38, 0, 0x4000_0000, 1, false), // wide signed quotient overflow -> #DE
 		(0x38, i32::MIN as u32, u32::MAX, u32::MAX, false),
 	] {
 		for addr in 0x2100u32..0x2104 {
@@ -102,8 +105,11 @@ fn predicted_returns_validate_real_stack_values_and_flushes() {
 	let ret = offline_block(&mut mem, &[0xc2, 8, 0]);
 	let entry = cache.install_block(ret, |_, _| {}).unwrap();
 	let a = 0x2000;
-	let b = a + RETURN_SLOTS as u32;
-	for address in [a, b] {
+	// With XOR folding `(eip ^ (eip >> 9)) & 511`, `a + 512` no longer
+	// aliases `a`, whereas `a + 513` hashes to the exact same slot.
+	let non_alias = a + RETURN_SLOTS as u32;
+	let alias = non_alias + 1;
+	for address in [a, non_alias, alias] {
 		let mut target = offline_block(&mut mem, &[0xc4, 0xc4, 0xfe, 0, 0, 0, 0, 0]);
 		target.entry_eip = address;
 		target.end_eip = address + 8;
@@ -130,14 +136,78 @@ fn predicted_returns_validate_real_stack_values_and_flushes() {
 	let warm = run(&cache, &mut cpu, &mut mem, entry, a, EXIT_UNSIMULATE);
 	assert!(warm < cold);
 	assert_eq!(
-		run(&cache, &mut cpu, &mut mem, entry, b, EXIT_UNSIMULATE),
+		run(&cache, &mut cpu, &mut mem, entry, non_alias, EXIT_UNSIMULATE),
 		cold
+	);
+	// `a` must still be hot after installing `non_alias`.
+	assert_eq!(
+		run(&cache, &mut cpu, &mut mem, entry, a, EXIT_UNSIMULATE),
+		warm
+	);
+	assert_eq!(
+		run(&cache, &mut cpu, &mut mem, entry, alias, EXIT_UNSIMULATE),
+		cold
+	);
+	assert_eq!(
+		run(&cache, &mut cpu, &mut mem, entry, alias, EXIT_UNSIMULATE),
+		warm
 	);
 	run(&cache, &mut cpu, &mut mem, entry, 0, EXIT_DISPATCH);
 	cache.flush_all();
 	let ret = offline_block(&mut mem, &[0xc2, 8, 0]);
 	let entry = cache.install_block(ret, |_, _| {}).unwrap();
-	run(&cache, &mut cpu, &mut mem, entry, b, EXIT_DISPATCH);
+	run(&cache, &mut cpu, &mut mem, entry, alias, EXIT_DISPATCH);
+}
+
+#[test]
+fn indirect_jumps_use_l1_cache_and_reset_on_flush() {
+	let mut code = vec![0; 512];
+	let mut cache = JitCache::new(code.as_mut_ptr(), VM_CODE_VA, code.len());
+	let mut mem = TestMem::new();
+	let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+	// jmp eax
+	let jmp = offline_block(&mut mem, &[0xff, 0xe0]);
+	let entry = cache.install_block(jmp, |_, _| {}).unwrap();
+	let a = 0x3000;
+	// `(eip ^ (eip >> 10)) & 511`: `0x3401` hashes to the same slot as `0x3000`.
+	let alias = 0x3401;
+	for address in [a, alias] {
+		let mut target = offline_block(&mut mem, &[0xc4, 0xc4, 0xfe, 0, 0, 0, 0, 0]);
+		target.entry_eip = address;
+		target.end_eip = address + 8;
+		cache.install_block(target, |_, _| {}).unwrap();
+	}
+	let run = |cache: &JitCache, cpu: &mut CpuState, mem: &mut TestMem, entry, target, reason| {
+		cache.prepare_returns(cpu);
+		cpu.regs[REG_EAX] = target;
+		let table =
+			unsafe { core::slice::from_raw_parts(cache.dispatch_table_ptr(), DISPATCH_TABLE_LEN) };
+		let mut vm = PpcVm::default();
+		let VmStop::Exit(exit) = vm.run(entry, cpu, mem, cache.code_slice(), table) else {
+			panic!("unexpected fault")
+		};
+		assert_eq!(exit.reason, reason);
+		if reason == EXIT_DISPATCH {
+			assert_eq!(cpu.eip, target);
+		}
+		vm.insns_executed
+	};
+	let cold = run(&cache, &mut cpu, &mut mem, entry, a, EXIT_UNSIMULATE);
+	let warm = run(&cache, &mut cpu, &mut mem, entry, a, EXIT_UNSIMULATE);
+	assert!(warm < cold);
+	assert_eq!(
+		run(&cache, &mut cpu, &mut mem, entry, alias, EXIT_UNSIMULATE),
+		cold
+	);
+	assert_eq!(
+		run(&cache, &mut cpu, &mut mem, entry, alias, EXIT_UNSIMULATE),
+		warm
+	);
+	run(&cache, &mut cpu, &mut mem, entry, 0, EXIT_DISPATCH);
+	cache.flush_all();
+	let jmp = offline_block(&mut mem, &[0xff, 0xe0]);
+	let entry = cache.install_block(jmp, |_, _| {}).unwrap();
+	run(&cache, &mut cpu, &mut mem, entry, alias, EXIT_DISPATCH);
 }
 
 #[test]
@@ -178,4 +248,236 @@ fn compact_links_share_the_budget_and_keep_the_second_slot_id() {
 		(exit.reason, exit.next_eip, exit.payload),
 		(EXIT_CHAIN, CODE_BASE + 5, 0)
 	);
+}
+
+#[test]
+fn abs32_indirect_call_and_jmp_use_monomorphic_ic_and_fallback_to_indr() {
+	use crate::jit::{
+		EXIT_CHAIN,
+		cache::CHUNK_WORDS,
+		compile::IC_SLOT_FLAG,
+	};
+	const PTR_ADDR: u32 = 0x3100;
+	const TARGET_A: u32 = 0x2200;
+	const TARGET_B: u32 = 0x2300;
+	const TARGET_MISS: u32 = 0x2400;
+
+	// Test both CALL [PTR_ADDR] (`ff 15 ...`) and JMP [PTR_ADDR] (`ff 25 ...`)
+	// in a split-chunk cache so hot->cold branches and cold_miss->INDR are both exercised.
+	for (opcode, is_call) in [(0x15u8, true), (0x25u8, false)] {
+		let mut buf = vec![0u32; CHUNK_WORDS * 2];
+		let mut cache = JitCache::new(buf.as_mut_ptr(), VM_CODE_VA, buf.len());
+		let mut mem = TestMem::new();
+		let mut insn = vec![0xFF, opcode];
+		insn.extend_from_slice(&PTR_ADDR.to_le_bytes());
+		let block = offline_block(&mut mem, &insn);
+		assert!(block.ic_slot.is_some());
+		assert!(block.dispatch.is_none());
+		let entry = cache.install_block(block, |_, _| {}).unwrap();
+
+		let mut ppc_a = 0u32;
+		for addr in [TARGET_A, TARGET_B] {
+			let mut target = offline_block(&mut mem, &[0xC4, 0xC4, 0xFE, 0, 0, 0, 0, 0]);
+			target.entry_eip = addr;
+			target.end_eip = addr + 8;
+			let ppc = cache.install_block(target, |_, _| {}).unwrap();
+			if addr == TARGET_A {
+				ppc_a = ppc;
+			}
+		}
+
+		let run = |cache: &JitCache, cpu: &mut CpuState, mem: &mut TestMem, ptr_val: u32| {
+			cache.prepare_returns(cpu);
+			cpu.regs[REG_ESP] = STACK_TOP;
+			mem.write_u32(PTR_ADDR, ptr_val);
+			let table = unsafe {
+				core::slice::from_raw_parts(cache.dispatch_table_ptr(), DISPATCH_TABLE_LEN)
+			};
+			let mut vm = PpcVm::default();
+			let VmStop::Exit(exit) = vm.run(entry, cpu, mem, cache.code_slice(), table) else {
+				panic!("unexpected fault");
+			};
+			(exit, vm.insns_executed)
+		};
+
+		let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+		// 1. First execution misses the unpatched IC and requests IC patching.
+		let (exit1, _) = run(&cache, &mut cpu, &mut mem, TARGET_A);
+		assert_eq!(exit1.reason, EXIT_CHAIN);
+		assert_eq!(exit1.next_eip, TARGET_A);
+		assert_ne!(exit1.payload & IC_SLOT_FLAG, 0);
+		if is_call {
+			assert_eq!(cpu.regs[REG_ESP], STACK_TOP - 4);
+			assert_eq!(mem.read_u32(STACK_TOP - 4), CODE_BASE + 6);
+		}
+
+		// 2. Patch the IC slot and verify a direct hot hit to TARGET_A.
+		cache.patch_chain_slot(
+			cache.generation(),
+			exit1.payload as usize,
+			TARGET_A,
+			ppc_a,
+			|_, _| {},
+		);
+		let (exit2, hit_insns) = run(&cache, &mut cpu, &mut mem, TARGET_A);
+		assert_eq!(exit2.reason, EXIT_UNSIMULATE);
+
+		// 3. Polymorphic switch to TARGET_B must go via patched cold_miss -> INDR
+		//    without trapping back to EXIT_CHAIN.
+		let (exit3, poly_cold_insns) = run(&cache, &mut cpu, &mut mem, TARGET_B);
+		assert_eq!(exit3.reason, EXIT_UNSIMULATE);
+		let (exit4, poly_warm_insns) = run(&cache, &mut cpu, &mut mem, TARGET_B);
+		assert_eq!(exit4.reason, EXIT_UNSIMULATE);
+		assert!(hit_insns < poly_warm_insns);
+		assert!(poly_warm_insns < poly_cold_insns);
+
+		// 4. Uninstalled target falls through INDR to EXIT_DISPATCH.
+		let (exit5, _) = run(&cache, &mut cpu, &mut mem, TARGET_MISS);
+		assert_eq!(exit5.reason, EXIT_DISPATCH);
+		assert_eq!(exit5.next_eip, TARGET_MISS);
+	}
+}
+
+#[test]
+fn unaligned_rep_movsd_bare_stos_and_repne_scasw_match_tier0() {
+	use crate::cpu::{REG_ECX, REG_EDI, REG_ESI};
+
+	// 1. Unaligned REP MOVSD (non-overlapping and forward-overlapping, plus fault rollback).
+	let movsd_code = [0xF3, 0xA5, 0xC4, 0xC4, 0xFE, 0, 0, 0, 0, 0];
+	for &(src, dst, count) in &[
+		(0x2001u32, 0x2202u32, 7u32),
+		(0x2003, 0x2200, 5),
+		(0x2000, 0x2201, 6),
+		(0x2001, 0x2003, 4), // overlapping forward copy
+		(0x2001, 0x2202, 0), // zero count
+	] {
+		let init = || {
+			let mut mem = TestMem::new();
+			mem.load(CODE_BASE, &movsd_code);
+			for i in 0..64u32 {
+				mem.write_u8(0x2000 + i, (i as u8).wrapping_mul(17).wrapping_add(3));
+			}
+			let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+			cpu.eip = CODE_BASE;
+			cpu.regs[REG_ESI] = src;
+			cpu.regs[REG_EDI] = dst;
+			cpu.regs[REG_ECX] = count;
+			(cpu, mem)
+		};
+		let (mut ref_cpu, mut ref_mem) = init();
+		let mut host = MockHost::default();
+		ref_cpu.step(&mut ref_mem, &mut host);
+		ref_cpu.step(&mut ref_mem, &mut host);
+		for block in compile_both(&movsd_code) {
+			let (mut cpu, mut mem) = init();
+			let VmStop::Exit(exit) =
+				PpcVm::default().run(VM_CODE_VA, &mut cpu, &mut mem, &block.code, &[])
+			else {
+				panic!("unexpected fault");
+			};
+			assert_eq!(exit.reason, EXIT_UNSIMULATE);
+			assert_eq!(cpu.regs, ref_cpu.regs);
+			assert_eq!(mem.ram, ref_mem.ram);
+		}
+	}
+
+	// Fault on 3rd unaligned dword must commit the first 2 dwords and roll back to IP.
+	for block in compile_both(&movsd_code) {
+		let mut mem = TestMem::new();
+		let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+		cpu.eip = CODE_BASE;
+		cpu.regs[REG_ESI] = 0x2001;
+		cpu.regs[REG_EDI] = 0x000F_0000 - 7; // 1st dword ok (0xEFFF9..EFFFF), 2nd faults at 0xF0000
+		mem.ram.resize(0xF0000, 0);
+		mem.write_u32(0x2001, 0x1122_3344);
+		cpu.regs[REG_ECX] = 3;
+		let mut vm = PpcVm::default();
+		let VmStop::Fault { iar } = vm.run(VM_CODE_VA, &mut cpu, &mut mem, &block.code, &[]) else {
+			panic!("expected fault in cold unaligned rep movsd");
+		};
+		let ctx = ContextPpc {
+			gpr: vm.gpr,
+			iar: iar - VM_CODE_VA,
+			..unsafe { core::mem::zeroed() }
+		};
+		assert!(rollback_from_ppc_context(&mut cpu, &ctx, &block.faults));
+		assert_eq!(cpu.eip, CODE_BASE);
+		assert_eq!(cpu.regs[REG_ECX], 2);
+		assert_eq!(cpu.regs[REG_ESI], 0x2005);
+		assert_eq!(cpu.regs[REG_EDI], 0x000F_0000 - 3);
+	}
+
+	// 2. Bare STOSB / STOSW / STOSD (DF=0 and DF=1, aligned and unaligned).
+	for &(bytes, df, dst) in &[
+		(&[0xAAu8][..], false, 0x2101u32),
+		(&[0xAA][..], true, 0x2105),
+		(&[0x66, 0xAB][..], false, 0x2101),
+		(&[0x66, 0xAB][..], true, 0x2106),
+		(&[0xAB][..], false, 0x2101),
+		(&[0xAB][..], true, 0x2108),
+	] {
+		let mut code = bytes.to_vec();
+		code.extend_from_slice(&[0xC4, 0xC4, 0xFE, 0, 0, 0, 0, 0]);
+		let init = || {
+			let mut mem = TestMem::new();
+			mem.load(CODE_BASE, &code);
+			let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+			cpu.eip = CODE_BASE;
+			cpu.regs[REG_EAX] = 0xDEAD_BEEF;
+			cpu.regs[REG_EDI] = dst;
+			if df {
+				cpu.eflags |= DF;
+			}
+			(cpu, mem)
+		};
+		let (mut ref_cpu, mut ref_mem) = init();
+		let mut host = MockHost::default();
+		ref_cpu.step(&mut ref_mem, &mut host);
+		ref_cpu.step(&mut ref_mem, &mut host);
+		for block in compile_both(&code) {
+			let (mut cpu, mut mem) = init();
+			let VmStop::Exit(exit) =
+				PpcVm::default().run(VM_CODE_VA, &mut cpu, &mut mem, &block.code, &[])
+			else {
+				panic!("unexpected fault");
+			};
+			assert_eq!(exit.reason, EXIT_UNSIMULATE);
+			assert_eq!(cpu.regs, ref_cpu.regs);
+			assert_eq!(cpu.get_eflags(), ref_cpu.get_eflags());
+			assert_eq!(mem.ram, ref_mem.ram);
+		}
+	}
+
+	// 3. REPNE SCASW (RtlInitUnicodeString pattern: find UTF-16 NUL, not found, ECX=0).
+	let scasw_code = [0xF2, 0x66, 0xAF, 0xC4, 0xC4, 0xFE, 0, 0, 0, 0, 0];
+	for &(ecx, needle) in &[(0xFFFF_FFFFu32, 0u32), (3, 0), (0, 0), (10, 0x0063)] {
+		let init = || {
+			let mut mem = TestMem::new();
+			mem.load(CODE_BASE, &scasw_code);
+			for (i, &w) in [0x0061u16, 0x0062, 0x0063, 0x0064, 0x0000].iter().enumerate() {
+				mem.write_u16(0x2300 + (i as u32) * 2, w);
+			}
+			let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+			cpu.eip = CODE_BASE;
+			cpu.regs[REG_EAX] = 0x1234_0000 | needle;
+			cpu.regs[REG_EDI] = 0x2300;
+			cpu.regs[REG_ECX] = ecx;
+			(cpu, mem)
+		};
+		let (mut ref_cpu, mut ref_mem) = init();
+		let mut host = MockHost::default();
+		ref_cpu.step(&mut ref_mem, &mut host);
+		ref_cpu.step(&mut ref_mem, &mut host);
+		for block in compile_both(&scasw_code) {
+			let (mut cpu, mut mem) = init();
+			let VmStop::Exit(exit) =
+				PpcVm::default().run(VM_CODE_VA, &mut cpu, &mut mem, &block.code, &[])
+			else {
+				panic!("unexpected fault");
+			};
+			assert_eq!(exit.reason, EXIT_UNSIMULATE);
+			assert_eq!(cpu.regs, ref_cpu.regs);
+			assert_eq!(cpu.get_eflags(), ref_cpu.get_eflags());
+		}
+	}
 }

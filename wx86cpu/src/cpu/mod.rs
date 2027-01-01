@@ -190,11 +190,12 @@ pub struct CpuState {
 	pub aot_cache_gen: u32,
 	pub aot_cache: [AotCacheSlot; AOT_CACHE_LEN],
 	x87_cache: [Option<X87Entry>; X87_CACHE_LEN],
-	// The cache emits the RET probe locally, so these offsets never
+	// The cache emits the RET/INDR probes locally, so these offsets never
 	// escape into a sidecar or change the shared prefix.
 	pub(crate) fast_sc_ctx: *const c_void,
 	pub(crate) return_generation: u32,
 	pub(crate) returns: [[u32; 2]; crate::jit::RETURN_SLOTS],
+	pub(crate) indirects: [[u32; 2]; crate::jit::INDIRECT_SLOTS],
 }
 
 impl CpuState {
@@ -230,6 +231,7 @@ impl CpuState {
 			fast_sc_ctx: null_mut(),
 			return_generation: 0,
 			returns: crate::jit::EMPTY_RETURNS,
+			indirects: crate::jit::EMPTY_INDIRECTS,
 		}
 	}
 

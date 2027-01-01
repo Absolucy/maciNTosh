@@ -779,13 +779,14 @@ unsafe fn probe_aot(eip: u32, epoch: u32) -> bool {
 		return false;
 	};
 	let name = image::basename(probe.range.start);
+	let include_heap = unsafe { (*core::ptr::addr_of!(FAST_HEAP_ADDRS)).is_some() };
 	let dll_exports = name
 		.as_deref()
 		.and_then(FastDll::from_utf16_basename)
 		.filter(|&d| !matches!(d, FastDll::Ntdll))
 		.map(|dll| {
 			let mut tmp = FastExportTable::new();
-			tmp.register_pe_exports(&NativeMemory, probe.range.start, dll, false);
+			tmp.register_pe_exports(&NativeMemory, probe.range.start, dll, include_heap);
 			tmp
 		});
 	unsafe { lock_write_nt() };
@@ -1204,12 +1205,14 @@ unsafe extern "C" fn sim_loop_body(raw_arg: *mut c_void) {
 		x87_code: unsafe { *(crate::cpu::fpu::block::execute as *const () as *const u32) },
 		cmpxchg64_code,
 		syscall_code,
+		div64_code: unsafe { *(crate::jit::jit_div64_32 as *const () as *const u32) },
 	};
 	let block_helpers = crate::aot::blocks::BlockHelpers {
 		materialize_flags: helpers.materialize_flags_code,
 		x87: helpers.x87_code,
 		cmpxchg64: helpers.cmpxchg64_code,
 		syscall: helpers.syscall_code,
+		div64: helpers.div64_code,
 	};
 
 	// Delay patching a direct JIT exit until the normal dispatcher has
@@ -1657,7 +1660,7 @@ unsafe fn alloc_exit_trampoline() -> Result<u32, i32> {
 
 /// Keep the smaller cache available on memory-constrained machines.
 unsafe fn init_jit_cache(_peb: *mut u8) {
-	for capacity in [CODE_CACHE_BYTES, CODE_CACHE_BYTES / 2] {
+	for capacity in [CODE_CACHE_BYTES, 8 * 1024 * 1024, 4 * 1024 * 1024] {
 		let mut buf: *mut c_void = null_mut();
 		let mut size = capacity;
 		let st = unsafe {

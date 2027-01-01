@@ -3,7 +3,7 @@
 use crate::{
 	aot::pe::PeImage,
 	cpu::fpu::is_x87_store,
-	jit::compile::{supports_cmpxchg8b, supports_x87},
+	jit::compile::{supports_block_string, supports_cmpxchg8b, supports_x87},
 	nt4::{BOP_UNSIMULATE, BOPFL_ENDCODE},
 };
 use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKind, Register};
@@ -13,7 +13,10 @@ use std::{
 };
 
 const MAX_FUNC_INSNS: usize = 4096;
-const MAX_TABLE_ENTRIES: usize = 256;
+/// Block AOT does not build LLVM IR, so large switch-heavy functions like
+/// BYOND's ~52 KiB DM bytecode VM can be discovered completely.
+const MAX_BLOCK_FUNC_INSNS: usize = 65536;
+const MAX_TABLE_ENTRIES: usize = 1024;
 
 #[derive(Clone, Copy, Debug)]
 pub enum CfgStep {
@@ -539,7 +542,12 @@ fn decode_one<const BLOCKS: bool>(pe: &PeImage, ip: u32) -> Option<CfgStep> {
 	if instr.is_invalid() {
 		return None;
 	}
-	if is_lifted_insn(&instr) || (BLOCKS && (supports_x87(&instr) || supports_cmpxchg8b(&instr))) {
+	if is_lifted_insn(&instr)
+		|| (BLOCKS
+			&& (supports_x87(&instr)
+				|| supports_cmpxchg8b(&instr)
+				|| supports_block_string(&instr)))
+	{
 		Some(CfgStep::Insn(instr))
 	} else {
 		Some(CfgStep::Unsupported {
@@ -770,11 +778,16 @@ fn discover_one_function<const BLOCKS: bool>(
 	let mut uses_seh = false;
 	let mut needs_mxcsr_guard = false;
 
+	let max_insns = if BLOCKS {
+		MAX_BLOCK_FUNC_INSNS
+	} else {
+		MAX_FUNC_INSNS
+	};
 	while let Some(mut ip) = worklist.pop_front() {
 		while pe.is_exec_va(ip)
 			&& !insns.contains_key(&ip)
 			&& (confirmed || !covered_ips.contains(&ip))
-			&& insns.len() < MAX_FUNC_INSNS
+			&& insns.len() < max_insns
 		{
 			let Some(step) = decode_one::<BLOCKS>(pe, ip) else {
 				if !confirmed {

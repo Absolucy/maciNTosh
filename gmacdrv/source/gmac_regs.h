@@ -72,6 +72,8 @@
 #define GREG_STAT_ABNORMAL ( \
     GREG_STAT_RXNOBUF | GREG_STAT_RXTAGERR | GREG_STAT_TXMAC | \
     GREG_STAT_RXMAC | GREG_STAT_MAC | GREG_STAT_PCIERR)
+#define GREG_STAT_EVENTS ( \
+    GREG_STAT_TXINTME | GREG_STAT_TXALL | GREG_STAT_RXDONE | GREG_STAT_ABNORMAL)
 
 #define GREG_BIFCFG_M66EN               0x00000004u
 
@@ -177,8 +179,12 @@
 #define MAC_RXCVERR                     0x6128u
 #define MAC_RANDSEED                    0x6130u
 
+#define MAC_TXRST_CMD                   0x00000001u
+#define MAC_RXRST_CMD                   0x00000001u
+
 #define MAC_TXSTAT_XMIT                 0x00000001u
 #define MAC_TXSTAT_URUN                 0x00000002u
+#define MAC_TXSTAT_MPE                  0x00000004u
 #define MAC_RXSTAT_RCV                  0x00000001u
 #define MAC_RXSTAT_OFLW                 0x00000002u
 

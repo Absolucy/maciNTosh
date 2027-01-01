@@ -28,10 +28,9 @@ use pelite::{
 
 pub const AOT_MAGIC: u32 = u32::from_le_bytes(*b"W86A");
 pub const AOT_VERSION: u32 = 2;
-/// v6 blocks record an optional `cold_offset` split (header bit 13) for
-/// `JitCache` hot/cold page separation. The runtime also accepts v4 and v5
-/// blocks as all-hot.
-pub const BLOCK_VERSION: u32 = 6;
+/// v7 blocks add optional inline monomorphic cache metadata (`header >> 14 == 3`)
+/// for `CALL`/`JMP [abs32]`. The runtime also accepts v4..=v6 blocks.
+pub const BLOCK_VERSION: u32 = 7;
 
 /// Set in `AotHeader.flags` when the `.aot.dll` uses RVA entries and applies
 /// `base_delta` to all `.reloc`-marked operands so it can run at any load base.

@@ -37,8 +37,8 @@ use crate::cpu::{
 use core::{ffi::c_void, mem::offset_of};
 
 // XP also translates the retail x86 system DLLs. Give its working set
-// twice the room before a capacity flush. NT4 uses native API thunks.
-pub(crate) const WOWPPC_DISPATCH_BITS: u32 = 16;
+// room for the full BYOND + system DLL footprint without capacity flushes.
+pub(crate) const WOWPPC_DISPATCH_BITS: u32 = 17;
 pub const DISPATCH_TABLE_BITS: u32 = if cfg!(feature = "wowppc") {
 	WOWPPC_DISPATCH_BITS
 } else {
@@ -52,14 +52,19 @@ pub const BLOCK_BUDGET: u32 = if cfg!(feature = "wowppc") { 1024 } else { 256 };
 /// Bound the time under the reader lock even without competing writers.
 pub const BUDGET_SLICES: u32 = 4;
 
-// NT4 has no shared return probe. The offline tool records a fixup and
+// NT4 has no shared indirect probes. The offline tool records a fixup and
 // the WOWPPC runtime supplies the native offsets at install time.
 pub(crate) const RETURN_SLOTS: usize = if cfg!(any(test, feature = "wowppc")) {
 	512
 } else {
 	0
 };
-/// Empty tags hash to a different slot, including a return to address zero.
+pub(crate) const INDIRECT_SLOTS: usize = if cfg!(any(test, feature = "wowppc")) {
+	512
+} else {
+	0
+};
+/// Empty tags hash to a different slot, including a target of address zero.
 pub(crate) const EMPTY_RETURNS: [[u32; 2]; RETURN_SLOTS] = {
 	let mut entries = [[0; 2]; RETURN_SLOTS];
 	if let Some(first) = entries.first_mut() {
@@ -67,12 +72,27 @@ pub(crate) const EMPTY_RETURNS: [[u32; 2]; RETURN_SLOTS] = {
 	}
 	entries
 };
+pub(crate) const EMPTY_INDIRECTS: [[u32; 2]; INDIRECT_SLOTS] = {
+	let mut entries = [[0; 2]; INDIRECT_SLOTS];
+	if let Some(first) = entries.first_mut() {
+		first[0] = 1;
+	}
+	entries
+};
 pub(crate) const OFF_RETURNS: i16 = offset_of!(CpuState, returns) as i16;
-const _: () = assert!(offset_of!(CpuState, returns) + RETURN_SLOTS * 8 <= 32768);
+pub(crate) const OFF_INDIRECTS: i16 = offset_of!(CpuState, indirects) as i16;
+const _: () = {
+	assert!(offset_of!(CpuState, returns) + RETURN_SLOTS * 8 <= 32768);
+	assert!(offset_of!(CpuState, indirects) + INDIRECT_SLOTS * 8 <= 32768);
+};
 
-/// Allow 256 bytes per block at half occupancy, well within the +/-32 MiB
-/// direct branch range. The block count and byte capacity are separate caps.
-pub const CODE_CACHE_BYTES: usize = DISPATCH_TABLE_LEN / 2 * 256;
+/// Well within PowerPC's +/-32 MiB direct branch range. The block count and
+/// byte capacity are separate caps.
+pub const CODE_CACHE_BYTES: usize = if cfg!(feature = "wowppc") {
+	12 * 1024 * 1024
+} else {
+	DISPATCH_TABLE_LEN / 2 * 256
+};
 
 // Lazy flag opcodes kept in `R_LAZY_OP` (r25).
 pub const LAZY_NONE: u32 = 0;
@@ -147,6 +167,8 @@ pub struct JitHelpers {
 	pub cmpxchg64_code: u32,
 	/// Direct code address of the WOWPPC fast-path syscall helper.
 	pub syscall_code: u32,
+	/// Direct code address of `jit_div64_32` for wide 64/32 DIV/IDIV.
+	pub div64_code: u32,
 }
 
 /// NT 4.0 PowerPC `CONTEXT` layout (`winnt.h`, 464 bytes).
@@ -358,6 +380,47 @@ fn materialize_sar(eflags: u32, w: Width, lhs: u32, rhs: u32, res: u32) -> u32 {
 
 pub extern "C" fn jit_materialize_flags(eflags: u32, op: u32, lhs: u32, rhs: u32, res: u32) -> u32 {
 	materialize_flags(eflags, op, lhs, rhs, res)
+}
+
+/// Wide 64/32 `DIV`/`IDIV` helper invoked from cold JIT/AOT code when
+/// `EDX:EAX` does not fit in a single 32-bit PPC `divwu`/`divw`. Writes
+/// `(quotient, remainder)` into `cpu.jit_scratch_f64` and returns `1`, or
+/// returns `0` on `#DE` (divide by zero or quotient overflow) without touching
+/// architectural state.
+pub extern "C" fn jit_div64_32(
+	cpu: &mut CpuState,
+	eax: u32,
+	edx: u32,
+	divisor: u32,
+	signed: u32,
+) -> u32 {
+	if divisor == 0 {
+		return 0;
+	}
+	let dividend = u64::from(eax) | (u64::from(edx) << 32);
+	let (q, r) = if signed != 0 {
+		let num = dividend as i64;
+		let den = i64::from(divisor as i32);
+		if num == i64::MIN && den == -1 {
+			return 0;
+		}
+		let q = num / den;
+		let r = num % den;
+		let Ok(q32) = i32::try_from(q) else {
+			return 0;
+		};
+		(q32 as u32, (r as i32) as u32)
+	} else {
+		let den = u64::from(divisor);
+		let q = dividend / den;
+		let r = dividend % den;
+		let Ok(q32) = u32::try_from(q) else {
+			return 0;
+		};
+		(q32, r as u32)
+	};
+	cpu.jit_scratch_f64 = u64::from(q) | (u64::from(r) << 32);
+	1
 }
 
 /// Reconstructs exact architectural `CpuState` from a faulting NT4 PowerPC

@@ -4,24 +4,37 @@
 //! All guest accesses, including the RET pop, have already succeeded.
 
 use super::{
-	EXIT_BUDGET, EXIT_DISPATCH, OFF_RETURNS, RETURN_SLOTS,
+	EXIT_BUDGET, EXIT_DISPATCH, INDIRECT_SLOTS, OFF_INDIRECTS, OFF_RETURNS, RETURN_SLOTS,
 	ppc::{PpcEmitter, R_BUDGET, R_CPU, R_DISPATCH, R_S0, R_S1, R_S2, R_S3, R_S4, R_S5},
 };
 
-pub(super) fn emit_probe(em: &mut PpcEmitter, bits: u32, predict: bool) {
-	let predict = predict && RETURN_SLOTS != 0;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProbeMode {
+	GlobalOnly,
+	Return,
+	Indirect,
+}
+
+pub(super) fn emit_probe(em: &mut PpcEmitter, bits: u32, mode: ProbeMode) {
+	let l1 = match mode {
+		ProbeMode::GlobalOnly => None,
+		ProbeMode::Return => (RETURN_SLOTS != 0).then_some((OFF_RETURNS, RETURN_SLOTS, 9u8)),
+		ProbeMode::Indirect => (INDIRECT_SLOTS != 0).then_some((OFF_INDIRECTS, INDIRECT_SLOTS, 10u8)),
+	};
 	em.addic_dot(R_BUDGET, R_BUDGET, -1);
 	let miss_budget = em.ble_placeholder();
-	if predict {
-		// Predict the native continuation by the low bits of the popped
-		// address. Validate the full guest PC for collisions, stack edits
-		// and nonlocal returns. Empty tags can never match their index.
+	if let Some((table_off, slots, shift)) = l1 {
+		// Predict the native continuation in a small per-thread L1 cache
+		// before probing the global dispatch table. XOR-folding avoids
+		// power-of-two aliasing; empty tags never hash to their own slot.
 		// Load the target and move it to CTR before the tag compare to hide
 		// CTR latency on MPC7400.
-		em.rlwinm(R_S5, R_S0, 3, 29 - RETURN_SLOTS.ilog2() as u8, 28);
+		em.srwi(R_S5, R_S0, shift);
+		em.xor(R_S5, R_S0, R_S5);
+		em.rlwinm(R_S5, R_S5, 3, 29 - slots.ilog2() as u8, 28);
 		em.add(R_S5, R_CPU, R_S5);
-		em.lwz(R_S3, R_S5, OFF_RETURNS + 4);
-		em.lwz(R_S4, R_S5, OFF_RETURNS);
+		em.lwz(R_S3, R_S5, table_off + 4);
+		em.lwz(R_S4, R_S5, table_off);
 		em.mtctr(R_S3);
 		em.cmpw(R_S4, R_S0);
 		em.beqctr_taken();
@@ -40,10 +53,10 @@ pub(super) fn emit_probe(em: &mut PpcEmitter, bits: u32, predict: bool) {
 	em.cmpwi(R_S3, 0);
 	let miss_empty = em.beq_placeholder();
 	em.cmpw(R_S4, R_S0);
-	if predict {
+	if let Some((table_off, _, _)) = l1 {
 		let collision = em.bne_placeholder();
-		em.stw(R_S0, R_S5, OFF_RETURNS);
-		em.stw(R_S3, R_S5, OFF_RETURNS + 4);
+		em.stw(R_S0, R_S5, table_off);
+		em.stw(R_S3, R_S5, table_off + 4);
 		em.bctr();
 		em.patch_here(collision);
 	} else {

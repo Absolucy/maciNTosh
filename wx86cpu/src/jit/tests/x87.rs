@@ -41,6 +41,7 @@ fn check(code: &[u8], fault: Option<u32>, setup: impl Fn(&mut CpuState, &mut Tes
 		x87_code: VM_X87_VA,
 		cmpxchg64_code: super::VM_CMPXCHG64_VA,
 		syscall_code: 0,
+		div64_code: 0,
 	};
 	let CompileOutcome::Block(live) = compile_for(&ram, CODE_BASE, helpers, &mut Live::<true>)
 	else {
@@ -358,6 +359,75 @@ fn normal_binary32_pairs_run_without_a_helper() {
 		};
 		assert_eq!(vm.x87_calls, 0);
 		assert_eq!(cpu.tsc, 2);
+	}
+}
+
+#[test]
+fn inline_fld_fild_fst_and_fstp_run_without_helper_and_match_tier0() {
+	// Normal/zero standalone FLD m32/m64, FILD m32, FST/FSTP m32 (exact &
+	// rounded nearest-even, positive & negative, ties, carry into exponent),
+	// and exact FST/FSTP m64 must all execute with zero x87_calls and match
+	// Tier 0 bit-for-bit.
+	let code = [
+		0xD9, 0x03, // fld dword [ebx]
+		0xDB, 0x43, 4, // fild dword [ebx+4]
+		0xDD, 0x43, 8, // fld qword [ebx+8]
+		0xDD, 0x53, 16, // fst qword [ebx+16]
+		0xD9, 0x5B, 24, // fstp dword [ebx+24]
+		0xD9, 0x5B, 28, // fstp dword [ebx+28]
+		0xD9, 0x53, 32, // fst dword [ebx+32]
+		0xDD, 0x5B, 40, // fstp qword [ebx+40]
+	];
+	for &(f32_in, i32_in, f64_in) in &[
+		(1.25f32, 0i32, -0.0f64),
+		(-0.0f32, -1i32, core::f64::consts::PI),
+		(f32::MAX, i32::MIN, -1.5000001192092896f64), // tie-to-even + i32::MIN
+		(f32::MIN_POSITIVE, i32::MAX, 1.9999999403953552f64), // round-up carry into exp
+		(42.5f32, -123456789i32, -1.9999999403953552f64),
+	] {
+		check(&code, None, |_, mem| {
+			mem.write_u32(DATA, f32_in.to_bits());
+			mem.write_u32(DATA + 4, i32_in as u32);
+			mem.write_u64(DATA + 8, f64_in.to_bits());
+		});
+
+		let mut mem = TestMem::new();
+		let block = offline_block(&mut mem, &code);
+		mem.write_u32(DATA, f32_in.to_bits());
+		mem.write_u32(DATA + 4, i32_in as u32);
+		mem.write_u64(DATA + 8, f64_in.to_bits());
+		let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+		cpu.regs[REG_EBX] = DATA;
+		let mut vm = PpcVm::default();
+		let VmStop::Exit(_) = vm.run(VM_CODE_VA, &mut cpu, &mut mem, &block.code, &[]) else {
+			panic!("unexpected fault");
+		};
+		assert_eq!(vm.x87_calls, 0, "expected inline x87 for ({f32_in}, {i32_in}, {f64_in})");
+	}
+
+	// Verify exact tie-to-even / sticky bit / overflow-to-Inf cases for fstp m32.
+	for &bits in &[
+		// exact tie, LSB even -> round down (SW_PE, !SW_C1)
+		0x3FFF_8000_0080_0000_0000u128,
+		// exact tie, LSB odd -> round up (SW_PE | SW_C1)
+		0x3FFF_8000_0180_0000_0000u128,
+		// tie + 1 in sig_lo, LSB even -> round up (SW_PE | SW_C1)
+		0x3FFF_8000_0080_0000_0001u128,
+		// negative tie + 1 -> round away from zero (SW_PE | SW_C1)
+		0xBFFF_8000_0080_0000_0001u128,
+		// negative < tie -> round toward zero (SW_PE, !SW_C1)
+		0xBFFF_8000_007F_FFFF_FFFFu128,
+		// max f32 + half ulp -> overflows to Inf (must bail to slow path)
+		0x407E_FFFF_FF80_0000_0000u128,
+		// negative zero
+		0x8000_0000_0000_0000_0000u128,
+	] {
+		for cw in [0x027Fu16, 0x067F, 0x0A7F, 0x0E7F] {
+			check(&[0xD9, 0x1B], None, |cpu, _| {
+				cpu.fpu.cw = cw;
+				cpu.fpu.push_bits(bits);
+			});
+		}
 	}
 }
 

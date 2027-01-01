@@ -1,23 +1,26 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+extern crate alloc;
+
 use super::{BlockCompiler, BlockTarget, LazyState};
 use crate::{
 	cpu::{
 		CpuState,
 		alu::Width,
 		fpu::{
-			FpuState, SW_B, SW_C0, SW_C1, SW_C2, SW_C3, SW_ES, TAG_EMPTY, TAG_VALID, TAG_ZERO,
-			block, is_x87_store,
+			FpuState, SW_B, SW_C0, SW_C1, SW_C2, SW_C3, SW_ES, SW_PE, TAG_EMPTY, TAG_VALID,
+			TAG_ZERO, block, is_x87_store,
 		},
 	},
 	jit::{
 		LAZY_NONE, OFF_SCRATCH_F64, OFF_TSC,
 		ppc::{
-			R_CPU, R_EFLAGS, R_EXIT, R_LAZY_OP, R_S0, R_S1, R_S2, R_S3, R_S4, R_S5, R_S6, R_S7,
-			R_S8, R_S9,
+			BranchFixup, R_CPU, R_EFLAGS, R_EXIT, R_LAZY_OP, R_S0, R_S1, R_S2, R_S3, R_S4, R_S5,
+			R_S6, R_S7, R_S8, R_S9, R_ZERO,
 		},
 	},
 };
+use alloc::vec::Vec;
 use core::mem::offset_of;
 use iced_x86::{Instruction, MemorySize, Mnemonic, OpKind, Register};
 
@@ -41,6 +44,20 @@ const _: () = {
 	assert!(FIP == 384 && FCS == 388 && FDP == 392 && FDS == 396);
 };
 
+enum X87SlowKind {
+	Call {
+		instr: Instruction,
+		mark_pair_slow: bool,
+	},
+	Store(Instruction),
+}
+
+pub(super) struct X87Slow {
+	branches: Vec<BranchFixup>,
+	resume: usize,
+	kind: X87SlowKind,
+}
+
 pub(crate) fn supports_x87(i: &Instruction) -> bool {
 	block::supported(i.mnemonic())
 		&& !i.has_lock_prefix()
@@ -54,6 +71,29 @@ pub(crate) fn supports_x87(i: &Instruction) -> bool {
 }
 
 impl<T: BlockTarget> BlockCompiler<'_, T> {
+	pub(super) fn emit_x87_slow(&mut self) {
+		for slow in core::mem::take(&mut self.x87_slow) {
+			for br in slow.branches {
+				self.em.patch_here(br);
+			}
+			match slow.kind {
+				X87SlowKind::Call {
+					instr,
+					mark_pair_slow,
+				} => {
+					self.x87_call(&instr);
+					if mark_pair_slow {
+						self.em.li(R_S6, 255);
+					}
+				}
+				X87SlowKind::Store(instr) => {
+					self.x87_store(&instr);
+				}
+			}
+			self.em.b_to(slow.resume);
+		}
+	}
+
 	pub(super) fn emit_x87(&mut self, i: &Instruction) {
 		let m = i.mnemonic();
 		let ip = i.ip32();
@@ -81,6 +121,21 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 					self.emit_write_reg(Register::AX, R_S0);
 				}
 				self.x87_tick();
+			}
+			Mnemonic::Fld if memory && i.memory_size() == MemorySize::Float32 => {
+				self.emit_fld_m32(i, false);
+			}
+			Mnemonic::Fld if memory && i.memory_size() == MemorySize::Float64 => {
+				self.emit_fld_m64(i);
+			}
+			Mnemonic::Fild if memory && i.memory_size() == MemorySize::Int32 => {
+				self.emit_fild_m32(i);
+			}
+			Mnemonic::Fst | Mnemonic::Fstp if memory && i.memory_size() == MemorySize::Float32 => {
+				self.emit_fst_m32(i);
+			}
+			Mnemonic::Fst | Mnemonic::Fstp if memory && i.memory_size() == MemorySize::Float64 => {
+				self.emit_fst_m64(i);
 			}
 			_ if memory && is_x87_store(m) => self.x87_store(i),
 			_ => {
@@ -214,27 +269,12 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		self.em.stw(R_S1, R_CPU, OFF_TSC + 4);
 		self.em.patch_here(no_wrap);
 	}
-}
 
-impl<T: BlockTarget> BlockCompiler<'_, T> {
-	// Keep the freshly loaded float in f0 for a second operation. Commit
-	// FLD first: the second load may fault or straddle two guest pages.
-	pub(super) fn try_x87_pair(&mut self, load: &Instruction, next: &Instruction) -> bool {
-		let m = next.mnemonic();
-		if load.memory_size() != MemorySize::Float32
-			|| next.memory_size() != MemorySize::Float32
-			|| !matches!(
-				m,
-				Mnemonic::Fcom
-					| Mnemonic::Fcomp
-					| Mnemonic::Fadd
-					| Mnemonic::Fsub
-					| Mnemonic::Fsubr
-					| Mnemonic::Fmul
-			) {
-			return false;
-		}
-		let compare = matches!(m, Mnemonic::Fcom | Mnemonic::Fcomp);
+	/// Inline `FLD m32` for normal and zero operands. On stack full, Inf, NaN,
+	/// or denormal, branches to a cold `x87_call` stub. When `cache_f0` is
+	/// true, leaves the loaded float in `f0`, its physical slot address in
+	/// `R_S5`, and its biased exponent in `R_S6` (`255` on cold fallback).
+	fn emit_fld_m32(&mut self, load: &Instruction, cache_f0: bool) {
 		let load_aligned = self.is_linear_addr_aligned(load, Width::B32);
 		self.emit_linear_addr(load, R_S2, R_S7);
 		self.emit_load_mem(load.ip32(), R_S2, Width::B32, R_S3, load_aligned);
@@ -267,7 +307,9 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		self.em.addi(R_S9, R_S6, 16383 - 127);
 		self.em.patch_here(zero);
 		self.em.rlwimi(R_S9, R_S3, 16, 16, 16); // sign
-		self.em.stw(R_S3, R_CPU, OFF_SCRATCH_F64);
+		if cache_f0 {
+			self.em.stw(R_S3, R_CPU, OFF_SCRATCH_F64);
+		}
 		self.em.stb(R_S8, R_S1, TAGS);
 		self.em.stb(R_S0, R_CPU, TOP);
 		self.em.li(R_S0, 0);
@@ -278,15 +320,327 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		self.em.stw(R_S0, R_S5, FPU + 12);
 		self.em.andi_dot(R_S1, R_S1, !SW_C1);
 		self.em.sth(R_S1, R_CPU, SW);
-		self.em.lfs(0, R_CPU, OFF_SCRATCH_F64);
-		self.x87_finish_memory();
-		let loaded = self.em.b_placeholder();
-		for guard in [full, special, denormal] {
-			self.em.patch_here(guard);
+		if cache_f0 {
+			self.em.lfs(0, R_CPU, OFF_SCRATCH_F64);
 		}
-		self.x87_call(load);
-		self.em.li(R_S6, 255); // no valid cached f0
-		self.em.patch_here(loaded);
+		self.x87_finish_memory();
+		let resume = self.em.len();
+		self.live_cr = 0;
+		self.x87_slow.push(X87Slow {
+			branches: alloc::vec![full, special, denormal],
+			resume,
+			kind: X87SlowKind::Call {
+				instr: *load,
+				mark_pair_slow: cache_f0,
+			},
+		});
+	}
+
+	/// Inline `FILD m32` using pure-integer `cntlzw` normalization. Exact for
+	/// all 2^32 signed 32-bit values; only bails to cold `x87_call` on stack
+	/// overflow (`TAGS[TOP - 1] != TAG_EMPTY`).
+	fn emit_fild_m32(&mut self, i: &Instruction) {
+		let aligned = self.is_linear_addr_aligned(i, Width::B32);
+		self.emit_linear_addr(i, R_S2, R_S7);
+		self.emit_load_mem(i.ip32(), R_S2, Width::B32, R_S3, aligned);
+		self.emit_guest_address(R_S4, i.ip32());
+		self.em.lbz(R_S0, R_CPU, TOP);
+		self.em.addi(R_S0, R_S0, -1);
+		self.em.andi_dot(R_S0, R_S0, 7);
+		self.em.add(R_S1, R_CPU, R_S0);
+		self.em.lbz(R_S7, R_S1, TAGS);
+		self.em.cmpwi(R_S7, TAG_EMPTY as i16);
+		let full = self.em.bne_placeholder();
+
+		self.em.slwi(R_S5, R_S0, 4);
+		self.em.add(R_S5, R_CPU, R_S5);
+		self.em.cmpwi(R_S3, 0);
+		let nonzero = self.em.bne_placeholder();
+		self.em.li(R_S8, TAG_ZERO as i16);
+		self.em.li(R_S7, 0);
+		self.em.li(R_S9, 0);
+		let done_val = self.em.b_placeholder();
+
+		self.em.patch_here(nonzero);
+		self.em.li(R_S8, TAG_VALID as i16);
+		// Branchless unsigned_abs (including i32::MIN -> 0x8000_0000).
+		self.em.srawi(R_S6, R_S3, 31);
+		self.em.xor(R_S7, R_S3, R_S6);
+		self.em.sub(R_S7, R_S7, R_S6);
+		self.em.cntlzw(R_S9, R_S7);
+		self.em.slw(R_S7, R_S7, R_S9);
+		self.em.subfic(R_S9, R_S9, 16383 + 31);
+		self.em.rlwimi(R_S9, R_S3, 16, 16, 16); // sign
+
+		self.em.patch_here(done_val);
+		self.em.stb(R_S8, R_S1, TAGS);
+		self.em.stb(R_S0, R_CPU, TOP);
+		self.em.li(R_S0, 0);
+		self.em.lhz(R_S1, R_CPU, SW);
+		self.em.stw(R_S0, R_S5, FPU);
+		self.em.stw(R_S7, R_S5, FPU + 4);
+		self.em.stw(R_S9, R_S5, FPU + 8);
+		self.em.stw(R_S0, R_S5, FPU + 12);
+		self.em.andi_dot(R_S1, R_S1, !SW_C1);
+		self.em.sth(R_S1, R_CPU, SW);
+		self.x87_finish_memory();
+		let resume = self.em.len();
+		self.live_cr = 0;
+		self.x87_slow.push(X87Slow {
+			branches: alloc::vec![full],
+			resume,
+			kind: X87SlowKind::Call {
+				instr: *i,
+				mark_pair_slow: false,
+			},
+		});
+	}
+
+	/// Inline `FLD m64` for normal and zero doubles. Leaves `R_S2..R_S5`
+	/// untouched across all guards so cold `x87_call` gets the already-loaded
+	/// operands directly.
+	fn emit_fld_m64(&mut self, i: &Instruction) {
+		self.emit_linear_addr(i, R_S2, R_S7);
+		self.x87_transfer(i, false);
+		self.emit_guest_address(R_S4, i.ip32());
+		self.em.lbz(R_S0, R_CPU, TOP);
+		self.em.addi(R_S0, R_S0, -1);
+		self.em.andi_dot(R_S0, R_S0, 7);
+		self.em.add(R_S1, R_CPU, R_S0);
+		self.em.lbz(R_S7, R_S1, TAGS);
+		self.em.cmpwi(R_S7, TAG_EMPTY as i16);
+		let full = self.em.bne_placeholder();
+
+		self.em.rlwinm(R_S6, R_S5, 12, 21, 31); // 11-bit exponent
+		self.em.cmplwi(R_S6, 0x7FF);
+		let special = self.em.beq_placeholder();
+		self.em.cmpwi(R_S6, 0);
+		let normal = self.em.bne_placeholder();
+		self.em.rlwinm(R_S7, R_S5, 0, 12, 31);
+		self.em.or_dot(R_ZERO, R_S7, R_S3);
+		let denormal = self.em.bne_placeholder();
+		self.em.li(R_S8, TAG_ZERO as i16);
+		self.em.li(R_S6, 0);
+		self.em.li(R_S7, 0);
+		self.em.li(R_S9, 0);
+		let zero = self.em.b_placeholder();
+
+		self.em.patch_here(normal);
+		self.em.li(R_S8, TAG_VALID as i16);
+		self.em.addi(R_S9, R_S6, 16383 - 1023);
+		self.em.slwi(R_S7, R_S5, 11);
+		self.em.oris(R_S7, R_S7, 0x8000);
+		self.em.rlwimi(R_S7, R_S3, 11, 21, 31);
+		self.em.slwi(R_S6, R_S3, 11);
+
+		self.em.patch_here(zero);
+		self.em.rlwimi(R_S9, R_S5, 16, 16, 16); // sign
+		self.em.stb(R_S8, R_S1, TAGS);
+		self.em.stb(R_S0, R_CPU, TOP);
+		self.em.slwi(R_S5, R_S0, 4);
+		self.em.add(R_S5, R_CPU, R_S5);
+		self.em.li(R_S0, 0);
+		self.em.lhz(R_S1, R_CPU, SW);
+		self.em.stw(R_S6, R_S5, FPU);
+		self.em.stw(R_S7, R_S5, FPU + 4);
+		self.em.stw(R_S9, R_S5, FPU + 8);
+		self.em.stw(R_S0, R_S5, FPU + 12);
+		self.em.andi_dot(R_S1, R_S1, !SW_C1);
+		self.em.sth(R_S1, R_CPU, SW);
+		self.x87_finish_memory();
+		let resume = self.em.len();
+		self.live_cr = 0;
+		self.x87_slow.push(X87Slow {
+			branches: alloc::vec![full, special, denormal],
+			resume,
+			kind: X87SlowKind::Call {
+				instr: *i,
+				mark_pair_slow: false,
+			},
+		});
+	}
+
+	/// Inline `FST`/`FSTP m32` for zeros, exact finite normals (any rounding
+	/// mode), and inexact finite normals under default round-to-nearest-even.
+	/// Commits `SW`, `TOP`, and `FIP`/`FDP` only after the guest store
+	/// succeeds so faults leave architectural state intact.
+	fn emit_fst_m32(&mut self, i: &Instruction) {
+		let ip = i.ip32();
+		self.em.lbz(R_S1, R_CPU, TOP);
+		self.em.add(R_S5, R_CPU, R_S1);
+		self.em.lbz(R_S0, R_S5, TAGS);
+		self.em.slwi(R_S5, R_S1, 4);
+		self.em.add(R_S5, R_CPU, R_S5);
+		self.em.lhz(R_S7, R_S5, FPU + 8);
+		self.em.lhz(R_S6, R_CPU, SW);
+		self.em.andi_dot(R_S6, R_S6, !SW_C1);
+
+		self.em.cmpwi(R_S0, TAG_ZERO as i16);
+		let is_zero = self.em.beq_placeholder();
+		self.em.cmpwi(R_S0, TAG_VALID as i16);
+		let not_valid = self.em.bne_placeholder();
+
+		self.em.lwz(R_S3, R_S5, FPU + 4);
+		self.em.lwz(R_S4, R_S5, FPU);
+		self.em.cmpwi(R_S3, 0);
+		let unnormal = self.em.bge_placeholder();
+		self.em.andi_dot(R_S9, R_S7, 0x7FFF);
+		self.em.addi(R_S9, R_S9, -(16383 - 127));
+		self.em.addi(R_S0, R_S9, -1);
+		self.em.cmplwi(R_S0, 253);
+		let out_of_range = self.em.bgt_placeholder();
+
+		self.em.andi_dot(R_S0, R_S3, 0xFF);
+		self.em.or_dot(R_ZERO, R_S0, R_S4);
+		let inexact = self.em.bne_placeholder();
+		// Exact finite normal: lossless across all 4 rounding modes.
+		self.em.rlwinm(R_S3, R_S3, 24, 9, 31);
+		self.em.rlwimi(R_S3, R_S9, 23, 1, 8);
+		self.em.rlwimi(R_S3, R_S7, 16, 0, 0);
+		let exact_ready = self.em.b_placeholder();
+
+		// Inexact finite normal: handle default round-to-nearest-even inline.
+		self.em.patch_here(inexact);
+		self.em.lhz(R_S2, R_CPU, CW);
+		self.em.andi_dot(R_S2, R_S2, 0x0C00);
+		let non_rn = self.em.bne_placeholder();
+		self.em.cmpwi(R_S4, 0);
+		let no_low_sticky = self.em.beq_placeholder();
+		self.em.ori(R_S0, R_S0, 1);
+		self.em.patch_here(no_low_sticky);
+		self.em.srwi(R_S2, R_S3, 8);
+		self.em.cmpwi(R_S0, 0x80);
+		let round_down_lt = self.em.blt_placeholder();
+		let round_up_gt = self.em.bne_placeholder();
+		self.em.andi_dot(R_ZERO, R_S2, 1);
+		let round_down_even = self.em.beq_placeholder();
+
+		self.em.patch_here(round_up_gt);
+		self.em.addi(R_S2, R_S2, 1);
+		self.em.addi(R_S9, R_S9, -1);
+		self.em.slwi(R_S9, R_S9, 23);
+		self.em.add(R_S3, R_S9, R_S2);
+		self.em.srwi(R_S0, R_S3, 23);
+		self.em.cmplwi(R_S0, 255);
+		let overflow = self.em.bge_placeholder();
+		self.em.rlwimi(R_S3, R_S7, 16, 0, 0);
+		self.em.ori(R_S6, R_S6, SW_PE | SW_C1);
+		let round_up_ready = self.em.b_placeholder();
+
+		self.em.patch_here(round_down_lt);
+		self.em.patch_here(round_down_even);
+		self.em.rlwinm(R_S3, R_S2, 0, 9, 31);
+		self.em.rlwimi(R_S3, R_S9, 23, 1, 8);
+		self.em.rlwimi(R_S3, R_S7, 16, 0, 0);
+		self.em.ori(R_S6, R_S6, SW_PE);
+		let round_down_ready = self.em.b_placeholder();
+
+		self.em.patch_here(is_zero);
+		self.em.rlwinm(R_S3, R_S7, 16, 0, 0);
+
+		self.em.patch_here(exact_ready);
+		self.em.patch_here(round_up_ready);
+		self.em.patch_here(round_down_ready);
+		let aligned = self.is_linear_addr_aligned(i, Width::B32);
+		self.emit_linear_addr(i, R_S2, R_S7);
+		self.emit_store_mem(ip, R_S2, Width::B32, R_S3, aligned);
+		self.em.sth(R_S6, R_CPU, SW);
+		if i.mnemonic() == Mnemonic::Fstp {
+			self.x87_pop();
+		}
+		self.emit_guest_address(R_S4, ip);
+		self.x87_finish_memory();
+		let resume = self.em.len();
+		self.live_cr = 0;
+		self.x87_slow.push(X87Slow {
+			branches: alloc::vec![not_valid, unnormal, out_of_range, non_rn, overflow],
+			resume,
+			kind: X87SlowKind::Store(*i),
+		});
+	}
+
+	/// Inline `FST`/`FSTP m64` for zeros and exact 53-bit finite normals.
+	fn emit_fst_m64(&mut self, i: &Instruction) {
+		let ip = i.ip32();
+		self.em.lbz(R_S1, R_CPU, TOP);
+		self.em.add(R_S5, R_CPU, R_S1);
+		self.em.lbz(R_S0, R_S5, TAGS);
+		self.em.slwi(R_S5, R_S1, 4);
+		self.em.add(R_S5, R_CPU, R_S5);
+		self.em.lhz(R_S7, R_S5, FPU + 8);
+		self.em.lhz(R_S6, R_CPU, SW);
+		self.em.andi_dot(R_S6, R_S6, !SW_C1);
+
+		self.em.cmpwi(R_S0, TAG_ZERO as i16);
+		let is_zero = self.em.beq_placeholder();
+		self.em.cmpwi(R_S0, TAG_VALID as i16);
+		let not_valid = self.em.bne_placeholder();
+
+		self.em.lwz(R_S0, R_S5, FPU + 4);
+		self.em.lwz(R_S4, R_S5, FPU);
+		self.em.cmpwi(R_S0, 0);
+		let unnormal = self.em.bge_placeholder();
+		self.em.andi_dot(R_ZERO, R_S4, 0x7FF);
+		let inexact = self.em.bne_placeholder();
+		self.em.andi_dot(R_S1, R_S7, 0x7FFF);
+		self.em.addi(R_S1, R_S1, -(16383 - 1023));
+		self.em.addi(R_S2, R_S1, -1);
+		self.em.cmplwi(R_S2, 0x7FD);
+		let out_of_range = self.em.bgt_placeholder();
+
+		self.em.srwi(R_S3, R_S4, 11);
+		self.em.rlwimi(R_S3, R_S0, 21, 0, 10);
+		self.em.rlwinm(R_S5, R_S0, 21, 12, 31);
+		self.em.rlwimi(R_S5, R_S1, 20, 1, 11);
+		self.em.rlwimi(R_S5, R_S7, 16, 0, 0);
+		let normal_ready = self.em.b_placeholder();
+
+		self.em.patch_here(is_zero);
+		self.em.li(R_S3, 0);
+		self.em.rlwinm(R_S5, R_S7, 16, 0, 0);
+
+		self.em.patch_here(normal_ready);
+		let aligned = self.is_linear_addr_aligned(i, Width::B32);
+		self.emit_linear_addr(i, R_S2, R_S7);
+		self.emit_store_mem(ip, R_S2, Width::B32, R_S3, aligned);
+		self.em.addi(R_S7, R_S2, 4);
+		self.emit_store_mem(ip, R_S7, Width::B32, R_S5, aligned);
+		self.em.sth(R_S6, R_CPU, SW);
+		if i.mnemonic() == Mnemonic::Fstp {
+			self.x87_pop();
+		}
+		self.emit_guest_address(R_S4, ip);
+		self.x87_finish_memory();
+		let resume = self.em.len();
+		self.live_cr = 0;
+		self.x87_slow.push(X87Slow {
+			branches: alloc::vec![not_valid, unnormal, inexact, out_of_range],
+			resume,
+			kind: X87SlowKind::Store(*i),
+		});
+	}
+}
+
+impl<T: BlockTarget> BlockCompiler<'_, T> {
+	// Keep the freshly loaded float in f0 for a second operation. Commit
+	// FLD first: the second load may fault or straddle two guest pages.
+	pub(super) fn try_x87_pair(&mut self, load: &Instruction, next: &Instruction) -> bool {
+		let m = next.mnemonic();
+		if load.memory_size() != MemorySize::Float32
+			|| next.memory_size() != MemorySize::Float32
+			|| !matches!(
+				m,
+				Mnemonic::Fcom
+					| Mnemonic::Fcomp
+					| Mnemonic::Fadd
+					| Mnemonic::Fsub
+					| Mnemonic::Fsubr
+					| Mnemonic::Fmul
+			) {
+			return false;
+		}
+		let compare = matches!(m, Mnemonic::Fcom | Mnemonic::Fcomp);
+		self.emit_fld_m32(load, true);
 
 		let next_aligned = self.is_linear_addr_aligned(next, Width::B32);
 		self.emit_linear_addr(next, R_S2, R_S7);
@@ -304,9 +658,7 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		self.em.patch_here(normal);
 		self.em.stw(R_S3, R_CPU, OFF_SCRATCH_F64);
 		self.em.lfs(1, R_CPU, OFF_SCRATCH_F64);
-		let mut precision = None;
-		let mut too_far = None;
-		let mut cancelled = None;
+		let mut guards = alloc::vec![slow_first, special, denormal];
 		if compare {
 			self.em.lhz(R_S1, R_CPU, SW);
 			self.em
@@ -324,12 +676,12 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			// bits. For sums allow 24 + exponent gap + one carry bit.
 			self.em.lhz(R_S0, R_CPU, CW);
 			self.em.andi_dot(R_S0, R_S0, 0x200);
-			precision = Some(self.em.beq_placeholder());
+			guards.push(self.em.beq_placeholder());
 			if m != Mnemonic::Fmul {
 				self.em.sub(R_S1, R_S6, R_S7);
 				self.em.addi(R_S1, R_S1, 28);
 				self.em.cmplwi(R_S1, 56);
-				too_far = Some(self.em.bgt_placeholder());
+				guards.push(self.em.bgt_placeholder());
 			}
 			match m {
 				Mnemonic::Fmul => self.em.fmul(0, 0, 1),
@@ -343,7 +695,7 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			self.em.lwz(R_S0, R_CPU, OFF_SCRATCH_F64 + 4);
 			self.em.lwz(R_S1, R_CPU, OFF_SCRATCH_F64);
 			self.em.rlwinm_dot(R_S6, R_S0, 12, 21, 31);
-			cancelled = Some(self.em.beq_placeholder());
+			guards.push(self.em.beq_placeholder());
 			self.em.addi(R_S6, R_S6, 16383 - 1023);
 			self.em.rlwimi(R_S6, R_S0, 16, 16, 16);
 			self.em.slwi(R_S7, R_S0, 11);
@@ -362,15 +714,16 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			}
 		}
 		self.x87_finish_memory();
-		let done = self.em.b_placeholder();
-		for guard in [slow_first, special, denormal] {
-			self.em.patch_here(guard);
-		}
-		for guard in [precision, too_far, cancelled].into_iter().flatten() {
-			self.em.patch_here(guard);
-		}
-		self.x87_call(next);
-		self.em.patch_here(done);
+		let resume = self.em.len();
+		self.live_cr = 0;
+		self.x87_slow.push(X87Slow {
+			branches: guards,
+			resume,
+			kind: X87SlowKind::Call {
+				instr: *next,
+				mark_pair_slow: false,
+			},
+		});
 		true
 	}
 }

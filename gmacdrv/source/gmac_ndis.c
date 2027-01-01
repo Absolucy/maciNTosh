@@ -101,27 +101,36 @@ static VOID GmacHandleInterrupt(IN NDIS_HANDLE MiniportAdapterContext) {
     PGMAC_ADAPTER adapter = (PGMAC_ADAPTER)MiniportAdapterContext;
     GMAC_SYNC_STATUS syncCtx;
     ULONG status = 0;
+    ULONG rounds;
 
     if (adapter->MmioBase == NULL || !adapter->MacRunning) {
         return;
     }
 
-    if (adapter->InterruptRegistered) {
-        syncCtx.Adapter = adapter;
-        syncCtx.Status = 0;
-        NdisMSynchronizeWithInterrupt(&adapter->Interrupt, GmacGrabPendingStatus, &syncCtx);
-        status = syncCtx.Status;
-    } else {
-        status = adapter->PendingStatus;
-        adapter->PendingStatus = 0;
-    }
+    for (rounds = 0; rounds < 4u; rounds++) {
+        if (adapter->InterruptRegistered) {
+            syncCtx.Adapter = adapter;
+            syncCtx.Status = 0;
+            NdisMSynchronizeWithInterrupt(&adapter->Interrupt, GmacGrabPendingStatus, &syncCtx);
+            status = syncCtx.Status;
+        } else {
+            status = adapter->PendingStatus;
+            adapter->PendingStatus = 0;
+        }
 
-    if ((status & GREG_STAT_ABNORMAL) != 0) {
-        GmacHandleAbnormal(adapter, status);
-    }
+        if (rounds > 0 && (status & GREG_STAT_EVENTS) == 0) {
+            break;
+        }
 
-    GmacReclaimTx(adapter);
-    GmacProcessRx(adapter);
+        if ((status & GREG_STAT_ABNORMAL) != 0) {
+            if (GmacHandleAbnormal(adapter, status)) {
+                break;
+            }
+        }
+
+        GmacReclaimTx(adapter);
+        GmacProcessRx(adapter);
+    }
 
     // Re-enable hardware interrupts.
     GmacEnableInterrupt(MiniportAdapterContext);
@@ -455,8 +464,7 @@ static NDIS_STATUS GmacSetInformation(
 }
 
 static BOOLEAN GmacCheckForHang(IN NDIS_HANDLE MiniportAdapterContext) {
-    (VOID)MiniportAdapterContext;
-    return FALSE;
+    return GmacCheckHardwareHealth((PGMAC_ADAPTER)MiniportAdapterContext);
 }
 
 static NDIS_STATUS GmacReset(
@@ -468,7 +476,7 @@ static NDIS_STATUS GmacReset(
 
     *AddressingReset = FALSE;
     GmacStopHardware(adapter);
-    if (!GmacInitHardware(adapter)) {
+    if (!GmacResetChip(adapter, (BOOLEAN)!adapter->LinkUp)) {
         return NDIS_STATUS_FAILURE;
     }
     GmacEnableInterrupt(MiniportAdapterContext);

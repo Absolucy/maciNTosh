@@ -9,7 +9,8 @@ extern crate alloc;
 use crate::jit::{
 	FaultEntry,
 	compile::{
-		CHAIN_SLOT_INSNS, ChainSlotDesc, CompiledBlockBuf, DispatchFixup, LEGACY_SLOT_INSNS,
+		CHAIN_SLOT_INSNS, ChainSlotDesc, CompiledBlockBuf, DispatchFixup, IC_SLOT_INSNS,
+		IcSlotDesc, LEGACY_SLOT_INSNS,
 	},
 	ppc::R_S8,
 };
@@ -27,6 +28,7 @@ pub struct BlockHelpers {
 	pub x87: u32,
 	pub cmpxchg64: u32,
 	pub syscall: u32,
+	pub div64: u32,
 }
 
 fn take<'a, const N: usize>(src: &mut &'a [u8]) -> Option<&'a [u8; N]> {
@@ -198,19 +200,30 @@ fn decode(
 	delta: u32,
 	helpers: BlockHelpers,
 ) -> Option<CompiledBlockBuf> {
-	// v5 reserves bits 14..15 for a terminal branch fixup; v6 reserves bit 13
+	// v5 reserves bits 14..15 for a terminal branch fixup (1 = INDR, 2 = RETN);
+	// v7 uses kind 3 for an inline CALL/JMP [abs32] IC slot; v6 reserves bit 13
 	// for an out-of-line cold tail offset. Lengths (<= 64 x86 insns) always
 	// fit.
 	let header = half(&mut bytes)?;
 	let len = (header & 0x1fff) as u32;
 	let has_cold = (header & 0x2000) != 0;
-	let dispatch = match header >> 14 {
-		0 => None,
-		kind @ (1 | 2) => Some(DispatchFixup {
-			word: half(&mut bytes)?,
-			is_return: kind == 2,
-		}),
-		_ => return None,
+	let (dispatch, ic_slot) = match header >> 14 {
+		0 => (None, None),
+		kind @ (1 | 2) => (
+			Some(DispatchFixup {
+				word: half(&mut bytes)?,
+				is_return: kind == 2,
+			}),
+			None,
+		),
+		3 => (
+			None,
+			Some(IcSlotDesc {
+				hot_word: half(&mut bytes)?,
+				cold_miss_word: half(&mut bytes)?,
+			}),
+		),
+		_ => unreachable!(),
 	};
 	let words = half(&mut bytes)?;
 	let cold_offset = if has_cold { half(&mut bytes)? } else { words };
@@ -239,6 +252,15 @@ fn decode(
 		.collect();
 	if let Some(fixup) = dispatch
 		&& (nc != 0 || fixup.word >= cold_offset || code.get(fixup.word) != Some(&0x6000_0000))
+	{
+		return None;
+	}
+	if let Some(ic) = ic_slot
+		&& (nc != 0
+			|| ic.hot_word + IC_SLOT_INSNS > cold_offset
+			|| ic.cold_miss_word < cold_offset
+			|| ic.cold_miss_word + 4 > words
+			|| code.get(ic.hot_word) != Some(&0x3C80_0000))
 	{
 		return None;
 	}
@@ -282,6 +304,7 @@ fn decode(
 			1 => helpers.x87,
 			2 => helpers.cmpxchg64,
 			3 => helpers.syscall,
+			4 => helpers.div64,
 			_ => return None,
 		};
 		*hi = (*hi & 0xffff0000) | (address >> 16);
@@ -302,6 +325,7 @@ fn decode(
 		faults,
 		chain_slots,
 		dispatch,
+		ic_slot,
 	})
 }
 
@@ -368,13 +392,20 @@ pub mod encode {
 		let mut out = Vec::new();
 		let len = b.end_eip - b.entry_eip;
 		assert!(len < 0x2000);
-		let kind = b.dispatch.map_or(0, |f| if f.is_return { 2 } else { 1 });
+		let kind = if b.ic_slot.is_some() {
+			3
+		} else {
+			b.dispatch.map_or(0, |f| if f.is_return { 2 } else { 1 })
+		};
 		let has_cold = b.cold_offset < b.code.len();
 		out.extend_from_slice(
 			&(len as u16 | (u16::from(has_cold) << 13) | (kind << 14)).to_le_bytes(),
 		);
 		if let Some(fixup) = b.dispatch {
 			out.extend_from_slice(&(fixup.word as u16).to_le_bytes());
+		} else if let Some(ic) = b.ic_slot {
+			out.extend_from_slice(&(ic.hot_word as u16).to_le_bytes());
+			out.extend_from_slice(&(ic.cold_miss_word as u16).to_le_bytes());
 		}
 		out.extend_from_slice(
 			&u16::try_from(b.code.len())
@@ -473,6 +504,7 @@ mod tests {
 		x87: 0x6010_8090,
 		cmpxchg64: 0xFFFF_EC40,
 		syscall: 0x6010_A000,
+		div64: 0x6010_B000,
 	};
 
 	fn sample(i: usize) -> OfflineBlock {
@@ -485,6 +517,7 @@ mod tests {
 		OfflineBlock {
 			block: CompiledBlockBuf {
 				dispatch: None,
+				ic_slot: None,
 				entry_eip: ip,
 				end_eip: ip + 8,
 				cold_offset: em.code.len(),

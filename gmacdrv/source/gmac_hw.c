@@ -140,8 +140,9 @@ static VOID GmacDmaWrite32(PGMAC_ADAPTER Adapter, PVOID Base, ULONG Offset, ULON
 }
 
 VOID GmacDmaWrite64(PGMAC_ADAPTER Adapter, PVOID Base, ULONG Offset, ULONG Lo, ULONG Hi) {
-    GmacDmaWrite32(Adapter, Base, Offset + 0u, Lo);
+    // Publish Hi before Lo so OWN/SOF/EOF in Lo never appear before upper flags/status.
     GmacDmaWrite32(Adapter, Base, Offset + 4u, Hi);
+    GmacDmaWrite32(Adapter, Base, Offset + 0u, Lo);
 }
 
 VOID GmacDmaRead64(PGMAC_ADAPTER Adapter, PVOID Base, ULONG Offset, PULONG Lo, PULONG Hi) {
@@ -1055,9 +1056,99 @@ static BOOLEAN GmacSoftReset(PGMAC_ADAPTER Adapter) {
     return FALSE;
 }
 
-BOOLEAN GmacInitHardware(PGMAC_ADAPTER Adapter) {
-    ULONG mifCfg, cfg, val, pauseOff, pauseOn, i;
+static VOID GmacProgramRxDma(PGMAC_ADAPTER Adapter) {
+    ULONG val;
+
+    GmacWrite32(Adapter, RXDMA_CFG,
+        RXDMA_CFG_RINGSZ_128 | (GMAC_ETH_HEADER_SIZE << RXDMA_CFG_CSUMOFF_SHIFT) | RXDMA_CFG_FTHRESH_128);
+    GmacWrite32(Adapter, RXDMA_DBHI, 0);
+    GmacWrite32(Adapter, RXDMA_DBLOW, Adapter->RingPhys + GMAC_RX_DESC_OFFSET);
+    GmacWrite32(Adapter, RXDMA_KICK, Adapter->RxKick);
+
+    val = (((Adapter->RxPauseOff / 64u) << 0) & RXDMA_PTHRESH_OFF_MASK) |
+          (((Adapter->RxPauseOn / 64u) << RXDMA_PTHRESH_ON_SHIFT) & RXDMA_PTHRESH_ON_MASK);
+    GmacWrite32(Adapter, RXDMA_PTHRESH, val);
+
+    // Minimal RX interrupt blanking for low latency on interactive/LAN traffic.
+    if ((GmacRead32(Adapter, GREG_BIFCFG) & GREG_BIFCFG_M66EN) != 0) {
+        GmacWrite32(Adapter, RXDMA_BLANK, (2u & RXDMA_BLANK_IPKTS_MASK) | ((4u << RXDMA_BLANK_ITIME_SHIFT) & RXDMA_BLANK_ITIME_MASK));
+    } else {
+        GmacWrite32(Adapter, RXDMA_BLANK, (2u & RXDMA_BLANK_IPKTS_MASK) | ((2u << RXDMA_BLANK_ITIME_SHIFT) & RXDMA_BLANK_ITIME_MASK));
+    }
+}
+
+// Recover from an RX FIFO overflow (SunGEM/Apple GMAC RX unit hangs until reset).
+static BOOLEAN GmacResetRxMac(PGMAC_ADAPTER Adapter) {
+    ULONG limit, i, rxcfg;
+    ULONG freshLo = RXD_LO_OWN | ((GMAC_RX_MAX_BUF_SIZE << RXD_LO_BUFSZ_SHIFT) & RXD_LO_BUFSZ_MASK);
+
+    GmacWrite32(Adapter, MAC_RXRST, MAC_RXRST_CMD);
+    for (limit = 0; limit < 5000u; limit++) {
+        if ((GmacRead32(Adapter, MAC_RXRST) & MAC_RXRST_CMD) == 0) break;
+        KeStallExecutionProcessor(10u);
+    }
+    if (limit == 5000u) {
+        return FALSE;
+    }
+
+    rxcfg = GmacRead32(Adapter, MAC_RXCFG);
+    GmacWrite32(Adapter, MAC_RXCFG, rxcfg & ~MAC_RXCFG_ENAB);
+    for (limit = 0; limit < 5000u; limit++) {
+        if ((GmacRead32(Adapter, MAC_RXCFG) & MAC_RXCFG_ENAB) == 0) break;
+        KeStallExecutionProcessor(10u);
+    }
+    if (limit == 5000u) {
+        return FALSE;
+    }
+
+    GmacWrite32(Adapter, RXDMA_CFG, 0);
+    for (limit = 0; limit < 5000u; limit++) {
+        if ((GmacRead32(Adapter, RXDMA_CFG) & RXDMA_CFG_ENABLE) == 0) break;
+        KeStallExecutionProcessor(10u);
+    }
+    if (limit == 5000u) {
+        return FALSE;
+    }
+
+    GmacStallMs(5u);
+
+    GmacWrite32(Adapter, GREG_SWRST, GREG_SWRST_RXRST);
+    for (limit = 0; limit < 5000u; limit++) {
+        if ((GmacRead32(Adapter, GREG_SWRST) & GREG_SWRST_RXRST) == 0) break;
+        KeStallExecutionProcessor(10u);
+    }
+    if (limit == 5000u) {
+        return FALSE;
+    }
+
+    Adapter->RxNext = 0;
+    Adapter->RxKick = GMAC_RX_RING_SIZE - 4u;
+    for (i = 0; i < GMAC_RX_RING_SIZE; i++) {
+        ULONG descOff = GMAC_RX_DESC_OFFSET + i * GMAC_DESC_SIZE;
+        ULONG bufPhys = Adapter->RxPagePhys[i >> 1] + ((i & 1u) * GMAC_BUF_STRIDE);
+        GmacDmaWrite64(Adapter, Adapter->RingVirt, descOff + 8u, bufPhys, 0);
+        GmacDmaWrite64(Adapter, Adapter->RingVirt, descOff + 0u, freshLo, 0);
+    }
+    __asm__ __volatile__("sync" ::: "memory");
+
+    GmacProgramRxDma(Adapter);
+    GmacWrite32(Adapter, RXDMA_CFG, GmacRead32(Adapter, RXDMA_CFG) | RXDMA_CFG_ENABLE);
+    GmacWrite32(Adapter, MAC_RXMASK, MAC_RXSTAT_RCV);
+
+    rxcfg = GmacProgramMulticastHash(Adapter);
+    if (Adapter->LinkSpeedMbps == 1000u && !Adapter->FullDuplex) {
+        rxcfg |= MAC_RXCFG_RCE;
+    }
+    GmacWrite32(Adapter, MAC_RXCFG, rxcfg | MAC_RXCFG_ENAB);
+    (VOID)GmacRead32(Adapter, MAC_RXCFG);
+    GmacWrite32(Adapter, RXDMA_KICK, Adapter->RxKick);
+    return TRUE;
+}
+
+BOOLEAN GmacResetChip(PGMAC_ADAPTER Adapter, BOOLEAN ReprobePhy) {
+    ULONG mifCfg, cfg, i;
     const UCHAR *mac = Adapter->CurrentAddress;
+    BOOLEAN wasStalled = Adapter->TxResourceStalled;
 
     if (!GmacSoftReset(Adapter)) {
         return FALSE;
@@ -1094,38 +1185,24 @@ BOOLEAN GmacInitHardware(PGMAC_ADAPTER Adapter) {
         GmacWrite32(Adapter, GREG_CFG, cfg);
     }
 
-    // Program TX DMA ring (32 entries at RingPhys + 0x000).
-    GmacWrite32(Adapter, TXDMA_CFG, TXDMA_CFG_RINGSZ_32 | TXDMA_CFG_FTHRESH_MAX | TXDMA_CFG_PMODE);
+    // Program TX DMA ring (128 entries at RingPhys + 0x000).
+    GmacWrite32(Adapter, TXDMA_CFG, TXDMA_CFG_RINGSZ_128 | TXDMA_CFG_FTHRESH_MAX | TXDMA_CFG_PMODE);
     GmacWrite32(Adapter, TXDMA_DBHI, 0);
     GmacWrite32(Adapter, TXDMA_DBLOW, Adapter->RingPhys + GMAC_TX_DESC_OFFSET);
     GmacWrite32(Adapter, TXDMA_KICK, 0);
 
-    // Program RX DMA ring (64 entries at RingPhys + 0x800, FBOFF=0).
-    GmacWrite32(Adapter, RXDMA_CFG,
-        RXDMA_CFG_RINGSZ_64 | (GMAC_ETH_HEADER_SIZE << RXDMA_CFG_CSUMOFF_SHIFT) | RXDMA_CFG_FTHRESH_128);
-    GmacWrite32(Adapter, RXDMA_DBHI, 0);
-    GmacWrite32(Adapter, RXDMA_DBLOW, Adapter->RingPhys + GMAC_RX_DESC_OFFSET);
-    GmacWrite32(Adapter, RXDMA_KICK, Adapter->RxKick);
-
     // Pause watermarks (disable PAUSE generation on tiny 2 KB FIFOs).
     if (Adapter->RxFifoSize <= 2048u) {
-        pauseOff = Adapter->RxFifoSize;
-        pauseOn = Adapter->RxFifoSize;
+        Adapter->RxPauseOff = Adapter->RxFifoSize;
+        Adapter->RxPauseOn = Adapter->RxFifoSize;
     } else {
         ULONG maxFrame = (GMAC_RX_MAX_BUF_SIZE + 4u + 64u) & ~63u;
-        pauseOff = (Adapter->RxFifoSize > maxFrame * 2u) ? (Adapter->RxFifoSize - maxFrame * 2u) : 0u;
-        pauseOn = (pauseOff > maxFrame) ? (pauseOff - maxFrame) : 0u;
+        Adapter->RxPauseOff = (Adapter->RxFifoSize > maxFrame * 2u) ? (Adapter->RxFifoSize - maxFrame * 2u) : 0u;
+        Adapter->RxPauseOn = (Adapter->RxPauseOff > maxFrame) ? (Adapter->RxPauseOff - maxFrame) : 0u;
     }
-    val = (((pauseOff / 64u) << 0) & RXDMA_PTHRESH_OFF_MASK) |
-          (((pauseOn / 64u) << RXDMA_PTHRESH_ON_SHIFT) & RXDMA_PTHRESH_ON_MASK);
-    GmacWrite32(Adapter, RXDMA_PTHRESH, val);
 
-    // Minimal RX interrupt blanking for low latency on NT4 interactive/SMB traffic.
-    if ((GmacRead32(Adapter, GREG_BIFCFG) & GREG_BIFCFG_M66EN) != 0) {
-        GmacWrite32(Adapter, RXDMA_BLANK, (2u & RXDMA_BLANK_IPKTS_MASK) | ((4u << RXDMA_BLANK_ITIME_SHIFT) & RXDMA_BLANK_ITIME_MASK));
-    } else {
-        GmacWrite32(Adapter, RXDMA_BLANK, (2u & RXDMA_BLANK_IPKTS_MASK) | ((2u << RXDMA_BLANK_ITIME_SHIFT) & RXDMA_BLANK_ITIME_MASK));
-    }
+    // Program RX DMA ring (128 entries at RingPhys + 0x800, FBOFF=0).
+    GmacProgramRxDma(Adapter);
 
     // Program MAC timing, frame limits, station MAC address, and clear counters.
     GmacWrite32(Adapter, MAC_SNDPAUSE, 0x1BF0u);
@@ -1178,43 +1255,57 @@ BOOLEAN GmacInitHardware(PGMAC_ADAPTER Adapter) {
         GmacWrite32(Adapter, WOL_WAKECSR, 0);
     }
 
-    // Probe PHY & wait briefly for immediate link (QEMU or already-negotiated switch port).
-    Adapter->LinkSpeedMbps = 100u;
-    Adapter->FullDuplex = TRUE;
-    Adapter->PauseEnabled = FALSE;
-    Adapter->LinkUp = FALSE;
-    Adapter->LinkDownTicks = 0;
+    if (ReprobePhy) {
+        // Probe PHY & wait briefly for immediate link (QEMU or already-negotiated switch port).
+        Adapter->LinkSpeedMbps = 100u;
+        Adapter->FullDuplex = TRUE;
+        Adapter->PauseEnabled = FALSE;
+        Adapter->LinkUp = FALSE;
+        Adapter->LinkDownTicks = 0;
 
-    if (GmacProbePhy(Adapter)) {
-        for (i = 0; i < 10u; i++) {
-            ULONG sp;
-            BOOLEAN fd, pa;
-            if (GmacReadPhyLink(Adapter, &sp, &fd, &pa)) {
-                Adapter->LinkUp = TRUE;
-                Adapter->LinkSpeedMbps = sp;
-                Adapter->FullDuplex = fd;
-                Adapter->PauseEnabled = pa;
-                break;
+        if (GmacProbePhy(Adapter)) {
+            for (i = 0; i < 10u; i++) {
+                ULONG sp;
+                BOOLEAN fd, pa;
+                if (GmacReadPhyLink(Adapter, &sp, &fd, &pa)) {
+                    Adapter->LinkUp = TRUE;
+                    Adapter->LinkSpeedMbps = sp;
+                    Adapter->FullDuplex = fd;
+                    Adapter->PauseEnabled = pa;
+                    break;
+                }
+                GmacStallMs(10u);
             }
-            GmacStallMs(10u);
         }
     }
 
     // Enable MAC & DMA right away (link timer updates duplex/speed dynamically when link arrives).
     GmacApplyLinkModes(Adapter);
 
-    // Clear any stale latched status bits and prepare interrupt mask (enabled after ISR registration).
+    // Clear any stale latched status bits and prepare interrupt mask.
     (VOID)GmacRead32(Adapter, GREG_STAT);
     Adapter->PendingStatus = 0;
+    Adapter->NeedsReset = FALSE;
+    Adapter->TxResourceStalled = FALSE;
+    Adapter->WatchdogTxTail = 0;
+    Adapter->WatchdogTxStallTicks = 0;
     Adapter->IntMask = ~(GREG_STAT_TXALL | GREG_STAT_TXINTME | GREG_STAT_RXDONE |
                          GREG_STAT_RXNOBUF | GREG_STAT_RXTAGERR |
                          GREG_STAT_TXMAC | GREG_STAT_RXMAC | GREG_STAT_PCIERR);
+
+    if (wasStalled && Adapter->MiniportHandle != NULL) {
+        NdisMSendResourcesAvailable(Adapter->MiniportHandle);
+    }
 
     DbgPrint("[gmac] hardware ready: link=%u speed=%uMbps %s-duplex rxFifo=%u txFifo=%u\n",
         (ULONG)Adapter->LinkUp, Adapter->LinkSpeedMbps,
         Adapter->FullDuplex ? "full" : "half",
         Adapter->RxFifoSize, Adapter->TxFifoSize);
     return TRUE;
+}
+
+BOOLEAN GmacInitHardware(PGMAC_ADAPTER Adapter) {
+    return GmacResetChip(Adapter, TRUE);
 }
 
 VOID GmacStopHardware(PGMAC_ADAPTER Adapter) {
@@ -1272,10 +1363,22 @@ BOOLEAN GmacPollLink(PGMAC_ADAPTER Adapter) {
 
 VOID GmacReclaimTx(PGMAC_ADAPTER Adapter) {
     ULONG done = GmacRead32(Adapter, TXDMA_TXDONE) & GMAC_TX_RING_MASK;
+    ULONG reclaimed = 0;
 
     while (Adapter->TxTail != done) {
         Adapter->TxOk++;
         Adapter->TxTail = (Adapter->TxTail + 1u) & GMAC_TX_RING_MASK;
+        reclaimed++;
+    }
+    if (reclaimed > 0) {
+        Adapter->WatchdogTxStallTicks = 0;
+        if (Adapter->TxResourceStalled) {
+            ULONG avail = (Adapter->TxTail - Adapter->TxHead - 1u) & GMAC_TX_RING_MASK;
+            if (avail > 0) {
+                Adapter->TxResourceStalled = FALSE;
+                NdisMSendResourcesAvailable(Adapter->MiniportHandle);
+            }
+        }
     }
 }
 
@@ -1289,6 +1392,7 @@ NDIS_STATUS GmacTransmitPacket(PGMAC_ADAPTER Adapter, PNDIS_PACKET Packet) {
     GmacReclaimTx(Adapter);
     avail = (Adapter->TxTail - Adapter->TxHead - 1u) & GMAC_TX_RING_MASK;
     if (avail == 0) {
+        Adapter->TxResourceStalled = TRUE;
         return NDIS_STATUS_RESOURCES;
     }
 
@@ -1327,12 +1431,12 @@ NDIS_STATUS GmacTransmitPacket(PGMAC_ADAPTER Adapter, PNDIS_PACKET Packet) {
 
     descOff = GMAC_TX_DESC_OFFSET + entry * GMAC_DESC_SIZE;
     ctrlLo = TXD_LO_SOF | TXD_LO_EOF | (sendLen & TXD_LO_BUFSZ_MASK);
-    ctrlHi = ((entry & 7u) == 0) ? TXD_HI_INTME : 0u;
+    ctrlHi = ((entry & 15u) == 0) ? TXD_HI_INTME : 0u;
 
     GmacDmaWrite64(Adapter, Adapter->RingVirt, descOff + 8u, bufPhys, 0);
     __asm__ __volatile__("eieio" ::: "memory");
     GmacDmaWrite64(Adapter, Adapter->RingVirt, descOff + 0u, ctrlLo, ctrlHi);
-    __asm__ __volatile__("eieio" ::: "memory");
+    __asm__ __volatile__("sync" ::: "memory");
 
     Adapter->TxHead = (entry + 1u) & GMAC_TX_RING_MASK;
     GmacWrite32(Adapter, TXDMA_KICK, Adapter->TxHead);
@@ -1364,87 +1468,137 @@ static VOID GmacPostRxDescriptors(PGMAC_ADAPTER Adapter, ULONG Limit) {
     }
 
     if (kick >= 0) {
-        __asm__ __volatile__("eieio" ::: "memory");
+        __asm__ __volatile__("sync" ::: "memory");
         Adapter->RxKick = (ULONG)kick;
         GmacWrite32(Adapter, RXDMA_KICK, Adapter->RxKick);
     }
 }
 
 VOID GmacProcessRx(PGMAC_ADAPTER Adapter) {
-    ULONG entry = Adapter->RxNext;
-    ULONG done = GmacRead32(Adapter, RXDMA_DONE) & GMAC_RX_RING_MASK;
-    ULONG processed = 0;
+    // Keep each batch below GMAC_RX_RING_SIZE - 4 so Limit can never wrap onto
+    // clusterStart inside GmacPostRxDescriptors and strand the entire ring.
+    const ULONG maxBatch = GMAC_RX_RING_SIZE - 8u;
+    ULONG pass;
     BOOLEAN indicated = FALSE;
 
-    while (processed < GMAC_RX_RING_SIZE) {
-        ULONG descOff = GMAC_RX_DESC_OFFSET + entry * GMAC_DESC_SIZE;
-        ULONG stLo = 0, stHi = 0, len;
+    for (pass = 0; pass < 2u; pass++) {
+        ULONG entry = Adapter->RxNext;
+        ULONG done = GmacRead32(Adapter, RXDMA_DONE) & GMAC_RX_RING_MASK;
+        ULONG processed = 0;
 
-        GmacDmaRead64(Adapter, Adapter->RingVirt, descOff + 0u, &stLo, &stHi);
-        if ((stLo & RXD_LO_OWN) != 0) {
-            break;
-        }
+        while (processed < maxBatch) {
+            ULONG descOff = GMAC_RX_DESC_OFFSET + entry * GMAC_DESC_SIZE;
+            ULONG stLo = 0, stHi = 0, len;
 
-        if (entry == done) {
-            done = GmacRead32(Adapter, RXDMA_DONE) & GMAC_RX_RING_MASK;
-            if (entry == done) {
+            GmacDmaRead64(Adapter, Adapter->RingVirt, descOff + 0u, &stLo, &stHi);
+            if ((stLo & RXD_LO_OWN) != 0) {
                 break;
             }
-        }
 
-        processed++;
-        len = (stLo & RXD_LO_BUFSZ_MASK) >> RXD_LO_BUFSZ_SHIFT;
-        if ((stHi & RXD_HI_BAD_CRC) != 0 || len < GMAC_ETH_HEADER_SIZE || len > GMAC_RX_MAX_BUF_SIZE) {
-            Adapter->RxErrors++;
-            if ((stHi & RXD_HI_BAD_CRC) != 0) {
-                Adapter->RxCrcErrors++;
+            if (entry == done) {
+                done = GmacRead32(Adapter, RXDMA_DONE) & GMAC_RX_RING_MASK;
+                if (entry == done) {
+                    break;
+                }
             }
-        } else if (Adapter->PacketFilter != 0) {
-            PUCHAR srcPage = Adapter->RxPages[entry >> 1];
-            ULONG srcOff = (entry & 1u) * GMAC_BUF_STRIDE;
-            ULONG dataLen = len - GMAC_ETH_HEADER_SIZE;
 
-            GmacDmaReadBytes(Adapter, Adapter->RxStaging, srcPage, srcOff, len);
-            Adapter->RxOk++;
+            processed++;
+            len = (stLo & RXD_LO_BUFSZ_MASK) >> RXD_LO_BUFSZ_SHIFT;
+            if ((stHi & RXD_HI_BAD_CRC) != 0 || len < GMAC_ETH_HEADER_SIZE || len > GMAC_RX_MAX_BUF_SIZE) {
+                Adapter->RxErrors++;
+                if ((stHi & RXD_HI_BAD_CRC) != 0) {
+                    Adapter->RxCrcErrors++;
+                }
+            } else if (Adapter->PacketFilter != 0) {
+                PUCHAR srcPage = Adapter->RxPages[entry >> 1];
+                ULONG srcOff = (entry & 1u) * GMAC_BUF_STRIDE;
+                ULONG dataLen = len - GMAC_ETH_HEADER_SIZE;
 
-            NdisMEthIndicateReceive(
-                Adapter->MiniportHandle,
-                (NDIS_HANDLE)Adapter,
-                (PCHAR)Adapter->RxStaging,
-                GMAC_ETH_HEADER_SIZE,
-                Adapter->RxStaging + GMAC_ETH_HEADER_SIZE,
-                dataLen,
-                dataLen
-                );
-            indicated = TRUE;
+                GmacDmaReadBytes(Adapter, Adapter->RxStaging, srcPage, srcOff, len);
+                Adapter->RxOk++;
+
+                NdisMEthIndicateReceive(
+                    Adapter->MiniportHandle,
+                    (NDIS_HANDLE)Adapter,
+                    (PCHAR)Adapter->RxStaging,
+                    GMAC_ETH_HEADER_SIZE,
+                    Adapter->RxStaging + GMAC_ETH_HEADER_SIZE,
+                    dataLen,
+                    dataLen
+                    );
+                indicated = TRUE;
+            }
+
+            entry = (entry + 1u) & GMAC_RX_RING_MASK;
         }
 
-        entry = (entry + 1u) & GMAC_RX_RING_MASK;
+        if (processed > 0) {
+            GmacPostRxDescriptors(Adapter, entry);
+            Adapter->RxNext = entry;
+        }
+        if (processed < maxBatch) {
+            break;
+        }
     }
 
-    if (processed > 0) {
-        GmacPostRxDescriptors(Adapter, entry);
-        Adapter->RxNext = entry;
-    }
     if (indicated) {
         NdisMEthIndicateReceiveComplete(Adapter->MiniportHandle);
     }
 }
 
-VOID GmacHandleAbnormal(PGMAC_ADAPTER Adapter, ULONG Status) {
+static VOID GmacClearPciErrors(PGMAC_ADAPTER Adapter) {
+    PCI_SLOT_NUMBER slot;
+    USHORT pciStatus = 0;
+
+    slot.u.AsULONG = 0;
+    slot.u.bits.DeviceNumber = Adapter->PciDevice;
+    slot.u.bits.FunctionNumber = Adapter->PciFunction;
+    if (HalGetBusDataByOffset(
+            PCIConfiguration,
+            Adapter->PciBus,
+            slot.u.AsULONG,
+            &pciStatus,
+            FIELD_OFFSET(PCI_COMMON_CONFIG, Status),
+            sizeof(pciStatus)) == sizeof(pciStatus)) {
+        USHORT errs = (USHORT)(pciStatus & 0xF900u);
+        if (errs != 0) {
+            HalSetBusDataByOffset(
+                PCIConfiguration,
+                Adapter->PciBus,
+                slot.u.AsULONG,
+                &errs,
+                FIELD_OFFSET(PCI_COMMON_CONFIG, Status),
+                sizeof(errs));
+            DbgPrint("[gmac] cleared PCI status errors=%04x\n", errs);
+        }
+    }
+}
+
+BOOLEAN GmacHandleAbnormal(PGMAC_ADAPTER Adapter, ULONG Status) {
+    BOOLEAN needFullReset = FALSE;
+
     if ((Status & GREG_STAT_RXNOBUF) != 0) {
         Adapter->RxNoBuffer++;
     }
     if ((Status & GREG_STAT_TXMAC) != 0) {
         ULONG txStat = GmacRead32(Adapter, MAC_TXSTAT);
-        if ((txStat & MAC_TXSTAT_URUN) != 0) {
+        if ((txStat & (MAC_TXSTAT_URUN | MAC_TXSTAT_MPE)) != 0) {
             Adapter->TxErrors++;
+            DbgPrint("[gmac] TX MAC error status=%08x\n", txStat);
+            if ((GmacRead32(Adapter, MAC_TXCFG) & MAC_TXCFG_ENAB) == 0) {
+                needFullReset = TRUE;
+            }
         }
     }
     if ((Status & GREG_STAT_RXMAC) != 0) {
         ULONG rxStat = GmacRead32(Adapter, MAC_RXSTAT);
         if ((rxStat & MAC_RXSTAT_OFLW) != 0) {
             Adapter->RxErrors++;
+            DbgPrint("[gmac] RX MAC FIFO overflow (rxStat=%08x), resetting RX MAC\n", rxStat);
+            if (!GmacResetRxMac(Adapter)) {
+                DbgPrint("[gmac] RX MAC reset timed out, resetting chip\n");
+                needFullReset = TRUE;
+            }
         }
     }
     if ((Status & GREG_STAT_MAC) != 0) {
@@ -1452,11 +1606,69 @@ VOID GmacHandleAbnormal(PGMAC_ADAPTER Adapter, ULONG Status) {
     }
     if ((Status & GREG_STAT_PCIERR) != 0) {
         ULONG pciErr = GmacRead32(Adapter, GREG_PCIESTAT);
-        DbgPrint("[gmac] PCI error status=%08x\n", pciErr);
+        DbgPrint("[gmac] PCI error status=%08x, resetting chip\n", pciErr);
+        GmacClearPciErrors(Adapter);
+        needFullReset = TRUE;
     }
     if ((Status & GREG_STAT_RXTAGERR) != 0) {
-        DbgPrint("[gmac] RX tag error, reinitializing controller\n");
-        GmacStopHardware(Adapter);
-        GmacInitHardware(Adapter);
+        DbgPrint("[gmac] RX tag error, resetting chip\n");
+        needFullReset = TRUE;
     }
+
+    if (needFullReset) {
+        GmacStopHardware(Adapter);
+        if (!GmacResetChip(Adapter, FALSE)) {
+            Adapter->NeedsReset = TRUE;
+        }
+        return TRUE;
+    }
+    return FALSE;
+}
+
+BOOLEAN GmacCheckHardwareHealth(PGMAC_ADAPTER Adapter) {
+    if (Adapter->MmioBase == NULL) {
+        return FALSE;
+    }
+    if (Adapter->NeedsReset) {
+        return TRUE;
+    }
+    if (!Adapter->MacRunning) {
+        return FALSE;
+    }
+
+    GmacReclaimTx(Adapter);
+    if (Adapter->LinkUp) {
+        ULONG txCfg = GmacRead32(Adapter, TXDMA_CFG);
+        ULONG rxCfg = GmacRead32(Adapter, RXDMA_CFG);
+        ULONG macTx = GmacRead32(Adapter, MAC_TXCFG);
+        ULONG macRx = GmacRead32(Adapter, MAC_RXCFG);
+
+        if ((txCfg & TXDMA_CFG_ENABLE) == 0 ||
+            (rxCfg & RXDMA_CFG_ENABLE) == 0 ||
+            (macTx & MAC_TXCFG_ENAB) == 0 ||
+            (macRx & MAC_RXCFG_ENAB) == 0) {
+            DbgPrint("[gmac] engine disabled (txdma=%08x rxdma=%08x mactx=%08x macrx=%08x)\n",
+                txCfg, rxCfg, macTx, macRx);
+            return TRUE;
+        }
+
+        if (Adapter->TxHead != Adapter->TxTail) {
+            if (Adapter->TxTail == Adapter->WatchdogTxTail) {
+                if (++Adapter->WatchdogTxStallTicks >= 2u) {
+                    DbgPrint("[gmac] TX hang (head=%u tail=%u done=%u txdma=%08x mactx=%08x)\n",
+                        Adapter->TxHead, Adapter->TxTail,
+                        GmacRead32(Adapter, TXDMA_TXDONE) & GMAC_TX_RING_MASK,
+                        txCfg, macTx);
+                    return TRUE;
+                }
+            } else {
+                Adapter->WatchdogTxTail = Adapter->TxTail;
+                Adapter->WatchdogTxStallTicks = 0;
+            }
+        } else {
+            Adapter->WatchdogTxStallTicks = 0;
+        }
+    }
+
+    return FALSE;
 }

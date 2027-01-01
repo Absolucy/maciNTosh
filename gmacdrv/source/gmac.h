@@ -4,6 +4,12 @@
 #include <ndis.h>
 #include "gmac_regs.h"
 
+// Call the exported NDIS routine instead of an NT4/XP struct-offset macro.
+#undef NdisMSendResourcesAvailable
+NTSYSAPI VOID NTAPI NdisMSendResourcesAvailable(
+    IN NDIS_HANDLE MiniportAdapterHandle
+    );
+
 // NT kernel APIs used directly for halunin-safe PCI scanning and non-cached DMA pages.
 NTSYSAPI ULONG NTAPI HalGetBusDataByOffset(
     IN BUS_DATA_TYPE BusDataType,
@@ -61,12 +67,12 @@ NTSYSAPI VOID NTAPI KeStallExecutionProcessor(
 
 // Ring geometry:
 // One 4 KB page holds both 2 KB-aligned descriptor rings:
-//   TX ring (32 * 16 = 512 bytes) at +0x000
-//   RX ring (64 * 16 = 1024 bytes) at +0x800
+//   TX ring (128 * 16 = 2048 bytes) at +0x000
+//   RX ring (128 * 16 = 2048 bytes) at +0x800
 // Packet DMA buffers are 2048 bytes each (2 per 4 KB non-cached page, never crossing a page boundary).
-#define GMAC_TX_RING_SIZE               32u
+#define GMAC_TX_RING_SIZE               128u
 #define GMAC_TX_RING_MASK               (GMAC_TX_RING_SIZE - 1u)
-#define GMAC_RX_RING_SIZE               64u
+#define GMAC_RX_RING_SIZE               128u
 #define GMAC_RX_RING_MASK               (GMAC_RX_RING_SIZE - 1u)
 
 #define GMAC_TX_DESC_OFFSET             0x0000u
@@ -144,11 +150,17 @@ typedef struct _GMAC_ADAPTER {
     // Hardware state & cached config
     ULONG                   TxFifoSize;
     ULONG                   RxFifoSize;
+    ULONG                   RxPauseOff;
+    ULONG                   RxPauseOn;
     ULONG                   IntMask;
     ULONG                   PendingStatus;
     ULONG                   PacketFilter;
     ULONG                   LookaheadSize;
     BOOLEAN                 MacRunning;
+    BOOLEAN                 TxResourceStalled;
+    BOOLEAN                 NeedsReset;
+    ULONG                   WatchdogTxTail;
+    ULONG                   WatchdogTxStallTicks;
 
     // MAC addresses & multicast filter
     UCHAR                   PermanentAddress[6];
@@ -194,10 +206,12 @@ BOOLEAN GmacAllocateDma(PGMAC_ADAPTER Adapter);
 VOID GmacFreeDma(PGMAC_ADAPTER Adapter);
 VOID GmacReadInitialMacAddress(PGMAC_ADAPTER Adapter);
 BOOLEAN GmacInitHardware(PGMAC_ADAPTER Adapter);
+BOOLEAN GmacResetChip(PGMAC_ADAPTER Adapter, BOOLEAN ReprobePhy);
 VOID GmacStopHardware(PGMAC_ADAPTER Adapter);
 VOID GmacUpdateFilter(PGMAC_ADAPTER Adapter);
 BOOLEAN GmacPollLink(PGMAC_ADAPTER Adapter);
 VOID GmacReclaimTx(PGMAC_ADAPTER Adapter);
 VOID GmacProcessRx(PGMAC_ADAPTER Adapter);
 NDIS_STATUS GmacTransmitPacket(PGMAC_ADAPTER Adapter, PNDIS_PACKET Packet);
-VOID GmacHandleAbnormal(PGMAC_ADAPTER Adapter, ULONG Status);
+BOOLEAN GmacHandleAbnormal(PGMAC_ADAPTER Adapter, ULONG Status);
+BOOLEAN GmacCheckHardwareHealth(PGMAC_ADAPTER Adapter);

@@ -171,12 +171,14 @@ fn xp_syscall_stub_fusion_executes_and_matches_aot() {
 		x87_code: super::VM_X87_VA,
 		cmpxchg64_code: super::VM_CMPXCHG64_VA,
 		syscall_code: VM_SYSCALL_VA,
+		div64_code: super::VM_DIV64_VA,
 	};
 	let block_helpers = BlockHelpers {
 		materialize_flags: helpers.materialize_flags_code,
 		x87: helpers.x87_code,
 		cmpxchg64: helpers.cmpxchg64_code,
 		syscall: helpers.syscall_code,
+		div64: helpers.div64_code,
 	};
 
 	for (num, arg_words) in [(0x0116u16, 0u16), (0x00A5, 2), (0x000A, 8), (0x1010, 12)] {
@@ -1389,4 +1391,247 @@ fn fast_exports_native_heap_bridge_and_guards() {
 		FastDll::Kernel32.match_export(b"GetProcessHeap", false),
 		Some(FastExport::GetProcessHeap)
 	);
+	assert_eq!(
+		FastDll::Msvcrt.match_export(b"_ftol", false),
+		Some(FastExport::Ftol)
+	);
+}
+
+#[test]
+fn fast_export_ftol_truncates_toward_zero_and_bails_on_edge_cases() {
+	let mut h = ExportHarness::new();
+	let mut mem = TestMem::new();
+
+	// Normal values in (-2^32, 2^32) and zeros run inline and pop ST(0).
+	let cases: &[(f64, i64)] = &[
+		(0.0, 0),
+		(-0.0, 0),
+		(0.999_999_9, 0),
+		(-0.999_999_9, 0),
+		(1.0, 1),
+		(-1.0, -1),
+		(3.99, 3),
+		(-3.99, -3),
+		(2_147_483_647.9, 2_147_483_647),
+		(-2_147_483_647.9, -2_147_483_647),
+		(-2_147_483_648.0, -2_147_483_648),
+		(2_147_483_648.0, 2_147_483_648),
+		(4_294_967_295.9, 4_294_967_295),
+		(-4_294_967_295.9, -4_294_967_295),
+	];
+	for &(val, expected) in cases {
+		let mut pushed_bits = 0u128;
+		let (cpu, stop, _) = h.call_vm(&mut mem, FastExport::Ftol, &[], |cpu, _| {
+			use rustc_apfloat::{Float, FloatConvert, ieee::{Double, X87DoubleExtended}};
+			let mut loses = false;
+			let ext: X87DoubleExtended = Double::from_bits(u128::from(val.to_bits()))
+				.convert(&mut loses)
+				.value;
+			pushed_bits = ext.to_bits();
+			cpu.fpu.push_bits(pushed_bits);
+		});
+		assert!(
+			matches!(stop, VmStop::Exit(e) if e.reason == EXIT_UNSIMULATE),
+			"val={val} stop"
+		);
+		let got = (u64::from(cpu.regs[REG_EAX]) | (u64::from(cpu.regs[REG_EDX]) << 32)) as i64;
+		assert_eq!(got, expected, "val={val}");
+		assert!(cpu.fpu.is_empty(0), "val={val} must pop ST(0)");
+	}
+
+	// Out-of-range (>= 2^32), NaN, Inf, subnormal, empty stack, and unmasked CW
+	// must all bail cleanly to Tier 0 with ST(0) intact.
+	type SetupFn = fn(&mut CpuState);
+	let bail_cases: &[(&str, SetupFn)] = &[
+		("empty", |_| {}),
+		("unmasked_cw", |cpu| {
+			cpu.fpu.cw = 0x027E;
+			cpu.fpu.push_bits(0x3FFF_8000_0000_0000_0000);
+		}),
+		("pos_2p32", |cpu| {
+			cpu.fpu.push_bits(0x401F_8000_0000_0000_0000);
+		}),
+		("neg_2p32", |cpu| {
+			cpu.fpu.push_bits(0xC01F_8000_0000_0000_0000);
+		}),
+		("inf", |cpu| {
+			cpu.fpu.push_bits(0x7FFF_8000_0000_0000_0000);
+		}),
+		("nan", |cpu| {
+			cpu.fpu.push_bits(0x7FFF_C000_0000_0000_0000);
+		}),
+		("subnormal", |cpu| {
+			cpu.fpu.push_bits(1);
+		}),
+	];
+	for (label, setup) in bail_cases {
+		let (cpu, stop, _) = h.call_vm(&mut mem, FastExport::Ftol, &[], |cpu, _| setup(cpu));
+		assert!(
+			matches!(stop, VmStop::Exit(e) if e.reason == EXIT_INTERPRET),
+			"{label}"
+		);
+		if *label != "empty" {
+			assert!(!cpu.fpu.is_empty(0), "{label} must not pop ST(0) on bail");
+		}
+	}
+}
+
+#[test]
+fn xp_sp1_msvcrt_heap_exports_forward_to_native_heap_with_cdecl_pop() {
+	let mut h = ExportHarness::new();
+	let mut mem = TestMem::new();
+	mem.ram.resize(0x70000, 0);
+	let msvcrt_base = 0x0001_0000u32;
+	let crtheap = 0x0000_6000u32;
+	let heap_addrs = *h.heap.as_ref().unwrap();
+	init_fake_heap(&mut mem, crtheap);
+	mem.write_u32(msvcrt_base + 0x4D3AC, crtheap); // _crtheap
+	mem.write_u32(msvcrt_base + 0x4D3B0, 1); // __active_heap = __SYSTEM_HEAP
+	mem.write_u32(msvcrt_base + 0x4C804, 0); // _newmode = 0
+
+	// 1. malloc(48) and malloc(0) -> RtlAllocateHeap(_crtheap, 0, size_or_1), cdecl pop=4
+	for (req, expected_sz) in [(48u32, 48u32), (0, 1)] {
+		let (cpu, stop, vm) = h.call_vm(
+			&mut mem,
+			FastExport::MsvcrtMalloc(msvcrt_base),
+			&[req],
+			|_, vm| vm.heap_ret = 0x2000_0040,
+		);
+		assert!(matches!(stop, VmStop::Exit(e) if e.reason == EXIT_UNSIMULATE));
+		assert_eq!(vm.heap_calls.len(), 1);
+		let (desc, _, pop, _, args) = vm.heap_calls[0];
+		assert_eq!(desc, heap_addrs.rtl_allocate_heap);
+		assert_eq!(pop, 4);
+		assert_eq!(&args[..3], &[crtheap, 0, expected_sz]);
+		assert_eq!(cpu.regs[REG_EAX], 0x2000_0040);
+	}
+
+	// 2. free(ptr) -> RtlFreeHeap(_crtheap, 0, ptr), free(NULL) returns inline
+	let (_, stop, vm) = h.call_vm(
+		&mut mem,
+		FastExport::MsvcrtFree(msvcrt_base),
+		&[0x1234_5678],
+		|_, _| {},
+	);
+	assert!(matches!(stop, VmStop::Exit(e) if e.reason == EXIT_UNSIMULATE));
+	assert_eq!(vm.heap_calls.len(), 1);
+	assert_eq!(vm.heap_calls[0].0, heap_addrs.rtl_free_heap);
+	assert_eq!(vm.heap_calls[0].2, 4);
+	assert_eq!(&vm.heap_calls[0].4[..3], &[crtheap, 0, 0x1234_5678]);
+
+	let (_, stop, vm) = h.call_vm(
+		&mut mem,
+		FastExport::MsvcrtFree(msvcrt_base),
+		&[0],
+		|_, _| {},
+	);
+	assert!(matches!(stop, VmStop::Exit(e) if e.reason == EXIT_UNSIMULATE));
+	assert!(vm.heap_calls.is_empty());
+
+	// 3. calloc(5, 12) -> RtlAllocateHeap(_crtheap, HEAP_ZERO_MEMORY, 60)
+	let (_, stop, vm) = h.call_vm(
+		&mut mem,
+		FastExport::MsvcrtCalloc(msvcrt_base),
+		&[5, 12],
+		|_, _| {},
+	);
+	assert!(matches!(stop, VmStop::Exit(e) if e.reason == EXIT_UNSIMULATE));
+	assert_eq!(vm.heap_calls.len(), 1);
+	assert_eq!(vm.heap_calls[0].0, heap_addrs.rtl_allocate_heap);
+	assert_eq!(vm.heap_calls[0].2, 4);
+	assert_eq!(&vm.heap_calls[0].4[..3], &[crtheap, 8, 60]);
+
+	// 4. realloc(ptr, 96) -> RtlReAllocateHeap(_crtheap, 0, ptr, 96)
+	let (_, stop, vm) = h.call_vm(
+		&mut mem,
+		FastExport::MsvcrtRealloc(msvcrt_base),
+		&[0x1234_5678, 96],
+		|_, _| {},
+	);
+	assert!(matches!(stop, VmStop::Exit(e) if e.reason == EXIT_UNSIMULATE));
+	assert_eq!(vm.heap_calls.len(), 1);
+	assert_eq!(vm.heap_calls[0].0, heap_addrs.rtl_reallocate_heap);
+	assert_eq!(vm.heap_calls[0].2, 4);
+	assert_eq!(&vm.heap_calls[0].4[..4], &[crtheap, 0, 0x1234_5678, 96]);
+
+	// 5. Bail cases: SBH active (__active_heap == 3), _newmode != 0, huge size,
+	//    realloc(NULL, ...) and realloc(p, 0).
+	for (label, kind, args, active_heap, newmode) in [
+		("sbh_malloc", FastExport::MsvcrtMalloc(msvcrt_base), &[32u32][..], 3, 0),
+		("newmode_malloc", FastExport::MsvcrtMalloc(msvcrt_base), &[32][..], 1, 1),
+		("huge_malloc", FastExport::MsvcrtMalloc(msvcrt_base), &[0xFFFF_FFE1][..], 1, 0),
+		("sbh_free", FastExport::MsvcrtFree(msvcrt_base), &[0x1000][..], 3, 0),
+		("realloc_null", FastExport::MsvcrtRealloc(msvcrt_base), &[0, 32][..], 1, 0),
+		("realloc_zero", FastExport::MsvcrtRealloc(msvcrt_base), &[0x1000, 0][..], 1, 0),
+	] {
+		mem.write_u32(msvcrt_base + 0x4D3B0, active_heap);
+		mem.write_u32(msvcrt_base + 0x4C804, newmode);
+		let (_, stop, vm) = h.call_vm(&mut mem, kind, args, |_, _| {});
+		assert!(
+			matches!(stop, VmStop::Exit(e) if e.reason == EXIT_INTERPRET),
+			"{label}"
+		);
+		assert!(vm.heap_calls.is_empty(), "{label}");
+	}
+}
+
+#[test]
+fn file_info_syscalls_fast_path_when_8byte_aligned_and_bail_when_unaligned() {
+	let helpers = JitHelpers {
+		materialize_flags_code: super::VM_HELPER_MAT_FLAGS_VA,
+		x87_code: super::VM_X87_VA,
+		cmpxchg64_code: super::VM_CMPXCHG64_VA,
+		syscall_code: VM_SYSCALL_VA,
+		div64_code: super::VM_DIV64_VA,
+	};
+	for num in [0x0097u16, 0x00E0] {
+		let mut mem = TestMem::new();
+		let stub_eip = CODE_BASE;
+		let ret_eip = CODE_BASE + 0x100;
+		mem.load(stub_eip, &make_xp_syscall_stub(num, 20));
+		mem.load(ret_eip, &[0xC4, 0xC4, BOP_UNSIMULATE, 0, 0, 0, 0, 0]);
+		let CompileOutcome::Block(blk) = compile_for(&mem, stub_eip, helpers, &mut Live::<true>)
+		else {
+			panic!("expected fused stub for {num:#x}");
+		};
+		let mut code_buf = vec![0u32; 4096];
+		let mut cache = JitCache::new(code_buf.as_mut_ptr(), VM_CODE_VA, code_buf.len());
+		let entry = cache.install_block(blk, |_, _| {}).unwrap();
+		let CompileOutcome::Block(ret_blk) =
+			compile_for(&mem, ret_eip, helpers, &mut Live::<true>)
+		else {
+			panic!();
+		};
+		cache.install_block(ret_blk, |_, _| {}).unwrap();
+		let dispatch =
+			unsafe { core::slice::from_raw_parts(cache.dispatch_table_ptr(), DISPATCH_TABLE_LEN) };
+
+		for (buf_ptr, expect_fast) in [(0x2000u32, true), (0, true), (0x2004, false)] {
+			let sp = STACK_TOP - 0x40;
+			mem.write_u32(sp, ret_eip);
+			mem.write_u32(sp + 4, 0x44); // FileHandle
+			mem.write_u32(sp + 8, 0x3000); // IoStatusBlock
+			mem.write_u32(sp + 12, buf_ptr); // FileInformation
+			mem.write_u32(sp + 16, 8); // Length
+			mem.write_u32(sp + 20, 14); // FilePositionInformation
+			let mut cpu = CpuState::new(sp, TEB_ADDR);
+			cpu.eip = stub_eip;
+			cache.prepare_returns(&mut cpu);
+			let mut vm = PpcVm::default();
+			let VmStop::Exit(exit) =
+				vm.run(entry, &mut cpu, &mut mem, cache.code_slice(), dispatch)
+			else {
+				panic!("unexpected fault");
+			};
+			if expect_fast {
+				assert_eq!(exit.reason, EXIT_UNSIMULATE);
+				assert_eq!(vm.syscalls.len(), 1);
+				assert_eq!(vm.syscalls[0].0, u32::from(num));
+			} else {
+				assert_eq!(exit.reason, EXIT_INTERPRET);
+				assert_eq!(exit.next_eip, stub_eip);
+				assert!(vm.syscalls.is_empty());
+			}
+		}
+	}
 }

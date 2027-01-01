@@ -1169,6 +1169,7 @@ int __stdcall entry(void) {
 			x87: 0x1234_9000,
 			cmpxchg64: 0xFFFF_EC40,
 			syscall: 0x1234_A000,
+			div64: 0x1234_B000,
 		};
 		let block = registry.block(entry, helpers).expect("entry block");
 		assert_eq!(block.entry_eip, entry);
