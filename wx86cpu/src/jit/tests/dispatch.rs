@@ -246,7 +246,7 @@ fn shared_probes_expire_the_budget_before_a_warm_hit() {
 #[test]
 fn compact_links_share_the_budget_and_keep_the_second_slot_id() {
 	use crate::jit::{
-		BLOCK_BUDGET, EXIT_BUDGET, EXIT_CHAIN, compile::CHAIN_SLOT_INSNS, ppc::R_BUDGET,
+		BLOCK_BUDGET, EXIT_BUDGET, EXIT_CHAIN, compile::COMPACT_CHAIN_INSNS, ppc::R_BUDGET,
 	};
 	let mut mem = TestMem::new();
 	// cmp eax,1 / je self. The taken exit is slot 1.
@@ -254,7 +254,7 @@ fn compact_links_share_the_budget_and_keep_the_second_slot_id() {
 	assert_eq!(block.chain_slots.len(), 2);
 	assert_eq!(
 		block.chain_slots[1].insn_offset - block.chain_slots[0].insn_offset,
-		CHAIN_SLOT_INSNS
+		COMPACT_CHAIN_INSNS
 	);
 	let mut buf = vec![0; 128];
 	let mut cache = JitCache::new(buf.as_mut_ptr(), VM_CODE_VA, buf.len());
@@ -281,6 +281,127 @@ fn compact_links_share_the_budget_and_keep_the_second_slot_id() {
 		(exit.reason, exit.next_eip, exit.payload),
 		(EXIT_CHAIN, CODE_BASE + 5, 0)
 	);
+}
+
+#[test]
+fn compact_far_links_and_dual_stubs_work_across_split_chunks() {
+	use crate::jit::{
+		BLOCK_BUDGET, EXIT_BUDGET, EXIT_CHAIN,
+		cache::{CHUNK_WORDS, HOT_WORDS},
+		compile::CompiledBlockBuf,
+		ppc::R_BUDGET,
+	};
+	// Chunk 0 holds block A (jmp target_b) and a block needing BOTH RETN and CARRY.
+	// Chunk 2 (> 32 KiB away) holds block B (jmp target_a), forcing far compact links.
+	let mut buf = vec![0u32; CHUNK_WORDS * 3];
+	let mut cache = JitCache::new(buf.as_mut_ptr(), VM_CODE_VA, buf.len());
+	let mut mem = TestMem::new();
+
+	// Block needing both RETN and CARRY stubs on a brand-new cache: inc eax; ret
+	let inc_ret = offline_block(&mut mem, &[0x40, 0xc3]);
+	assert!(inc_ret.dispatch.is_some());
+	assert_eq!(inc_ret.carry_fixups.len(), 1);
+	let inc_ret_entry = cache.install_block(inc_ret, |_, _| {}).unwrap();
+	let ret_target_eip = CODE_BASE + 0x200;
+	let mut ret_target = offline_block(&mut mem, &[0xc4, 0xc4, 0xfe, 0, 0, 0, 0, 0]);
+	ret_target.entry_eip = ret_target_eip;
+	ret_target.end_eip = ret_target_eip + 8;
+	cache.install_block(ret_target, |_, _| {}).unwrap();
+	let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+	cache.prepare_returns(&mut cpu);
+	cpu.regs[REG_EAX] = 41;
+	cpu.eflags |= CF;
+	mem.write_u32(STACK_TOP, ret_target_eip);
+	let table =
+		unsafe { core::slice::from_raw_parts(cache.dispatch_table_ptr(), DISPATCH_TABLE_LEN) };
+	let mut vm = PpcVm::default();
+	let VmStop::Exit(exit) = vm.run(inc_ret_entry, &mut cpu, &mut mem, cache.code_slice(), table)
+	else {
+		panic!("unexpected fault")
+	};
+	assert_eq!(exit.reason, EXIT_UNSIMULATE);
+	assert_eq!(cpu.regs[REG_EAX], 42);
+	assert_ne!(cpu.get_eflags() & CF, 0);
+
+	// Now build a far compact ping-pong loop across chunks 0 and 2 (> 64 KiB apart).
+	let eip_a = CODE_BASE + 0x400;
+	let eip_b = CODE_BASE + 0x500;
+	let mut blk_a = offline_block(&mut mem, &[0xe9, 0xfb, 0x00, 0x00, 0x00]); // jmp +0x100
+	blk_a.entry_eip = eip_a;
+	blk_a.end_eip = eip_a + 5;
+	blk_a.chain_slots[0].target_eip = eip_b;
+	// Re-compile directly at eip_a / eip_b so cold target_eip matches.
+	mem.load(eip_a, &[0xe9, 0xfb, 0x00, 0x00, 0x00]);
+	mem.load(eip_b, &[0xe9, 0xfb, 0xfe, 0xff, 0xff]); // jmp -0x100 -> eip_a
+	let crate::jit::compile::CompileOutcome::Block(blk_a) = crate::jit::compile::compile_for(
+		&mem,
+		eip_a,
+		crate::jit::JitHelpers::default(),
+		&mut crate::jit::compile::Live::<true>,
+	) else {
+		panic!()
+	};
+	let crate::jit::compile::CompileOutcome::Block(blk_b) = crate::jit::compile::compile_for(
+		&mem,
+		eip_b,
+		crate::jit::JitHelpers::default(),
+		&mut crate::jit::compile::Live::<true>,
+	) else {
+		panic!()
+	};
+	let entry_a = cache.install_block(blk_a, |_, _| {}).unwrap();
+	// Fill remainder of chunks 0 and 1 so blk_b lands in chunk 2 (> 32 KiB away).
+	for i in 0..2u32 {
+		let filler = CompiledBlockBuf {
+			entry_eip: 0x9000 + i * 0x10,
+			end_eip: 0x9004 + i * 0x10,
+			cold_offset: HOT_WORDS - 64,
+			code: vec![0x6000_0000; HOT_WORDS - 64],
+			faults: Vec::new(),
+			chain_slots: Vec::new(),
+			dispatch: None,
+			ic_slot: None,
+			carry_fixups: Vec::new(),
+		};
+		assert!(cache.install_block(filler, |_, _| {}).is_some());
+	}
+	let entry_b = cache.install_block(blk_b, |_, _| {}).unwrap();
+	assert!(entry_b - entry_a > 0x8000, "must exercise far branch");
+
+	// Patch both compact far links and run until budget exhaustion.
+	let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+	let mut vm = PpcVm::default();
+	let VmStop::Exit(ex1) = vm.run(entry_a, &mut cpu, &mut mem, cache.code_slice(), &[]) else {
+		panic!()
+	};
+	assert_eq!((ex1.reason, ex1.next_eip), (EXIT_CHAIN, eip_b));
+	cache.patch_chain_slot(
+		cache.generation(),
+		ex1.payload as usize,
+		eip_b,
+		entry_b,
+		|_, _| {},
+	);
+	let VmStop::Exit(ex2) = vm.run(entry_b, &mut cpu, &mut mem, cache.code_slice(), &[]) else {
+		panic!()
+	};
+	assert_eq!((ex2.reason, ex2.next_eip), (EXIT_CHAIN, eip_a));
+	cache.patch_chain_slot(
+		cache.generation(),
+		ex2.payload as usize,
+		eip_a,
+		entry_a,
+		|_, _| {},
+	);
+
+	let mut vm = PpcVm::default();
+	let VmStop::Exit(ex3) = vm.run(entry_a, &mut cpu, &mut mem, cache.code_slice(), &[]) else {
+		panic!()
+	};
+	assert_eq!(ex3.reason, EXIT_BUDGET);
+	assert!(ex3.next_eip == eip_a || ex3.next_eip == eip_b);
+	assert_eq!(vm.gpr[R_BUDGET as usize], 0);
+	assert!(vm.insns_executed > u64::from(BLOCK_BUDGET));
 }
 
 #[test]

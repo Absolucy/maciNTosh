@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 ROW = struct.Struct("<4sIII")
-TIERS = ("AOT", "JIT", "NAT", "RETN", "INDR")
+TIERS = ("AOT", "JIT", "NAT", "RETN", "INDR", "CARY")
 EXITS = ("dispatch", "budget", "chain", "interpret", "BOP", "unsimulate", "native_exc")
 TIMES = {"PTIM": "image probes", "ATIM": "packed lookup", "JTIM": "compile", "ITIM": "install"}
 HERE = Path(__file__).resolve().parent
@@ -228,6 +228,9 @@ def report(path, symbols, args):
                 elif tag in ("RETN", "INDR"):
                     offset = f" PPC+0x{b:x}" if args.offsets else ""
                     hotspots[f"{tag} shared dispatch{offset}"] += n
+                elif tag == "CARY":
+                    offset = f" PPC+0x{b:x}" if args.offsets else ""
+                    hotspots[f"CARY shared carry{offset}"] += n
                 elif tag == "NAT":
                     hotspots[f"NAT {symbols.lookup(a)}"] += n
                 elif tag == "SLOT":
@@ -250,7 +253,8 @@ def report(path, symbols, args):
         print(f"Process CPU through last checkpoint  kernel {cpu[0]:,} ms  user {cpu[1]:,} ms")
     total = hotspots.total()
     if total:
-        print(f"{total:,} sampled PCs  " + "  ".join(f"{k} {stats[k]/total:.1%}" for k in TIERS))
+        shown = [k for k in TIERS if k != "CARY" or stats[k]]
+        print(f"{total:,} sampled PCs  " + "  ".join(f"{k} {stats[k]/total:.1%}" for k in shown))
     else:
         print("WARNING  No PC samples. Check the matching HAL and kernel, duration and selection.")
     monitor.show()

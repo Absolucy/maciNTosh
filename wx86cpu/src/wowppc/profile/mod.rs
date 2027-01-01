@@ -187,6 +187,19 @@ impl Recording {
 		self.high_water = self.high_water.max(end);
 	}
 
+	pub fn carry_stub_at(&mut self, off: usize, bytes: usize) {
+		let start = off / BUCKET;
+		let end = start + bytes / BUCKET;
+		self.hot.push(Block {
+			eip: 0,
+			start,
+			end,
+			base_off: 0,
+			tag: *b"CARY",
+		});
+		self.high_water = self.high_water.max(end);
+	}
+
 	// Always called with exclusive access, so no thread can execute in
 	// the cache while we drain it or reuse a PC for another guest block.
 	fn drain_cache(&mut self) {
@@ -318,19 +331,21 @@ mod tests {
 	#[test]
 	fn shared_probes_have_their_own_pc_buckets() {
 		let mut p = Recording {
-			cache: (0..6).map(|_| AtomicU32::new(0)).collect(),
+			cache: (0..8).map(|_| AtomicU32::new(0)).collect(),
 			..Recording::default()
 		};
 		p.stub_at(0, 16, true);
 		p.stub_at(16, 16, false);
-		p.installed_at(0x1234, 32, 16, 0, 0, true);
-		for i in [1, 3, 5] {
+		p.carry_stub_at(32, 16);
+		p.installed_at(0x1234, 48, 16, 0, 0, true);
+		for i in [1, 3, 5, 7] {
 			p.cache[i].store(2, Relaxed);
 		}
 		let rows = p.snapshot(1, None, None, false);
-		assert_eq!(rows[..3], [
+		assert_eq!(rows[..4], [
 			[u32::from_le_bytes(*b"RETN"), 0, 8, 2],
 			[u32::from_le_bytes(*b"INDR"), 0, 8, 2],
+			[u32::from_le_bytes(*b"CARY"), 0, 8, 2],
 			[u32::from_le_bytes(*b"AOT "), 0x1234, 8, 2],
 		]);
 	}

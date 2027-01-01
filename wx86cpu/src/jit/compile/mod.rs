@@ -35,13 +35,15 @@ use iced_x86::{
 	Code, Decoder, DecoderError, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKind,
 	Register,
 };
+pub(crate) use conditions::emit_ensure_carry_stub;
 pub(crate) use x87::supports_x87;
 
 const MAX_BLOCK_INSNS: usize = 64;
 
-/// v5 puts the unpatched slot ID in the first two words. Once linked,
-/// those words hold the budget test and direct branch. v4 and NT4 use
-/// three leading nops and put the ID at +6 instead.
+/// v9 keeps three hot words per direct exit and moves target loading and
+/// `blr` into a four-word cold stub. v5..v8 keep seven inline words; v4 and
+/// NT4 keep ten inline words starting with three nops.
+pub const COMPACT_CHAIN_INSNS: usize = 3;
 pub const CHAIN_SLOT_INSNS: usize = 7;
 pub const LEGACY_SLOT_INSNS: usize = 10;
 pub const IC_SLOT_INSNS: usize = 7;
@@ -79,6 +81,9 @@ pub struct CompiledBlockBuf {
 	pub chain_slots: Vec<ChainSlotDesc>,
 	pub dispatch: Option<DispatchFixup>,
 	pub ic_slot: Option<IcSlotDesc>,
+	/// Hot word offsets of `bl 0` placeholders calling `JitCache`'s shared
+	/// `ensure_carry` stub.
+	pub carry_fixups: Vec<usize>,
 }
 
 pub enum CompileOutcome {
@@ -300,9 +305,11 @@ pub(crate) fn compile_for<T: BlockTarget>(
 		chain_slots: Vec::new(),
 		dispatch: None,
 		pending_ic: None,
+		carry_fixups: Vec::new(),
 		lazy: LazyState::Unknown,
 		live_cr: 0,
 		aligned_gprs: 0,
+		cold_chains: Vec::new(),
 		cold_exits: Vec::new(),
 		cold_div64: Vec::new(),
 		x87_slow: Vec::new(),
@@ -464,9 +471,11 @@ fn try_xp_syscall_stub<T: BlockTarget>(
 		chain_slots: Vec::new(),
 		dispatch: None,
 		pending_ic: None,
+		carry_fixups: Vec::new(),
 		lazy: LazyState::Unknown,
 		live_cr: 0,
 		aligned_gprs: 0,
+		cold_chains: Vec::new(),
 		cold_exits: Vec::new(),
 		cold_div64: Vec::new(),
 		x87_slow: Vec::new(),
@@ -1186,11 +1195,13 @@ struct BlockCompiler<'a, T> {
 	chain_slots: Vec<ChainSlotDesc>,
 	dispatch: Option<DispatchFixup>,
 	pending_ic: Option<(usize, BranchFixup, BranchFixup)>,
+	carry_fixups: Vec<usize>,
 	lazy: LazyState,
 	live_cr: u8,
 	/// Bitmask of 32-bit x86 GPRs (`1 << REG_*`) proven 4-byte aligned on all
 	/// paths reaching the current instruction.
 	aligned_gprs: u8,
+	cold_chains: Vec<(BranchFixup, u32)>,
 	cold_exits: Vec<ColdExit>,
 	cold_div64: Vec<ColdDiv64>,
 	x87_slow: Vec<x87::X87Slow>,
@@ -1332,8 +1343,19 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		}
 	}
 
+	fn emit_cold_chains(&mut self) {
+		for (branch, target_eip) in core::mem::take(&mut self.cold_chains) {
+			self.em.patch_here(branch);
+			self.target.rebase(self.em.len());
+			self.em.li32_fixed(R_S0, target_eip);
+			self.em.li(R_S1, EXIT_CHAIN as i16);
+			self.em.blr();
+		}
+	}
+
 	fn finish(mut self, entry_eip: u32, end_eip: u32) -> CompileOutcome {
 		let cold_offset = self.em.len();
+		self.emit_cold_chains();
 		self.emit_cold_exits();
 		self.emit_cold_div64();
 		self.emit_x87_slow();
@@ -1366,6 +1388,7 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			chain_slots: self.chain_slots,
 			dispatch: self.dispatch,
 			ic_slot,
+			carry_fixups: self.carry_fixups,
 		})
 	}
 
@@ -1468,24 +1491,23 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			insn_offset,
 			target_eip,
 		});
-		// +0..+2: decrement the budget, then bgt/nop or ble/b by distance.
 		if T::WOWPPC {
+			// +0..+1: slot ID until linked, then budget countdown + bgt/ble.
+			// +2: jumps to the 4-word cold stub (or becomes `b far_target`).
 			self.em.li32_fixed(R_S2, 0);
-		} else {
-			self.em.nop();
-			self.em.nop();
+			let to_cold = self.em.b_placeholder();
+			self.cold_chains.push((to_cold, target_eip));
+			debug_assert_eq!(self.em.len() - insn_offset, COMPACT_CHAIN_INSNS);
+			return;
 		}
+		self.em.nop();
+		self.em.nop();
 		self.em.nop();
 		// +3..+4: target x86 EIP
 		self.target.rebase(self.em.len());
 		self.em.li32_fixed(R_S0, target_eip);
 		// +5: patched to `li r4, EXIT_BUDGET`
 		self.em.li(R_S1, EXIT_CHAIN as i16);
-		if T::WOWPPC {
-			self.em.blr();
-			debug_assert_eq!(self.em.len() - insn_offset, CHAIN_SLOT_INSNS);
-			return;
-		}
 		// +6..+7: patched with `slot_idx` when installed in JitCache
 		self.em.li32_fixed(R_S2, 0);
 		// +8..+9: return to trampoline

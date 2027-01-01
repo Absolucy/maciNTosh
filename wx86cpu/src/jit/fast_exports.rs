@@ -1179,6 +1179,7 @@ impl StubBuilder {
 			chain_slots: Vec::new(),
 			dispatch: Some(dispatch),
 			ic_slot: None,
+			carry_fixups: Vec::new(),
 		}
 	}
 
@@ -2152,6 +2153,7 @@ pub fn compile_fast_export(
 					chain_slots: Vec::new(),
 					dispatch: None,
 					ic_slot: None,
+					carry_fixups: Vec::new(),
 				};
 			};
 			let (desc, argc, has_flags, fast_case) = match kind {
@@ -2204,6 +2206,7 @@ pub fn compile_fast_export(
 					chain_slots: Vec::new(),
 					dispatch: None,
 					ic_slot: None,
+					carry_fixups: Vec::new(),
 				};
 			};
 			let op = match kind {

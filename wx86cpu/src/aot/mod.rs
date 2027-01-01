@@ -28,10 +28,10 @@ use pelite::{
 
 pub const AOT_MAGIC: u32 = u32::from_le_bytes(*b"W86A");
 pub const AOT_VERSION: u32 = 2;
-/// v8 uses r25's high half to recover a deferred FLD or FILD on a
-/// later fault. Earlier runtimes must reject it even though packing is
-/// unchanged. The runtime also accepts v4..=v7 blocks.
-pub const BLOCK_VERSION: u32 = 8;
+/// v9 uses 3-word compact direct exits (with 4-word cold stubs) and `bl 0`
+/// helper fixups for the shared carry stub. Earlier runtimes must reject it.
+/// The runtime accepts v4..=v9 blocks.
+pub const BLOCK_VERSION: u32 = 9;
 
 /// Set in `AotHeader.flags` when the `.aot.dll` uses RVA entries and applies
 /// `base_delta` to all `.reloc`-marked operands so it can run at any load base.

@@ -9,8 +9,8 @@ extern crate alloc;
 use crate::jit::{
 	FaultEntry,
 	compile::{
-		CHAIN_SLOT_INSNS, ChainSlotDesc, CompiledBlockBuf, DispatchFixup, IC_SLOT_INSNS,
-		IcSlotDesc, LEGACY_SLOT_INSNS,
+		CHAIN_SLOT_INSNS, COMPACT_CHAIN_INSNS, ChainSlotDesc, CompiledBlockBuf, DispatchFixup,
+		IC_SLOT_INSNS, IcSlotDesc, LEGACY_SLOT_INSNS,
 	},
 	ppc::R_S8,
 };
@@ -279,12 +279,30 @@ fn decode(
 	let mut chain_slots = Vec::with_capacity(nc);
 	for _ in 0..nc {
 		let insn_offset = half(&mut bytes)?;
-		let slot_len = if *code.get(insn_offset)? == 0x6000_0000 {
-			LEGACY_SLOT_INSNS
+		let word0 = *code.get(insn_offset)?;
+		let word2 = *code.get(insn_offset + 2)?;
+		if word0 == 0x6000_0000 {
+			if insn_offset + LEGACY_SLOT_INSNS > cold_offset {
+				return None;
+			}
+		} else if word2 == 0x6000_0000 {
+			if insn_offset + CHAIN_SLOT_INSNS > cold_offset {
+				return None;
+			}
+		} else if (word2 >> 26) == 18 && (word2 & 3) == 0 {
+			if insn_offset + COMPACT_CHAIN_INSNS > cold_offset {
+				return None;
+			}
+			let rel_bytes = (((word2 & 0x03FF_FFFC) as i32) << 6) >> 6;
+			let cold_target = (insn_offset as i32 + 2) + (rel_bytes >> 2);
+			let cold_target = usize::try_from(cold_target).ok()?;
+			if cold_target < cold_offset
+				|| cold_target + 4 > words
+				|| code[cold_target + 3] != 0x4E80_0020
+			{
+				return None;
+			}
 		} else {
-			CHAIN_SLOT_INSNS
-		};
-		if insn_offset + slot_len > cold_offset {
 			return None;
 		}
 		chain_slots.push(ChainSlotDesc {
@@ -292,8 +310,16 @@ fn decode(
 			target_eip: word(&mut bytes)?.wrapping_add(delta),
 		});
 	}
+	let mut carry_fixups = Vec::new();
 	for _ in 0..nh {
 		let at = half(&mut bytes)?;
+		if code.get(at) == Some(&0x4800_0001) {
+			if at >= cold_offset {
+				return None;
+			}
+			carry_fixups.push(at);
+			continue;
+		}
 		let [hi, lo] = code.get_mut(at..)?.first_chunk_mut::<2>()?;
 		let reg = u32::from(R_S8);
 		if *hi >> 16 != (15 << 10 | reg << 5) || *lo >> 16 != (24 << 10 | reg << 5 | reg) {
@@ -326,6 +352,7 @@ fn decode(
 		chain_slots,
 		dispatch,
 		ic_slot,
+		carry_fixups,
 	})
 }
 
@@ -518,6 +545,7 @@ mod tests {
 			block: CompiledBlockBuf {
 				dispatch: None,
 				ic_slot: None,
+				carry_fixups: Vec::new(),
 				entry_eip: ip,
 				end_eip: ip + 8,
 				cold_offset: em.code.len(),
@@ -620,5 +648,90 @@ mod tests {
 
 		assert!(lookup(&mut table, 2).is_none());
 		assert!(lookup(&mut table, 3).is_none());
+	}
+
+	#[test]
+	fn v9_compact_chains_and_carry_fixups_round_trip_and_validate() {
+		let mut em = PpcEmitter::new();
+		let ip = BASE;
+		let carry_at = em.bl_placeholder();
+		em.mtlr(31);
+		let slot_at = em.len();
+		em.li32_fixed(5, 0);
+		let to_cold = em.b_placeholder();
+		let cold_offset = em.len();
+		em.patch_here(to_cold);
+		let rebase_at = em.len();
+		em.li32_fixed(R_S0, ip + 0x100);
+		em.li(4, 2);
+		em.blr();
+		let valid = OfflineBlock {
+			block: CompiledBlockBuf {
+				entry_eip: ip,
+				end_eip: ip + 6,
+				code: em.code.clone(),
+				cold_offset,
+				faults: Vec::new(),
+				chain_slots: vec![ChainSlotDesc {
+					insn_offset: slot_at,
+					target_eip: ip + 0x100,
+				}],
+				dispatch: None,
+				ic_slot: None,
+				carry_fixups: vec![carry_at],
+			},
+			helpers: vec![carry_at as u16],
+			rebases: vec![rebase_at as u16],
+		};
+
+		// Bad compact chain targeting inside hot code must be rejected.
+		let mut bad_chain = OfflineBlock {
+			block: CompiledBlockBuf {
+				entry_eip: BASE + 64,
+				end_eip: BASE + 70,
+				code: em.code.clone(),
+				cold_offset,
+				faults: Vec::new(),
+				chain_slots: vec![ChainSlotDesc {
+					insn_offset: slot_at,
+					target_eip: BASE + 0x100,
+				}],
+				dispatch: None,
+				ic_slot: None,
+				carry_fixups: vec![carry_at],
+			},
+			helpers: vec![carry_at as u16],
+			rebases: vec![rebase_at as u16],
+		};
+		bad_chain.block.code[slot_at + 2] = PpcEmitter::encode_b(-8);
+
+		// Bad carry fixup pointing into cold region must be rejected.
+		let mut bad_carry = OfflineBlock {
+			block: CompiledBlockBuf {
+				entry_eip: BASE + 128,
+				end_eip: BASE + 134,
+				code: em.code,
+				cold_offset,
+				faults: Vec::new(),
+				chain_slots: Vec::new(),
+				dispatch: None,
+				ic_slot: None,
+				carry_fixups: Vec::new(),
+			},
+			helpers: vec![cold_offset as u16],
+			rebases: Vec::new(),
+		};
+		bad_carry.block.code[cold_offset] = 0x4800_0001;
+
+		let (bytes, count) = pack(&[valid, bad_chain, bad_carry], BASE);
+		assert_eq!(count, 3);
+		let mut table = unsafe { BlockTable::new(&bytes) }.unwrap();
+
+		let ok = lookup(&mut table, 0).expect("valid v9 block decodes");
+		assert_eq!(ok.carry_fixups, vec![carry_at]);
+		assert_eq!(ok.chain_slots[0].insn_offset, slot_at);
+		assert_eq!(ok.chain_slots[0].target_eip, MOVED + 0x100);
+		assert!(lookup(&mut table, 1).is_none());
+		assert!(lookup(&mut table, 2).is_none());
 	}
 }

@@ -599,8 +599,20 @@ impl PpcEmitter {
 
 	#[inline]
 	#[must_use]
+	pub const fn encode_bl(rel_bytes: i32) -> u32 {
+		Self::encode_b(rel_bytes) | 1
+	}
+
+	#[inline]
+	#[must_use]
 	pub const fn encode_bc(bo: u8, bi: u8, rel_bytes: i32) -> u32 {
 		(16 << 26) | ((bo as u32) << 21) | ((bi as u32) << 16) | ((rel_bytes as u32) & 0x0000_FFFC)
+	}
+
+	pub fn bl_placeholder(&mut self) -> usize {
+		let insn_idx = self.code.len();
+		self.emit(Self::encode_bl(0));
+		insn_idx
 	}
 
 	pub fn b_placeholder(&mut self) -> BranchFixup {
@@ -711,6 +723,22 @@ impl PpcEmitter {
 
 	pub fn blr(&mut self) {
 		self.emit((19 << 26) | (20 << 21) | (16 << 1));
+	}
+
+	pub fn bclr(&mut self, bo: u8, bi: u8) {
+		self.emit((19 << 26) | (u32::from(bo) << 21) | (u32::from(bi) << 16) | (16 << 1));
+	}
+
+	pub fn beqlr(&mut self) {
+		self.bclr(BO_TRUE, CR0_EQ);
+	}
+
+	pub fn bnelr(&mut self) {
+		self.bclr(BO_FALSE, CR0_EQ);
+	}
+
+	pub fn blelr(&mut self) {
+		self.bclr(BO_FALSE, CR0_GT);
 	}
 
 	pub fn mfcr(&mut self, rt: u8) {

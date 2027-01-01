@@ -42,6 +42,7 @@ const VM_CMPXCHG64_END: u32 = 0x7D00_0100;
 const VM_SYSCALL_VA: u32 = 0x7E00_0000;
 const VM_SYSCALL_END: u32 = 0x7E00_0100;
 const VM_DIV64_VA: u32 = 0x7E80_0000;
+const VM_CARRY_STUB_VA: u32 = 0x7EC0_0000;
 const VM_LEAF_VA: u32 = 0x7F00_0000;
 const VM_FAST_HEAP_VA: u32 = 0x7F80_0000;
 
@@ -137,6 +138,7 @@ struct PpcVm {
 	tick_low: u32,
 	tick_mult: u32,
 	leaf_code: Vec<u32>,
+	carry_code: Vec<u32>,
 }
 
 enum VmStop {
@@ -528,6 +530,11 @@ impl PpcVm {
 				&& self.pc < VM_LEAF_VA + (self.leaf_code.len() * 4) as u32
 			{
 				self.leaf_code[((self.pc - VM_LEAF_VA) / 4) as usize]
+			} else if !self.carry_code.is_empty()
+				&& self.pc >= VM_CARRY_STUB_VA
+				&& self.pc < VM_CARRY_STUB_VA + (self.carry_code.len() * 4) as u32
+			{
+				self.carry_code[((self.pc - VM_CARRY_STUB_VA) / 4) as usize]
 			} else {
 				let word_idx = ((self.pc - VM_CODE_VA) / 4) as usize;
 				code[word_idx]
@@ -590,13 +597,23 @@ impl PpcVm {
 					}
 				}
 				18 => {
-					// b / bl
+					// b / bl (`bl 0` in uninstalled test blocks routes to the
+					// emitted shared carry stub).
 					let mut li = (insn & 0x03FF_FFFC) as i32;
 					if (li & 0x0200_0000) != 0 {
 						li |= !0x03FF_FFFFu32 as i32;
 					}
 					if (insn & 1) != 0 {
 						self.lr = cur_pc.wrapping_add(4);
+						if li == 0 {
+							if self.carry_code.is_empty() {
+								let mut em = crate::jit::ppc::PpcEmitter::new();
+								crate::jit::compile::emit_ensure_carry_stub(&mut em);
+								self.carry_code = em.code;
+							}
+							self.pc = VM_CARRY_STUB_VA;
+							continue;
+						}
 					}
 					self.pc = cur_pc.wrapping_add(li as u32);
 				}
@@ -605,7 +622,12 @@ impl PpcVm {
 					let lk = (insn & 1) != 0;
 					match xo {
 						16 => {
-							// blr
+							// blr / bclr
+							let bo = (insn >> 21) & 31;
+							let bi = (insn >> 16) & 31;
+							if bo & 16 == 0 && ((self.cr >> (31 - bi)) & 1) != ((bo >> 3) & 1) {
+								continue;
+							}
 							let target = self.lr;
 							if lk {
 								self.lr = cur_pc.wrapping_add(4);
@@ -1514,6 +1536,7 @@ fn jit_cache_install_pads_to_8_bytes_and_flush_clears_old_code() {
 	let block = crate::jit::compile::CompiledBlockBuf {
 		dispatch: None,
 		ic_slot: None,
+		carry_fixups: Vec::new(),
 		entry_eip: 0x1000,
 		end_eip: 0x1005,
 		cold_offset: 3,
@@ -1648,6 +1671,9 @@ fn offline_block(mem: &mut TestMem, code: &[u8]) -> CompiledBlockBuf {
 		panic!("expected a precompiled block");
 	};
 	for pos in target.0 {
+		if block.code[pos] == 0x4800_0001 {
+			continue;
+		}
 		let addr = match block.code[pos + 1] as u16 {
 			0 => VM_HELPER_MAT_FLAGS_VA,
 			1 => VM_X87_VA,
@@ -2599,6 +2625,7 @@ fn jit_cache_splits_hot_and_cold_pages_with_relocation_and_fault_rollback() {
 		chain_slots: Vec::new(),
 		dispatch: None,
 		ic_slot: None,
+		carry_fixups: Vec::new(),
 	};
 	assert!(cache.install_block(filler, |_, _| {}).is_some());
 	let CompileOutcome::Block(mut b3) = compile_block(&mem, block1_eip, helpers) else {

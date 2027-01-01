@@ -392,3 +392,125 @@ fn carry_sync_fast_paths_skip_helper_and_keep_fault_rollback() {
 		}
 	}
 }
+
+#[test]
+fn shared_carry_stub_handles_all_25_lazy_tags_without_rust_helper() {
+	// Exercise every remaining narrow arithmetic and shift lazy tag via the
+	// WOWPPC offline emitter's shared `bl ensure_carry` stub, verifying exact
+	// CF and full rollback on a faulting memory INC.
+	let prefixes: &[&[u8]] = &[
+		&[0x00, 0xC8],       // LAZY_ADD8 (add al, cl)
+		&[0x10, 0xC8],       // LAZY_ADD8 with carry_in (adc al, cl)
+		&[0x66, 0x01, 0xC8], // LAZY_ADD16 (add ax, cx)
+		&[0x66, 0x11, 0xC8], // LAZY_ADD16 with carry_in (adc ax, cx)
+		&[0x28, 0xC8],       // LAZY_SUB8 (sub al, cl)
+		&[0x18, 0xC8],       // LAZY_SUB8 with borrow_in (sbb al, cl)
+		&[0x66, 0x29, 0xC8], // LAZY_SUB16 (sub ax, cx)
+		&[0x66, 0x19, 0xC8], // LAZY_SUB16 with borrow_in (sbb ax, cx)
+		&[0xFE, 0xC0],       // LAZY_INC8
+		&[0x66, 0x40],       // LAZY_INC16
+		&[0xFE, 0xC8],       // LAZY_DEC8
+		&[0x66, 0x48],       // LAZY_DEC16
+		&[0x84, 0xC0],       // LAZY_LOGIC8
+		&[0x66, 0x85, 0xC0], // LAZY_LOGIC16
+		&[0xD2, 0xE0],       // LAZY_SHL8 (shl al, cl)
+		&[0x66, 0xD3, 0xE0], // LAZY_SHL16 (shl ax, cl)
+		&[0xD2, 0xE8],       // LAZY_SHR8 (shr al, cl)
+		&[0x66, 0xD3, 0xE8], // LAZY_SHR16 (shr ax, cl)
+		&[0xD3, 0xE8],       // LAZY_SHR32 (shr eax, cl)
+		&[0xD2, 0xF8],       // LAZY_SAR8 (sar al, cl)
+		&[0x66, 0xD3, 0xF8], // LAZY_SAR16 (sar ax, cl)
+		&[0xD3, 0xF8],       // LAZY_SAR32 (sar eax, cl)
+	];
+	let tails: &[(&[u8], bool)] = &[
+		(&[0xFF, 0x03], true),  // inc dword ptr [ebx] (preserves CF, faults if RO)
+		(&[0x19, 0xD2], false), // sbb edx, edx (consumes CF directly)
+	];
+	for &prefix in prefixes {
+		let first_code = [prefix, &[0xEB, 0]].concat();
+		for &(tail, can_fault) in tails {
+			let mut mem_a = TestMem::new();
+			let mut start = super::offline_block(&mut mem_a, &first_code);
+			let end = super::offline_block(&mut mem_a, tail);
+			assert!(!end.carry_fixups.is_empty());
+			start.code.truncate(start.chain_slots[0].insn_offset);
+			let tail_base = start.code.len() as u32 * 4;
+			start.code.extend_from_slice(&end.code);
+			let mut faults = start.faults;
+			for f in end.faults {
+				faults.push(crate::jit::FaultEntry {
+					ppc_pc: tail_base + f.ppc_pc,
+					x86_eip: f.x86_eip,
+				});
+			}
+			for (a, b, cf) in [
+				(0x00, 0x00, 0u32),
+				(0x00, 0x01, 1),
+				(0x7F, 0x01, 0),
+				(0x80, 0x08, 1),
+				(0x80, 0x09, 0),
+				(0xFF, 0x00, 1),
+				(0xFF, 0xFF, 1),
+				(0x7FFF, 0x10, 0),
+				(0x8000, 0x11, 1),
+				(0xFFFF, 0x01, 0),
+				(0x8000_0001, 0x1F, 1),
+				(0x7FFF_FFFF, 0x20, 1),
+			] {
+				for &fault in if can_fault { &[false, true][..] } else { &[false] } {
+					let addr = 0x3000;
+					let mut mem = TestMem::new();
+					mem.load(CODE_BASE - prefix.len() as u32, prefix);
+					mem.load(CODE_BASE, tail);
+					mem.load(CODE_BASE + tail.len() as u32, &[0xCC]);
+					mem.write_u32(addr, 0x1234_5678);
+					let init = || {
+						let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+						cpu.eip = CODE_BASE - prefix.len() as u32;
+						cpu.regs = [a, b, 0x42, addr, STACK_TOP, 0, 0, 0];
+						cpu.eflags = (cpu.eflags & !1) | cf;
+						cpu
+					};
+					let mut reference = init();
+					let mut ref_mem = TestMem {
+						ram: mem.ram.clone(),
+					};
+					let stop_at = if fault {
+						CODE_BASE
+					} else {
+						CODE_BASE + tail.len() as u32
+					};
+					while reference.eip < stop_at {
+						reference.step(&mut ref_mem, &mut MockHost::default());
+					}
+
+					let mut cpu = init();
+					let mut vm = PpcVm {
+						read_only: fault.then_some(addr),
+						..PpcVm::default()
+					};
+					match vm.run(VM_CODE_VA, &mut cpu, &mut mem, &start.code, &[]) {
+						VmStop::Exit(_) => assert!(!fault),
+						VmStop::Fault { iar } => {
+							assert!(fault);
+							let ctx = ContextPpc {
+								gpr: vm.gpr,
+								iar: iar - VM_CODE_VA,
+								..unsafe { core::mem::zeroed() }
+							};
+							assert!(rollback_from_ppc_context(&mut cpu, &ctx, &faults));
+						}
+					}
+					assert_eq!(vm.mat_flags_calls, 0, "{prefix:x?} -> {tail:x?}");
+					assert_eq!(cpu.eip, reference.eip, "{prefix:x?} -> {tail:x?}");
+					assert_eq!(cpu.regs, reference.regs, "{prefix:x?} -> {tail:x?}");
+					assert_eq!(
+						cpu.get_eflags(),
+						reference.get_eflags(),
+						"{prefix:x?} -> {tail:x?} ({a:#x}, {b:#x}, cf={cf}, fault={fault})"
+					);
+				}
+			}
+		}
+	}
+}

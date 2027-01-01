@@ -220,6 +220,9 @@ mod tests {
 					| u32::from((*insn as u16).wrapping_add((DELTA >> 16) as u16));
 			}
 			for &word in &compiled.helpers {
+				if block.code[usize::from(word)] == 0x4800_0001 {
+					continue;
+				}
 				block.code[usize::from(word)] |= HELPER >> 16;
 				block.code[usize::from(word) + 1] |= HELPER & 0xFFFF;
 			}
