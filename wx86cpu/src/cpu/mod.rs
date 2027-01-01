@@ -194,8 +194,10 @@ pub struct CpuState {
 	// escape into a sidecar or change the shared prefix.
 	pub(crate) fast_sc_ctx: *const c_void,
 	pub(crate) return_generation: u32,
-	pub(crate) returns: [[u32; 2]; crate::jit::RETURN_SLOTS],
+	pub(crate) returns: [crate::jit::ReturnSet; crate::jit::RETURN_SETS],
 	pub(crate) indirects: [[u32; 2]; crate::jit::INDIRECT_SLOTS],
+	#[cfg(feature = "hw-profile")]
+	pub(crate) edge_ctr: i32,
 }
 
 impl CpuState {
@@ -232,6 +234,8 @@ impl CpuState {
 			return_generation: 0,
 			returns: crate::jit::EMPTY_RETURNS,
 			indirects: crate::jit::EMPTY_INDIRECTS,
+			#[cfg(feature = "hw-profile")]
+			edge_ctr: crate::jit::EDGE_SAMPLE_PERIOD as i32,
 		}
 	}
 

@@ -11,7 +11,8 @@ pub(crate) mod nt;
 pub(super) mod pmu;
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU32, Ordering};
+use Ordering::{Acquire, Relaxed, Release};
 
 const BUCKET: usize = 8; // install_block pads to pairs of PowerPC words.
 type Record = [u32; 4];
@@ -39,8 +40,88 @@ macro_rules! counters {
 
 counters!(
 	FULL, LINK, FLSH, INVA, RYLD, WYLD, FAUL, RETR, FORC, FALL, LOST, PROB, SIDE, MISS, CHNK, COMP,
-	SKIP, RACE, FAIL, LLVM, PTIM, ATIM, JTIM, ITIM, AINS, JINS, ABYT, JBYT, RIDX, REST
+	SKIP, RACE, FAIL, LLVM, PTIM, ATIM, JTIM, ITIM, AINS, JINS, ABYT, JBYT, RIDX, REST, ERL1, ER2H,
+	ERGL, EIL1, EIGL, EICM, ELOS
 );
+
+// Lock-free sampled indirect/return edge table, drained under the writer lock
+// in `Recording::drain_cache` before any code-cache reset can reuse PPC PCs.
+// `src_ppc` uses a 3-state publish protocol (0 = empty, 1 = claiming, aligned
+// PPC VA >= 4 = published) so 32-bit PowerPC needs no 64-bit atomics.
+const EDGE_TABLE_LEN: usize = 2048;
+
+struct EdgeSlot {
+	src_ppc: AtomicU32,
+	dst_eip: AtomicU32,
+	is_indr: AtomicU32,
+	hits: AtomicU32,
+}
+
+impl EdgeSlot {
+	const fn new() -> Self {
+		Self {
+			src_ppc: AtomicU32::new(0),
+			dst_eip: AtomicU32::new(0),
+			is_indr: AtomicU32::new(0),
+			hits: AtomicU32::new(0),
+		}
+	}
+}
+
+static EDGES: [EdgeSlot; EDGE_TABLE_LEN] = [const { EdgeSlot::new() }; EDGE_TABLE_LEN];
+
+/// Sampled edge recorder called from `RETN` / `INDR` stubs via `bctrl` once
+/// every `EDGE_SAMPLE_PERIOD` transfers. Returns `target_ppc` unchanged so
+/// the stub can jump straight to the target without spilling a register.
+pub(crate) extern "C" fn record_edge(
+	src_ppc: u32,
+	dst_eip: u32,
+	kind: u32,
+	target_ppc: u32,
+) -> u32 {
+	match kind {
+		crate::jit::EDGE_RETN_WAY0 => ERL1.inc(),
+		crate::jit::EDGE_RETN_WAY1 => ER2H.inc(),
+		crate::jit::EDGE_RETN_GLOBAL => ERGL.inc(),
+		crate::jit::EDGE_INDR_L1 => EIL1.inc(),
+		crate::jit::EDGE_INDR_GLOBAL => EIGL.inc(),
+		_ => {}
+	}
+	if src_ppc < 4 || (src_ppc & 3) != 0 {
+		return target_ppc;
+	}
+	let is_indr = u32::from(kind >= crate::jit::EDGE_INDR_L1);
+	let hash = src_ppc
+		.wrapping_mul(0x9e37_79b9)
+		.wrapping_add(dst_eip.wrapping_mul(0x85eb_ca6b))
+		^ is_indr;
+	let start = (hash >> 21) as usize;
+	for i in 0..8 {
+		let slot = &EDGES[(start + i) & (EDGE_TABLE_LEN - 1)];
+		let cur = slot.src_ppc.load(Acquire);
+		if cur == src_ppc {
+			if slot.dst_eip.load(Relaxed) == dst_eip && slot.is_indr.load(Relaxed) == is_indr {
+				slot.hits.fetch_add(1, Relaxed);
+				return target_ppc;
+			}
+			continue;
+		}
+		if cur == 0
+			&& slot
+				.src_ppc
+				.compare_exchange(0, 1, Acquire, Relaxed)
+				.is_ok()
+		{
+			slot.dst_eip.store(dst_eip, Relaxed);
+			slot.is_indr.store(is_indr, Relaxed);
+			slot.hits.store(1, Relaxed);
+			slot.src_ppc.store(src_ppc, Release);
+			return target_ppc;
+		}
+	}
+	ELOS.inc();
+	target_ppc
+}
 
 pub(crate) static EXITS: [Counter; 7] = [const { Counter(AtomicU32::new(0)) }; 7];
 static SERVICES: [Counter; 1024] = [const { Counter(AtomicU32::new(0)) }; 1024];
@@ -110,6 +191,7 @@ struct Block {
 pub(crate) struct Recording {
 	// Storage stays at a fixed address for the lifetime of the NT profile
 	// objects. NT updates these through a locked kernel alias.
+	pub(crate) code_base_va: u32,
 	cache: Vec<AtomicU32>,
 	native: Vec<AtomicU32>,
 	hot: Vec<Block>,
@@ -222,6 +304,44 @@ impl Recording {
 				block.base_off + ((i - block.start) * BUCKET) as u32,
 				slot.swap(0, Relaxed),
 			);
+		}
+		if self.code_base_va != 0 {
+			for slot in &EDGES {
+				let src_ppc = slot.src_ppc.load(Relaxed);
+				if src_ppc <= 1 {
+					continue;
+				}
+				let dst_eip = slot.dst_eip.load(Relaxed);
+				let is_indr = slot.is_indr.load(Relaxed);
+				let hits = slot.hits.swap(0, Relaxed);
+				slot.dst_eip.store(0, Relaxed);
+				slot.is_indr.store(0, Relaxed);
+				slot.src_ppc.store(0, Relaxed);
+				if hits == 0 {
+					continue;
+				}
+				let call_pc = src_ppc.wrapping_sub(4);
+				if call_pc < self.code_base_va {
+					continue;
+				}
+				let bucket = (call_pc - self.code_base_va) as usize / BUCKET;
+				let resolved = find(&self.hot, bucket)
+					.map(|b| (b.eip, false))
+					.or_else(|| find(&self.cold, bucket).map(|b| (b.eip, true)));
+				if let Some((src_eip, is_cold)) = resolved
+					&& src_eip != 0
+				{
+					let tag = if is_indr == 0 {
+						*b"EDGR"
+					} else if is_cold {
+						EICM.add(hits);
+						*b"EDGC"
+					} else {
+						*b"EDGI"
+					};
+					self.batch.push(&tag, src_eip, dst_eip, hits);
+				}
+			}
 		}
 	}
 

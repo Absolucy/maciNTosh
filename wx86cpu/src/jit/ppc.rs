@@ -696,6 +696,10 @@ impl PpcEmitter {
 		self.emit(Self::x_form(31, rt, 9, 0, 339, false));
 	}
 
+	pub fn mflr(&mut self, rt: u8) {
+		self.emit(Self::x_form(31, rt, 8, 0, 339, false));
+	}
+
 	pub fn mtlr(&mut self, rs: u8) {
 		// mtspr LR (SPR 8 -> split field = 8 << 5)
 		self.emit(Self::x_form(31, rs, 8, 0, 467, false));

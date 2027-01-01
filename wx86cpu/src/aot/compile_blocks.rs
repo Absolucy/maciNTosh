@@ -318,31 +318,41 @@ mod tests {
 
 	#[test]
 	fn shared_dispatch_fixups_survive_packing_and_rebasing() {
-		for (bytes, is_return) in [
-			(&[0xc3][..], true),
-			(&[0xff, 0xe0][..], false),
-			(&[0xff, 0x10][..], false),
-		] {
+		let helpers = BlockHelpers {
+			materialize_flags: 0,
+			x87: 0,
+			cmpxchg64: 0,
+			syscall: 0x6010_A000,
+			div64: 0,
+		};
+		// RET and fast XP syscall stubs use a direct shared RETN dispatch fixup.
+		let syscall_stub = [
+			0xb8, 0xb7, 0x00, 0x00, 0x00, // mov eax, 0xb7 (NtQueryPerformanceCounter)
+			0xba, 0x00, 0x03, 0xfe, 0x7f, // mov edx, 0x7FFE0300
+			0xff, 0xd2, // call edx
+			0xc2, 0x08, 0x00, // ret 8
+		];
+		for bytes in [&[0xc3][..], &[0xc2, 8, 0][..], &syscall_stub[..]] {
 			let block = compile_one(&image(bytes), ENTRY).unwrap();
 			let expected = block.block.dispatch.unwrap();
-			assert_eq!(expected.is_return, is_return);
+			assert!(expected.is_return);
+			assert!(block.block.ic_slot.is_none());
 			let (bytes, _) = pack(&[block], BASE);
 			let mut table = unsafe { BlockTable::new(&bytes) }.unwrap();
 			let moved = BASE + 0x10000;
 			let packed = table
-				.lookup(ENTRY - BASE, moved, 0x10000, moved - BASE, BlockHelpers {
-					materialize_flags: 0,
-					x87: 0,
-					cmpxchg64: 0,
-					syscall: 0,
-					div64: 0,
-				})
+				.lookup(ENTRY - BASE, moved, 0x10000, moved - BASE, helpers)
 				.unwrap();
 			assert_eq!(packed.dispatch, Some(expected));
 			assert_eq!(packed.code[expected.word], 0x6000_0000);
 		}
-		// CALL/JMP [abs32] encode an inline monomorphic IC slot (header kind 3).
+
+		// All indirect CALL/JMP exits encode an inline monomorphic IC slot
+		// (header kind 3).
 		for bytes in [
+			&[0xff, 0xe0][..],
+			&[0xff, 0x10][..],
+			&[0xff, 0x24, 0x95, 0x88, 0x30, 0, 0x15][..],
 			&[0xff, 0x15, 0x88, 0x30, 0, 0x15][..],
 			&[0xff, 0x25, 0x88, 0x30, 0, 0x15][..],
 		] {
@@ -353,13 +363,7 @@ mod tests {
 			let mut table = unsafe { BlockTable::new(&bytes) }.unwrap();
 			let moved = BASE + 0x10000;
 			let packed = table
-				.lookup(ENTRY - BASE, moved, 0x10000, moved - BASE, BlockHelpers {
-					materialize_flags: 0,
-					x87: 0,
-					cmpxchg64: 0,
-					syscall: 0,
-					div64: 0,
-				})
+				.lookup(ENTRY - BASE, moved, 0x10000, moved - BASE, helpers)
 				.unwrap();
 			assert_eq!(packed.ic_slot, Some(expected));
 			assert!(packed.dispatch.is_none());

@@ -48,7 +48,7 @@ pub const CHAIN_SLOT_INSNS: usize = 7;
 pub const LEGACY_SLOT_INSNS: usize = 10;
 pub const IC_SLOT_INSNS: usize = 7;
 /// Tagged in `EXIT_CHAIN` payload bit 31 to distinguish inline monomorphic
-/// cache slots (`CALL`/`JMP [abs32]`) from regular direct chain slots.
+/// cache slots (indirect `CALL`/`JMP`) from regular direct chain slots.
 pub const IC_SLOT_FLAG: u32 = 0x8000_0000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1209,14 +1209,6 @@ struct BlockCompiler<'a, T> {
 	unaligned: Vec<memory::Unaligned>,
 }
 
-fn is_abs32_mem(instr: &Instruction) -> bool {
-	instr.op0_kind() == OpKind::Memory
-		&& instr.memory_base() == Register::None
-		&& instr.memory_index() == Register::None
-		&& instr.memory_segment() != Register::FS
-		&& instr.memory_displ_size() != 2
-}
-
 fn imm32_operand(instr: &Instruction, idx: u32) -> Option<u32> {
 	match instr.op_kind(idx) {
 		OpKind::Immediate8to32 => Some(instr.immediate8to32() as u32),
@@ -1365,8 +1357,8 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 			let cold_miss_word = self.em.len();
 			self.em.patch_here(miss);
 			// First miss requests patching via EXIT_CHAIN with IC_SLOT_FLAG.
-			// Once patched, this first word becomes `b INDR` so polymorphic
-			// sites never trap back to Rust again.
+			// Once frozen, this becomes `b INDR` (or hot[0] becomes `b INDR`
+			// on megamorphic sites) so polymorphic sites never trap again.
 			self.em.li(R_S1, EXIT_CHAIN as i16);
 			self.em.li32_fixed(R_S2, 0);
 			self.em.blr();
@@ -1546,6 +1538,7 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 				&mut self.em,
 				DISPATCH_TABLE_BITS,
 				super::dispatch::ProbeMode::GlobalOnly,
+				0,
 			);
 		}
 	}
@@ -3358,7 +3351,7 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 					self.emit_chain_exit(instr.near_branch32());
 				} else {
 					self.emit_read_op(instr, 0, R_S0, R_S4);
-					if T::WOWPPC && is_abs32_mem(instr) {
+					if T::WOWPPC {
 						self.emit_ic_dispatch(R_S0);
 					} else {
 						self.emit_indirect_dispatch(R_S0, false);
@@ -3377,7 +3370,7 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 				self.emit_push32(ip, R_S0);
 				if direct {
 					self.emit_chain_exit(instr.near_branch32());
-				} else if T::WOWPPC && is_abs32_mem(instr) {
+				} else if T::WOWPPC {
 					self.emit_ic_dispatch(R_S7);
 				} else {
 					self.emit_indirect_dispatch(R_S7, false);

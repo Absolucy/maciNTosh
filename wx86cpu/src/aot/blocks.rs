@@ -201,8 +201,8 @@ fn decode(
 	helpers: BlockHelpers,
 ) -> Option<CompiledBlockBuf> {
 	// v5 reserves bits 14..15 for a terminal branch fixup (1 = INDR, 2 = RETN);
-	// v7 uses kind 3 for an inline CALL/JMP [abs32] IC slot; v6 reserves bit 13
-	// for an out-of-line cold tail offset. Lengths (<= 64 x86 insns) always
+	// v7 uses kind 3 for an inline indirect CALL/JMP IC slot; v6 reserves bit
+	// 13 for an out-of-line cold tail offset. Lengths (<= 64 x86 insns) always
 	// fit.
 	let header = half(&mut bytes)?;
 	let len = (header & 0x1fff) as u32;
@@ -733,5 +733,41 @@ mod tests {
 		assert_eq!(ok.chain_slots[0].target_eip, MOVED + 0x100);
 		assert!(lookup(&mut table, 1).is_none());
 		assert!(lookup(&mut table, 2).is_none());
+	}
+
+	#[test]
+	fn v9_indirect_ic_slots_round_trip_and_validate() {
+		use crate::jit::compile::IcSlotDesc;
+
+		let make_ic = |i: usize| {
+			let mut rec = sample(i);
+			rec.block.chain_slots.clear();
+			rec.helpers.clear();
+			rec.rebases.clear();
+			rec.block.faults.clear();
+			rec.block.code = vec![0x6000_0000; 14];
+			rec.block.code[0] = 0x3C80_0000; // lis r4, 0
+			rec.block.cold_offset = 7;
+			rec.block.ic_slot = Some(IcSlotDesc {
+				hot_word: 0,
+				cold_miss_word: 7,
+			});
+			rec
+		};
+		let ic_ok = make_ic(0);
+		let mut bad_oob = make_ic(1);
+		bad_oob.block.ic_slot.as_mut().unwrap().hot_word = 1; // 1 + 7 > 7
+
+		let (bytes, count) = pack(&[ic_ok, bad_oob], BASE);
+		assert_eq!(count, 2);
+		let mut table = unsafe { BlockTable::new(&bytes) }.unwrap();
+		assert_eq!(
+			lookup(&mut table, 0).expect("indr IC decodes").ic_slot,
+			Some(IcSlotDesc {
+				hot_word: 0,
+				cold_miss_word: 7,
+			})
+		);
+		assert!(lookup(&mut table, 1).is_none());
 	}
 }

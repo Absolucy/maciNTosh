@@ -180,7 +180,10 @@ pub fn start(base: u32, size: usize, exe: u32) -> Option<Recording> {
 	let h = create(pid, now as u32)
 		.map_err(|st| log_hex("[wowppc] profile file error", &[st as u32]))
 		.ok()?;
-	let mut p = Recording::default();
+	let mut p = Recording {
+		code_base_va: base,
+		..Recording::default()
+	};
 	let cache_status = sample(base, size, &mut p.cache);
 	let native = image::allocation(start as *const () as u32);
 	let native_status = native

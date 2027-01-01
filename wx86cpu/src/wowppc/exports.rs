@@ -1694,6 +1694,10 @@ unsafe fn init_jit_cache(_peb: *mut u8) {
 				let exe = unsafe { read_unaligned(_peb.add(PEB_IMAGE_BASE_OFFSET).cast::<u32>()) };
 				let mut cache = cache;
 				cache.profile = profile::nt::start(buf as u32, capacity, exe);
+				if cache.profile.is_some() {
+					let helper = unsafe { *(profile::record_edge as *const () as *const u32) };
+					cache.set_edge_helper(helper);
+				}
 				cache
 			};
 			unsafe {

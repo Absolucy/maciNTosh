@@ -132,16 +132,24 @@ struct ChainSlotRecord {
 	patched: bool,
 }
 
+// Latch the first target into the hot IC, keep it for bimodal/trimodal sites
+// (freezing cold_miss -> `b INDR` on repeat misses), and overwrite hot[0]
+// directly with `b INDR` once a fourth distinct target proves the site
+// megamorphic so wide switches never jump onto cold pages.
 #[derive(Clone, Copy)]
 struct IcSlotRecord {
 	hot_word: usize,
 	miss_word: usize,
-	patched: bool,
+	frozen: bool,
+	seen: u8,
+	targets: [u32; 3],
 }
 
 pub struct JitCache {
 	#[cfg(feature = "hw-profile")]
 	pub(crate) profile: Option<crate::wowppc::profile::Recording>,
+	#[cfg(feature = "hw-profile")]
+	edge_helper: u32,
 	code_base: *mut u32,
 	code_base_va: u32,
 	code_cap_words: usize,
@@ -177,6 +185,8 @@ impl JitCache {
 		Self {
 			#[cfg(feature = "hw-profile")]
 			profile: None,
+			#[cfg(feature = "hw-profile")]
+			edge_helper: 0,
 			code_base,
 			code_base_va,
 			code_cap_words: cap_words,
@@ -196,6 +206,23 @@ impl JitCache {
 			ic_slots: Vec::with_capacity(256),
 			hot_faults: Vec::with_capacity(1024),
 			cold_faults: Vec::with_capacity(512),
+		}
+	}
+
+	#[cfg(feature = "hw-profile")]
+	pub fn set_edge_helper(&mut self, addr: u32) {
+		self.edge_helper = addr;
+	}
+
+	#[inline]
+	fn active_edge_helper(&self) -> u32 {
+		#[cfg(feature = "hw-profile")]
+		{
+			self.edge_helper
+		}
+		#[cfg(not(feature = "hw-profile"))]
+		{
+			0
 		}
 	}
 
@@ -460,6 +487,7 @@ impl JitCache {
 			return None;
 		}
 
+		let edge_helper = self.active_edge_helper();
 		let build_stub = |is_return: bool| {
 			let mut em = PpcEmitter::new();
 			let mode = if is_return {
@@ -467,7 +495,7 @@ impl JitCache {
 			} else {
 				ProbeMode::Indirect
 			};
-			emit_probe(&mut em, DISPATCH_TABLE_BITS, mode);
+			emit_probe(&mut em, DISPATCH_TABLE_BITS, mode, edge_helper);
 			if em.len() & 1 != 0 {
 				em.nop();
 			}
@@ -634,7 +662,11 @@ impl JitCache {
 		if let Some(fixup) = buf.dispatch {
 			let target = self.indirect[fixup.is_return as usize]?;
 			let delta = (target as i32 - (hot_start + fixup.word) as i32) * 4;
-			hot_dst[fixup.word] = PpcEmitter::encode_b(delta);
+			hot_dst[fixup.word] = if edge_helper != 0 {
+				PpcEmitter::encode_bl(delta)
+			} else {
+				PpcEmitter::encode_b(delta)
+			};
 		}
 		if !buf.carry_fixups.is_empty() {
 			let target = self.carry_stub?;
@@ -664,7 +696,9 @@ impl JitCache {
 			self.ic_slots.push(IcSlotRecord {
 				hot_word: hot_start + ic.hot_word,
 				miss_word,
-				patched: false,
+				frozen: false,
+				seen: 0,
+				targets: [0; 3],
 			});
 		}
 
@@ -898,59 +932,124 @@ impl JitCache {
 		if expected_target_eip == 0 {
 			return;
 		}
-		let Some(indr_word) = self.indirect[0] else {
+		let edge_helper = self.active_edge_helper();
+		let Some(mut rec) = self.ic_slots.get(slot_idx).copied() else {
 			return;
 		};
-		let Some(rec) = self.ic_slots.get_mut(slot_idx) else {
+		let Some(stub_word) = self.indirect[0] else {
 			return;
 		};
-		if rec.patched
+		if rec.frozen
 			|| rec.hot_word + IC_SLOT_INSNS > self.high_water_words
 			|| rec.miss_word >= self.high_water_words
 		{
 			return;
 		}
-		let branch_ppc = self.code_base_va.wrapping_add(((rec.hot_word + 6) * 4) as u32);
-		let rel_target = target_ppc.wrapping_sub(branch_ppc) as i32;
-		let rel_indr = ((indr_word as i32) - (rec.miss_word as i32)) * 4;
-		if !(-0x0200_0000..0x0200_0000).contains(&rel_target)
-			|| !(-0x0200_0000..0x0200_0000).contains(&rel_indr)
-		{
+		if rec.seen > 0 && expected_target_eip == rec.targets[0] {
 			return;
 		}
 
 		let hot_word = rec.hot_word;
 		let miss_word = rec.miss_word;
-		let hot = unsafe { core::slice::from_raw_parts_mut(self.code_base.add(hot_word), IC_SLOT_INSNS) };
-		hot[6] = PpcEmitter::encode_b(rel_target);
-		hot[0] = (15 << 26) | (u32::from(R_S1) << 21) | ((expected_target_eip >> 16) & 0xFFFF);
-		hot[1] = (24 << 26)
-			| (u32::from(R_S1) << 21)
-			| (u32::from(R_S1) << 16)
-			| (expected_target_eip & 0xFFFF);
-		unsafe {
-			self.code_base
-				.add(miss_word)
-				.write(PpcEmitter::encode_b(rel_indr));
-		}
-
-		for (start, len) in [(hot_word, IC_SLOT_INSNS), (miss_word, 1)] {
+		let encode_stub_branch = |from_word: usize| -> Option<u32> {
+			let rel = ((stub_word as i32) - (from_word as i32)) * 4;
+			(-0x0200_0000..0x0200_0000).contains(&rel).then(|| {
+				if edge_helper != 0 {
+					PpcEmitter::encode_bl(rel)
+				} else {
+					PpcEmitter::encode_b(rel)
+				}
+			})
+		};
+		let flush_words = |base: *mut u32,
+		                   high_water: usize,
+		                   start: usize,
+		                   len: usize,
+		                   flush: &mut dyn FnMut(*const u32, usize)| {
 			let pair_start = start & !1;
-			let pair_end = (start + len + ((start + len) & 1)).min(self.high_water_words);
+			let pair_end = (start + len + ((start + len) & 1)).min(high_water);
 			for i in pair_start..pair_end {
 				unsafe {
-					let p = self.code_base.add(i);
+					let p = base.add(i);
 					p.write_volatile(p.read_volatile());
 				}
 			}
-			flush_icache(
-				unsafe { self.code_base.add(pair_start) },
-				(pair_end - pair_start) * 4,
+			flush(unsafe { base.add(pair_start) }, (pair_end - pair_start) * 4);
+		};
+
+		if rec.seen == 0 {
+			let branch_ppc = self.code_base_va.wrapping_add(((hot_word + 6) * 4) as u32);
+			let rel_target = target_ppc.wrapping_sub(branch_ppc) as i32;
+			if !(-0x0200_0000..0x0200_0000).contains(&rel_target) {
+				return;
+			}
+			let hot = unsafe {
+				core::slice::from_raw_parts_mut(self.code_base.add(hot_word), IC_SLOT_INSNS)
+			};
+			hot[6] = PpcEmitter::encode_b(rel_target);
+			hot[0] = (15 << 26) | (u32::from(R_S1) << 21) | ((expected_target_eip >> 16) & 0xFFFF);
+			hot[1] = (24 << 26)
+				| (u32::from(R_S1) << 21)
+				| (u32::from(R_S1) << 16)
+				| (expected_target_eip & 0xFFFF);
+			flush_words(
+				self.code_base,
+				self.high_water_words,
+				hot_word,
+				IC_SLOT_INSNS,
+				flush_icache,
 			);
+			rec.targets[0] = expected_target_eip;
+			rec.seen = 1;
+			#[cfg(feature = "hw-profile")]
+			crate::wowppc::profile::LINK.inc();
+			self.ic_slots[slot_idx] = rec;
+			return;
 		}
-		#[cfg(feature = "hw-profile")]
-		crate::wowppc::profile::LINK.inc();
-		rec.patched = true;
+
+		// Repeat of a 2nd/3rd target: keep the 1st target latched in hot IC
+		// (never evict a 99% target on rare misses) and freeze cold_miss -> INDR.
+		if rec.targets[1..rec.seen as usize].contains(&expected_target_eip) {
+			let Some(miss_branch) = encode_stub_branch(miss_word) else {
+				return;
+			};
+			unsafe {
+				self.code_base.add(miss_word).write(miss_branch);
+			}
+			flush_words(
+				self.code_base,
+				self.high_water_words,
+				miss_word,
+				1,
+				flush_icache,
+			);
+			rec.frozen = true;
+			#[cfg(feature = "hw-profile")]
+			crate::wowppc::profile::LINK.inc();
+		} else if (rec.seen as usize) < rec.targets.len() {
+			rec.targets[rec.seen as usize] = expected_target_eip;
+			rec.seen += 1;
+		} else {
+			// Fourth distinct target: megamorphic site (e.g. wide switch).
+			// Bypass the inline check and cold page directly from hot[0].
+			let Some(hot_branch) = encode_stub_branch(hot_word) else {
+				return;
+			};
+			unsafe {
+				self.code_base.add(hot_word).write(hot_branch);
+			}
+			flush_words(
+				self.code_base,
+				self.high_water_words,
+				hot_word,
+				1,
+				flush_icache,
+			);
+			rec.frozen = true;
+			#[cfg(feature = "hw-profile")]
+			crate::wowppc::profile::LINK.inc();
+		}
+		self.ic_slots[slot_idx] = rec;
 	}
 }
 
@@ -1118,16 +1217,22 @@ mod tests {
 		let mut code = vec![0; CHUNK_WORDS * 2];
 		let mut cache = JitCache::new(code.as_mut_ptr(), BASE, code.len());
 		let install = |cache: &mut JitCache, block| cache.install_block(block, |_, _| {}).unwrap();
-		// Leave just enough room for the stub and block without padding.
+		// Leave just enough room for the stub and block without padding, using
+		// a block size that forces the filler end off an 8-word cache line.
 		let words = (install(&mut cache, test_block(1, 2, Some(true))) - BASE) as usize / 4;
+		let blk = if (HOT_WORDS - words - 2).is_multiple_of(8) {
+			4
+		} else {
+			2
+		};
 		cache.flush_all();
-		install(&mut cache, test_block(2, HOT_WORDS - words - 2, None));
+		install(&mut cache, test_block(2, HOT_WORDS - words - blk, None));
 		let generation = cache.generation();
-		install(&mut cache, test_block(3, 2, Some(true)));
+		install(&mut cache, test_block(3, blk, Some(true)));
 		assert_eq!(cache.indirect[1], Some(CHUNK_WORDS));
 		install(&mut cache, test_block(4, 2, Some(false)));
 		let indirect = cache.indirect[0].unwrap();
-		assert_eq!(indirect, (CHUNK_WORDS + words + 2).next_multiple_of(8));
+		assert_eq!(indirect, (CHUNK_WORDS + words + blk).next_multiple_of(8));
 		assert_eq!(cache.generation(), generation);
 
 		// A small flat buffer may start part way through a line. Reject a

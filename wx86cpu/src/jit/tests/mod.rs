@@ -41,6 +41,8 @@ const VM_CMPXCHG64_VA: u32 = 0x7D00_0000;
 const VM_CMPXCHG64_END: u32 = 0x7D00_0100;
 const VM_SYSCALL_VA: u32 = 0x7E00_0000;
 const VM_SYSCALL_END: u32 = 0x7E00_0100;
+#[cfg(feature = "hw-profile")]
+const VM_EDGE_HELPER_VA: u32 = 0x7E40_0000;
 const VM_DIV64_VA: u32 = 0x7E80_0000;
 const VM_CARRY_STUB_VA: u32 = 0x7EC0_0000;
 const VM_LEAF_VA: u32 = 0x7F00_0000;
@@ -397,6 +399,23 @@ impl PpcVm {
 					self.gpr[5],
 					self.gpr[6],
 					self.gpr[7],
+				);
+				self.gpr[0] = 0xDEAD_0000;
+				for (r, slot) in self.gpr.iter_mut().enumerate().take(13).skip(4) {
+					*slot = 0xDEAD_0000 | (r as u32);
+				}
+				self.cr = 0xA5A5_A5A5;
+				self.ctr = 0xDEAD_C700;
+				self.pc = self.lr;
+				continue;
+			}
+			#[cfg(feature = "hw-profile")]
+			if self.pc == VM_EDGE_HELPER_VA {
+				self.gpr[3] = crate::wowppc::profile::record_edge(
+					self.gpr[3],
+					self.gpr[4],
+					self.gpr[5],
+					self.gpr[6],
 				);
 				self.gpr[0] = 0xDEAD_0000;
 				for (r, slot) in self.gpr.iter_mut().enumerate().take(13).skip(4) {
@@ -770,6 +789,7 @@ impl PpcVm {
 								self.set_cr0_signed(self.gpr[ra] as i32, 0);
 							}
 						}
+						339 if ra == 8 && rb == 0 => self.gpr[rt] = self.lr,
 						339 if ra == 9 && rb == 0 => self.gpr[rt] = self.ctr,
 						444 => {
 							self.gpr[ra] = self.gpr[rt] | self.gpr[rb];
@@ -973,12 +993,12 @@ fn ppc_mask(mb: u32, me: u32) -> u32 {
 	}
 }
 
-fn return_word(off: i16) -> Option<(usize, usize)> {
+fn return_word(off: i16) -> Option<(usize, usize, usize)> {
 	if off < super::OFF_RETURNS {
 		return None;
 	}
 	let index = (off - super::OFF_RETURNS) as usize / 4;
-	(index < 2 * super::RETURN_SLOTS).then_some((index / 2, index % 2))
+	(index < 4 * super::RETURN_SETS).then_some((index / 4, (index / 2) % 2, index % 2))
 }
 
 fn indirect_word(off: i16) -> Option<(usize, usize)> {
@@ -990,11 +1010,15 @@ fn indirect_word(off: i16) -> Option<(usize, usize)> {
 }
 
 fn read_cpu_u32(cpu: &CpuState, off: i16) -> u32 {
-	if let Some((slot, word)) = return_word(off) {
-		return cpu.returns[slot][word];
+	if let Some((set, way, word)) = return_word(off) {
+		return cpu.returns[set].0[way][word];
 	}
 	if let Some((slot, word)) = indirect_word(off) {
 		return cpu.indirects[slot][word];
+	}
+	#[cfg(feature = "hw-profile")]
+	if off == super::OFF_EDGE_CTR {
+		return cpu.edge_ctr as u32;
 	}
 	if (OFF_REGS..OFF_REGS + 32).contains(&off) {
 		return cpu.regs[((off - OFF_REGS) / 4) as usize];
@@ -1045,12 +1069,17 @@ fn read_cpu_u32(cpu: &CpuState, off: i16) -> u32 {
 }
 
 fn write_cpu_u32(cpu: &mut CpuState, off: i16, val: u32) {
-	if let Some((slot, word)) = return_word(off) {
-		cpu.returns[slot][word] = val;
+	if let Some((set, way, word)) = return_word(off) {
+		cpu.returns[set].0[way][word] = val;
 		return;
 	}
 	if let Some((slot, word)) = indirect_word(off) {
 		cpu.indirects[slot][word] = val;
+		return;
+	}
+	#[cfg(feature = "hw-profile")]
+	if off == super::OFF_EDGE_CTR {
+		cpu.edge_ctr = val as i32;
 		return;
 	}
 	if (OFF_REGS..OFF_REGS + 32).contains(&off) {
@@ -2050,6 +2079,46 @@ fn jit_indirect_dispatch_collisions_wrap_and_stop_at_empty_slot() {
 		block
 	};
 	let entry = cache.install_block(compile(&mem), |_, _| {}).unwrap();
+	// Under wowppc, jmp [eax*4 + 0x2000] starts with an inline IC slot; latch
+	// it on a separate dummy target so all three colliding targets below go
+	// through the shared INDR global-table probe.
+	if cfg!(feature = "wowppc") {
+		let dummy = 0x2800u32;
+		mem.write_u32(0x2000 + 12, dummy);
+		mem.load(CODE_BASE, &[0xC4, 0xC4, 0xFE, 0, 0, 0, 0, 0]);
+		let mut block = compile(&mem);
+		block.entry_eip = dummy;
+		block.end_eip = dummy + 8;
+		let dummy_ppc = cache.install_block(block, |_, _| {}).unwrap();
+		let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+		cache.prepare_returns(&mut cpu);
+		cpu.regs[REG_EAX] = 3;
+		let dispatch =
+			unsafe { core::slice::from_raw_parts(cache.dispatch_table_ptr(), DISPATCH_TABLE_LEN) };
+		let VmStop::Exit(ex) =
+			PpcVm::default().run(entry, &mut cpu, &mut mem, cache.code_slice(), dispatch)
+		else {
+			panic!("unexpected memory fault");
+		};
+		assert_eq!(ex.reason, EXIT_CHAIN);
+		// Latch dummy, then feed 2 misses to dummy2 to freeze cold_miss -> INDR.
+		cache.patch_chain_slot(
+			cache.generation(),
+			ex.payload as usize,
+			dummy,
+			dummy_ppc,
+			|_, _| {},
+		);
+		for _ in 0..2 {
+			cache.patch_chain_slot(
+				cache.generation(),
+				ex.payload as usize,
+				dummy ^ 0x10,
+				dummy_ppc,
+				|_, _| {},
+			);
+		}
+	}
 	// Invert the XOR shift for three keys mapping to the final slot.
 	let targets = [1, 2, 3].map(|i| {
 		let key = i * DISPATCH_TABLE_LEN as u32 - 1;

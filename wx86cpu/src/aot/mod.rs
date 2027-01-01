@@ -28,8 +28,9 @@ use pelite::{
 
 pub const AOT_MAGIC: u32 = u32::from_le_bytes(*b"W86A");
 pub const AOT_VERSION: u32 = 2;
-/// v9 uses 3-word compact direct exits (with 4-word cold stubs) and `bl 0`
-/// helper fixups for the shared carry stub. Earlier runtimes must reject it.
+/// v9 uses 3-word compact direct exits (with 4-word cold stubs), `bl 0` helper
+/// fixups for the shared carry stub, and header kind 3 inline monomorphic IC
+/// slots on indirect `CALL`/`JMP` exits. Earlier runtimes must reject it.
 /// The runtime accepts v4..=v9 blocks.
 pub const BLOCK_VERSION: u32 = 9;
 

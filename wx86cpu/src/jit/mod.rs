@@ -53,7 +53,9 @@ pub const BUDGET_SLICES: u32 = 4;
 
 // NT4 has no shared indirect probes. The offline tool records a fixup and
 // the WOWPPC runtime supplies the native offsets at install time.
-pub(crate) const RETURN_SLOTS: usize = if cfg!(any(test, feature = "wowppc")) {
+// Each return set holds two [x86_eip, ppc_entry] ways (16 bytes, aligned to
+// 16 so both ways always share one 32-byte MPC7400 L1D cache line).
+pub(crate) const RETURN_SETS: usize = if cfg!(any(test, feature = "wowppc")) {
 	512
 } else {
 	0
@@ -63,11 +65,16 @@ pub(crate) const INDIRECT_SLOTS: usize = if cfg!(any(test, feature = "wowppc")) 
 } else {
 	0
 };
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReturnSet(pub [[u32; 2]; 2]);
+
 /// Empty tags hash to a different slot, including a target of address zero.
-pub(crate) const EMPTY_RETURNS: [[u32; 2]; RETURN_SLOTS] = {
-	let mut entries = [[0; 2]; RETURN_SLOTS];
+pub(crate) const EMPTY_RETURNS: [ReturnSet; RETURN_SETS] = {
+	let mut entries = [ReturnSet([[0; 2]; 2]); RETURN_SETS];
 	if let Some(first) = entries.first_mut() {
-		first[0] = 1;
+		first.0[0][0] = 1;
+		first.0[1][0] = 1;
 	}
 	entries
 };
@@ -80,9 +87,28 @@ pub(crate) const EMPTY_INDIRECTS: [[u32; 2]; INDIRECT_SLOTS] = {
 };
 pub(crate) const OFF_RETURNS: i16 = offset_of!(CpuState, returns) as i16;
 pub(crate) const OFF_INDIRECTS: i16 = offset_of!(CpuState, indirects) as i16;
+#[cfg(feature = "hw-profile")]
+pub(crate) const OFF_EDGE_CTR: i16 = offset_of!(CpuState, edge_ctr) as i16;
+#[cfg(feature = "hw-profile")]
+pub(crate) const EDGE_SAMPLE_PERIOD: i16 = 2039;
+#[cfg(feature = "hw-profile")]
+pub(crate) const EDGE_RETN_WAY0: u32 = 0;
+#[cfg(feature = "hw-profile")]
+pub(crate) const EDGE_RETN_WAY1: u32 = 1;
+#[cfg(feature = "hw-profile")]
+pub(crate) const EDGE_RETN_GLOBAL: u32 = 2;
+#[cfg(feature = "hw-profile")]
+pub(crate) const EDGE_INDR_L1: u32 = 3;
+#[cfg(feature = "hw-profile")]
+pub(crate) const EDGE_INDR_GLOBAL: u32 = 4;
 const _: () = {
-	assert!(offset_of!(CpuState, returns) + RETURN_SLOTS * 8 <= 32768);
+	assert!(RETURN_SETS == 0 || RETURN_SETS.is_power_of_two());
+	assert!(core::mem::size_of::<ReturnSet>() == 16);
+	assert!(offset_of!(CpuState, returns).is_multiple_of(16));
+	assert!(offset_of!(CpuState, returns) + RETURN_SETS * 16 <= 32768);
 	assert!(offset_of!(CpuState, indirects) + INDIRECT_SLOTS * 8 <= 32768);
+	#[cfg(feature = "hw-profile")]
+	assert!(offset_of!(CpuState, edge_ctr) < 32768);
 };
 
 /// Well within PowerPC's +/-32 MiB direct branch range. The block count and

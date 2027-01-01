@@ -172,6 +172,23 @@ def ranking(title, counts, limit, total=0):
             print(f"  {n:10,d} {pct}{item}")
 
 
+def edge_ranking(title, by_src, limit, modules, max_targets=3):
+    if not by_src:
+        return
+    totals = [(sum(dsts.values()), src, dsts) for src, dsts in by_src.items()]
+    totals.sort(reverse=True)
+    grand = sum(t for t, _, _ in totals)
+    print(f"{title} ({grand:,} sampled edges across {len(totals):,} sites)")
+    for tot, src, dsts in totals[:limit]:
+        ranked = dsts.most_common(max_targets)
+        top1_pct = ranked[0][1] * 100 / tot
+        tlist = ", ".join(f"{guest(modules, d)} ({c * 100 / tot:.0f}%)" for d, c in ranked)
+        print(
+            f"  {tot:8,d} {tot * 100 / grand:5.1f}%  {guest(modules, src)}"
+            f"  [{len(dsts)} dsts, top1 {top1_pct:5.1f}%] -> {tlist}"
+        )
+
+
 def report(path, symbols, args):
     data = path.read_bytes()
     if data[:4] != b"WPF1" or len(data) < 48:
@@ -197,6 +214,9 @@ def report(path, symbols, args):
     hotspots = collections.Counter()
     sites = collections.Counter()
     calls = collections.Counter()
+    edges_ret = collections.defaultdict(collections.Counter)
+    edges_indr = collections.defaultdict(collections.Counter)
+    edges_ic = collections.defaultdict(collections.Counter)
     peak_blocks = longest_probe = 0
     elapsed = 0
     cpu = None
@@ -231,6 +251,12 @@ def report(path, symbols, args):
                 elif tag == "CARY":
                     offset = f" PPC+0x{b:x}" if args.offsets else ""
                     hotspots[f"CARY shared carry{offset}"] += n
+                elif tag == "EDGR":
+                    edges_ret[a][b] += n
+                elif tag == "EDGI":
+                    edges_indr[a][b] += n
+                elif tag == "EDGC":
+                    edges_ic[a][b] += n
                 elif tag == "NAT":
                     hotspots[f"NAT {symbols.lookup(a)}"] += n
                 elif tag == "SLOT":
@@ -274,6 +300,42 @@ def report(path, symbols, args):
     ranking("Hot PCs by share of captured samples", hotspots, args.top, total)
     ranking("Interpreter fallback entries", sites, args.top)
     ranking("NT / Win32k service numbers", calls, args.top)
+    retn_edges = stats["ERL1"] + stats["ER2H"] + stats["ERGL"]
+    indr_edges = stats["EIL1"] + stats["EIGL"]
+    if retn_edges or indr_edges or edges_ret or edges_indr or edges_ic:
+        print("Sampled dispatch outcomes")
+        if retn_edges:
+            print(
+                f"  RETN ({retn_edges:,})  way0 {stats['ERL1'] * 100 / retn_edges:.1f}%"
+                f"  way1 {stats['ER2H'] * 100 / retn_edges:.1f}%"
+                f"  global {stats['ERGL'] * 100 / retn_edges:.1f}%"
+            )
+        if indr_edges:
+            print(
+                f"  INDR ({indr_edges:,})  L1 {stats['EIL1'] * 100 / indr_edges:.1f}%"
+                f"  global {stats['EIGL'] * 100 / indr_edges:.1f}%"
+                f"  INDR IC misses {stats['EICM']:,}  dropped {stats['ELOS']:,}"
+            )
+        if edges_ret:
+            mono95 = mono80 = poly = 0
+            for dsts in edges_ret.values():
+                tot = sum(dsts.values())
+                top1 = dsts.most_common(1)[0][1]
+                if top1 * 100 >= tot * 95:
+                    mono95 += tot
+                elif top1 * 100 >= tot * 80:
+                    mono80 += tot
+                else:
+                    poly += tot
+            all_r = mono95 + mono80 + poly
+            print(
+                f"  RET site dominance  >=95% top1: {mono95 * 100 / all_r:.1f}%"
+                f"  80-95%: {mono80 * 100 / all_r:.1f}%"
+                f"  <80%: {poly * 100 / all_r:.1f}%"
+            )
+        edge_ranking("Hot RET edges", edges_ret, args.top, modules, max_targets=2)
+        edge_ranking("Hot INDR edges", edges_indr, args.top, modules, max_targets=3)
+        edge_ranking("Hot INDR IC cold-miss edges", edges_ic, args.top, modules, max_targets=3)
 
 
 def main():
