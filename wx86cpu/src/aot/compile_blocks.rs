@@ -260,9 +260,14 @@ mod tests {
 			0xd8, 0x0d, 0x08, 0xa2, 0, 0x15, // fmul dword [0x1500a208]
 			0xd9, 0xfa, // fsqrt
 			0xdd, 0x1d, 0x0c, 0xa2, 0, 0x15, // fstp qword [0x1500a20c]
+			0xd9, 0x05, 0x04, 0xa2, 0, 0x15, // fld dword [0x1500a204]
+			0xd8, 0x1d, 0x08, 0xa2, 0, 0x15, // fcomp dword [0x1500a208]
+			0xdf, 0xe0, // fnstsw ax
+			0xdb, 0x05, 0x04, 0xa2, 0, 0x15, // fild dword [0x1500a204]
+			0xd9, 0x1d, 0x08, 0xa2, 0, 0x15, // fstp dword [0x1500a208]
 			0xcc,
 		]);
-		pe.highlow_relocs = [2, 8, 16].map(|at| ENTRY + at).into();
+		pe.highlow_relocs = [2, 8, 16, 22, 28, 36, 42].map(|at| ENTRY + at).into();
 		let blocks = compile_blocks(&pe, &discover_block_program(&pe, false));
 		let (blob, count) = pack(&blocks, BASE);
 		assert_eq!(count, 1);
@@ -303,7 +308,7 @@ mod tests {
 		) else {
 			panic!("expected live block")
 		};
-		assert_eq!(packed.end_eip, MOVED + rva + 20);
+		assert_eq!(packed.end_eip, MOVED + rva + 46);
 		assert_eq!(packed.code, live.code);
 		assert_eq!(packed.faults, live.faults);
 	}

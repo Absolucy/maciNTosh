@@ -28,9 +28,10 @@ use pelite::{
 
 pub const AOT_MAGIC: u32 = u32::from_le_bytes(*b"W86A");
 pub const AOT_VERSION: u32 = 2;
-/// v7 blocks add optional inline monomorphic cache metadata (`header >> 14 == 3`)
-/// for `CALL`/`JMP [abs32]`. The runtime also accepts v4..=v6 blocks.
-pub const BLOCK_VERSION: u32 = 7;
+/// v8 uses r25's high half to recover a deferred FLD or FILD on a
+/// later fault. Earlier runtimes must reject it even though packing is
+/// unchanged. The runtime also accepts v4..=v7 blocks.
+pub const BLOCK_VERSION: u32 = 8;
 
 /// Set in `AotHeader.flags` when the `.aot.dll` uses RVA entries and applies
 /// `base_delta` to all `.reloc`-marked operands so it can run at any load base.

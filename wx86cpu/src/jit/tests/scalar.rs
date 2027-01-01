@@ -40,6 +40,20 @@ fn byond_dispatch_mask_and_zero_use_four_words_including_flags() {
 }
 
 #[test]
+fn byte_mask_branches_preserve_both_results_and_flags() {
+	for reg in 0..8 {
+		for mask in [0, 1, 0x40, 0x41, 0x55, 0x80, 0xfe, 0xff] {
+			for jump in [0x74, 0x75] {
+				let code = [0xf6, 0xc0 + reg, mask, jump, 2];
+				for value in [0, 0x01ff, 0x8040, 0xff55, 0x00ff_f000] {
+					check(&code, value, !value, None);
+				}
+			}
+		}
+	}
+}
+
+#[test]
 fn scalar_masks_cover_wrapping_masks_and_split_literals() {
 	for mask in [
 		0u32,

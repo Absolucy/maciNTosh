@@ -2,6 +2,9 @@
 
 extern crate alloc;
 
+mod compare;
+mod convert;
+
 use super::{BlockCompiler, BlockTarget, LazyState};
 use crate::{
 	cpu::{
@@ -13,7 +16,7 @@ use crate::{
 		},
 	},
 	jit::{
-		LAZY_NONE, OFF_SCRATCH_F64, OFF_TSC,
+		LAZY_NONE, OFF_SCRATCH_F64, OFF_TSC, PENDING_FILD,
 		ppc::{
 			BranchFixup, R_CPU, R_EFLAGS, R_EXIT, R_LAZY_OP, R_S0, R_S1, R_S2, R_S3, R_S4, R_S5,
 			R_S6, R_S7, R_S8, R_S9, R_ZERO,
@@ -45,11 +48,20 @@ const _: () = {
 };
 
 enum X87SlowKind {
+	Compare {
+		load: Instruction,
+		compare: Instruction,
+		status: bool,
+	},
 	Call {
 		instr: Instruction,
 		mark_pair_slow: bool,
 	},
-	Store(Instruction),
+	Store {
+		load: Option<Instruction>,
+		store: Instruction,
+		aligned_gprs: u8,
+	},
 }
 
 pub(super) struct X87Slow {
@@ -77,6 +89,13 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 				self.em.patch_here(br);
 			}
 			match slow.kind {
+				X87SlowKind::Compare {
+					load,
+					compare,
+					status,
+				} => {
+					self.slow_fcom(&load, &compare, status);
+				}
 				X87SlowKind::Call {
 					instr,
 					mark_pair_slow,
@@ -86,8 +105,18 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 						self.em.li(R_S6, 255);
 					}
 				}
-				X87SlowKind::Store(instr) => {
-					self.x87_store(&instr);
+				X87SlowKind::Store {
+					load,
+					store,
+					aligned_gprs,
+				} => {
+					if let Some(load) = load {
+						self.emit_guest_address(R_S4, load.ip32());
+						self.x87_call(&load);
+					}
+					// Later instructions may have changed alignment.
+					self.aligned_gprs = aligned_gprs;
+					self.x87_store(&store);
 				}
 			}
 			self.em.b_to(slow.resume);
@@ -226,6 +255,69 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		self.x87_finish_memory();
 	}
 
+	// Block ABI v8. Only bracket a faultable access, never a call or an
+	// exit. Keep the first address and operand in R_S2 and R_S3 until the
+	// marker is cleared. The low half remains the original lazy flags.
+	fn defer_x87_load(&mut self, load: &Instruction, access: &Instruction) {
+		let mut marker = access.ip32().wrapping_sub(load.ip32()) as u16;
+		debug_assert!((1..PENDING_FILD).contains(&marker));
+		if load.mnemonic() == Mnemonic::Fild {
+			marker |= PENDING_FILD;
+		}
+		self.em.oris(R_LAZY_OP, R_LAZY_OP, marker);
+	}
+
+	fn clear_x87_load(&mut self) {
+		self.em.rlwinm(R_LAZY_OP, R_LAZY_OP, 0, 16, 31);
+	}
+
+	// A balanced push/pop has no net effect on TOP or the tag word
+	// unless the push overflows. R_S0 points at the physical slot.
+	fn x87_push_slot(&mut self) -> BranchFixup {
+		self.em.lbz(R_S0, R_CPU, TOP);
+		self.em.addi(R_S0, R_S0, -1);
+		self.em.rlwinm(R_S0, R_S0, 0, 29, 31);
+		self.em.add(R_S1, R_CPU, R_S0);
+		self.em.lbz(R_S7, R_S1, TAGS);
+		self.em.cmpwi(R_S7, TAG_EMPTY as i16);
+		let full = self.em.bne_placeholder();
+		self.em.slwi(R_S0, R_S0, 4);
+		self.em.add(R_S0, R_CPU, R_S0);
+		full
+	}
+
+	// Expand +/-zero and normal binary32 from R_S3 into R_S1 (high
+	// significand) and R_S7 (sign/exponent). Optionally map the sign
+	// and magnitude to a signed key in R_S4, with both zeros equal.
+	fn expand_f32(&mut self, compare: bool) -> BranchFixup {
+		self.em.rlwinm_dot(R_S4, R_S3, 0, 1, 31);
+		self.em.srwi(R_S7, R_S4, 23);
+		self.em.slwi(R_S1, R_S4, 8);
+		let zero_lhs = self.em.beq_placeholder();
+		self.em.addi(R_S8, R_S7, -1);
+		self.em.cmplwi(R_S8, 253);
+		let special = self.em.bgt_placeholder();
+		self.em.oris(R_S1, R_S1, 0x8000);
+		self.em.addi(R_S7, R_S7, 16383 - 127);
+		if compare {
+			self.em.srawi(R_S9, R_S3, 31);
+			self.em.xor(R_S4, R_S4, R_S9);
+			self.em.sub(R_S4, R_S4, R_S9);
+		}
+		self.em.patch_here(zero_lhs);
+		self.em.rlwimi(R_S7, R_S3, 16, 16, 16);
+		special
+	}
+
+	// An empty slot still has observable contents in MMX and FSAVE.
+	fn save_f32_slot(&mut self) {
+		self.em.li(R_ZERO, 0);
+		self.em.stw(R_ZERO, R_S0, FPU);
+		self.em.stw(R_S1, R_S0, FPU + 4);
+		self.em.stw(R_S7, R_S0, FPU + 8);
+		self.em.stw(R_ZERO, R_S0, FPU + 12);
+	}
+
 	fn x87_pop(&mut self) {
 		self.em.lbz(R_S1, R_CPU, TOP);
 		self.em.li(R_S3, TAG_EMPTY as i16);
@@ -237,17 +329,25 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 	}
 
 	fn x87_finish_memory(&mut self) {
+		self.x87_pointers();
+		self.x87_tick();
+	}
+
+	fn x87_pointers(&mut self) {
 		self.em.lhz(R_S0, R_CPU, CS);
 		self.em.lhz(R_S1, R_CPU, DS);
 		self.em.stw(R_S4, R_CPU, FIP);
 		self.em.stw(R_S2, R_CPU, FDP);
 		self.em.sth(R_S0, R_CPU, FCS);
 		self.em.sth(R_S1, R_CPU, FDS);
-		self.x87_tick();
 	}
 
 	fn x87_status(&mut self) {
 		self.em.lhz(R_S0, R_CPU, SW);
+		self.x87_status_from_sw();
+	}
+
+	fn x87_status_from_sw(&mut self) {
 		self.em.lhz(R_S1, R_CPU, CW);
 		self.em.lbz(R_S2, R_CPU, TOP);
 		self.em.andc(R_S1, R_S0, R_S1);
@@ -260,10 +360,20 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 	}
 
 	fn x87_tick(&mut self) {
+		self.x87_ticks(1);
+	}
+
+	fn x87_ticks(&mut self, count: i16) {
 		self.em.lwz(R_S0, R_CPU, OFF_TSC);
-		self.em.addic_dot(R_S0, R_S0, 1);
+		self.em.addic_dot(R_S0, R_S0, count);
 		self.em.stw(R_S0, R_CPU, OFF_TSC);
-		let no_wrap = self.em.bne_placeholder();
+		let no_wrap = if count == 1 {
+			self.em.bne_placeholder()
+		} else {
+			// A wrap can leave any low word less than count.
+			self.em.cmplwi(R_S0, count as u16);
+			self.em.bge_placeholder()
+		};
 		self.em.lwz(R_S1, R_CPU, OFF_TSC + 4);
 		self.em.addi(R_S1, R_S1, 1);
 		self.em.stw(R_S1, R_CPU, OFF_TSC + 4);
@@ -336,6 +446,19 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		});
 	}
 
+	// Nonzero signed i32 in R_S3 to a left-justified significand and
+	// signed extended exponent. The low 32 significand bits are zero.
+	fn normalize_i32(&mut self, sig: u8, exp: u8, sign: u8) {
+		// Branchless unsigned_abs (including i32::MIN -> 0x8000_0000).
+		self.em.srawi(sign, R_S3, 31);
+		self.em.xor(sig, R_S3, sign);
+		self.em.sub(sig, sig, sign);
+		self.em.cntlzw(exp, sig);
+		self.em.slw(sig, sig, exp);
+		self.em.subfic(exp, exp, 16383 + 31);
+		self.em.rlwimi(exp, R_S3, 16, 16, 16); // sign
+	}
+
 	/// Inline `FILD m32` using pure-integer `cntlzw` normalization. Exact for
 	/// all 2^32 signed 32-bit values; only bails to cold `x87_call` on stack
 	/// overflow (`TAGS[TOP - 1] != TAG_EMPTY`).
@@ -363,14 +486,7 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 
 		self.em.patch_here(nonzero);
 		self.em.li(R_S8, TAG_VALID as i16);
-		// Branchless unsigned_abs (including i32::MIN -> 0x8000_0000).
-		self.em.srawi(R_S6, R_S3, 31);
-		self.em.xor(R_S7, R_S3, R_S6);
-		self.em.sub(R_S7, R_S7, R_S6);
-		self.em.cntlzw(R_S9, R_S7);
-		self.em.slw(R_S7, R_S7, R_S9);
-		self.em.subfic(R_S9, R_S9, 16383 + 31);
-		self.em.rlwimi(R_S9, R_S3, 16, 16, 16); // sign
+		self.normalize_i32(R_S7, R_S9, R_S6);
 
 		self.em.patch_here(done_val);
 		self.em.stb(R_S8, R_S1, TAGS);
@@ -555,7 +671,11 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		self.x87_slow.push(X87Slow {
 			branches: alloc::vec![not_valid, unnormal, out_of_range, non_rn, overflow],
 			resume,
-			kind: X87SlowKind::Store(*i),
+			kind: X87SlowKind::Store {
+				load: None,
+				store: *i,
+				aligned_gprs: self.aligned_gprs,
+			},
 		});
 	}
 
@@ -616,7 +736,11 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		self.x87_slow.push(X87Slow {
 			branches: alloc::vec![not_valid, unnormal, inexact, out_of_range],
 			resume,
-			kind: X87SlowKind::Store(*i),
+			kind: X87SlowKind::Store {
+				load: None,
+				store: *i,
+				aligned_gprs: self.aligned_gprs,
+			},
 		});
 	}
 }
@@ -624,22 +748,16 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 impl<T: BlockTarget> BlockCompiler<'_, T> {
 	// Keep the freshly loaded float in f0 for a second operation. Commit
 	// FLD first: the second load may fault or straddle two guest pages.
-	pub(super) fn try_x87_pair(&mut self, load: &Instruction, next: &Instruction) -> bool {
+	pub(super) fn try_fld_arithmetic(&mut self, load: &Instruction, next: &Instruction) -> bool {
 		let m = next.mnemonic();
 		if load.memory_size() != MemorySize::Float32
 			|| next.memory_size() != MemorySize::Float32
 			|| !matches!(
 				m,
-				Mnemonic::Fcom
-					| Mnemonic::Fcomp
-					| Mnemonic::Fadd
-					| Mnemonic::Fsub
-					| Mnemonic::Fsubr
-					| Mnemonic::Fmul
+				Mnemonic::Fadd | Mnemonic::Fsub | Mnemonic::Fsubr | Mnemonic::Fmul
 			) {
 			return false;
 		}
-		let compare = matches!(m, Mnemonic::Fcom | Mnemonic::Fcomp);
 		self.emit_fld_m32(load, true);
 
 		let next_aligned = self.is_linear_addr_aligned(next, Width::B32);
@@ -659,59 +777,45 @@ impl<T: BlockTarget> BlockCompiler<'_, T> {
 		self.em.stw(R_S3, R_CPU, OFF_SCRATCH_F64);
 		self.em.lfs(1, R_CPU, OFF_SCRATCH_F64);
 		let mut guards = alloc::vec![slow_first, special, denormal];
-		if compare {
-			self.em.lhz(R_S1, R_CPU, SW);
-			self.em
-				.andi_dot(R_S1, R_S1, !(SW_C0 | SW_C1 | SW_C2 | SW_C3));
-			self.em.fcmpu(0, 0, 1);
-			self.em.mfcr(R_S0);
-			self.em.rlwimi(R_S1, R_S0, 9, 23, 23); // LT -> C0
-			self.em.rlwimi(R_S1, R_S0, 17, 17, 17); // EQ -> C3
-			self.em.sth(R_S1, R_CPU, SW);
-			if m == Mnemonic::Fcomp {
-				self.x87_pop();
-			}
-		} else {
-			// Products of two binary32 normals have at most 48 significant
-			// bits. For sums allow 24 + exponent gap + one carry bit.
-			self.em.lhz(R_S0, R_CPU, CW);
-			self.em.andi_dot(R_S0, R_S0, 0x200);
-			guards.push(self.em.beq_placeholder());
-			if m != Mnemonic::Fmul {
-				self.em.sub(R_S1, R_S6, R_S7);
-				self.em.addi(R_S1, R_S1, 28);
-				self.em.cmplwi(R_S1, 56);
-				guards.push(self.em.bgt_placeholder());
-			}
-			match m {
-				Mnemonic::Fmul => self.em.fmul(0, 0, 1),
-				Mnemonic::Fadd => self.em.fadd(0, 0, 1),
-				Mnemonic::Fsub => self.em.fsub(0, 0, 1),
-				_ => self.em.fsub(0, 1, 0),
-			}
-			// Every nonzero result here is normal in binary64. Leave exact
-			// cancellation and signed zeros to the general rounding path.
-			self.em.stfd(0, R_CPU, OFF_SCRATCH_F64);
-			self.em.lwz(R_S0, R_CPU, OFF_SCRATCH_F64 + 4);
-			self.em.lwz(R_S1, R_CPU, OFF_SCRATCH_F64);
-			self.em.rlwinm_dot(R_S6, R_S0, 12, 21, 31);
-			guards.push(self.em.beq_placeholder());
-			self.em.addi(R_S6, R_S6, 16383 - 1023);
-			self.em.rlwimi(R_S6, R_S0, 16, 16, 16);
-			self.em.slwi(R_S7, R_S0, 11);
-			self.em.oris(R_S7, R_S7, 0x8000);
-			self.em.rlwimi(R_S7, R_S1, 11, 21, 31);
-			self.em.slwi(R_S1, R_S1, 11);
-			self.em.stw(R_S1, R_S5, FPU);
-			self.em.stw(R_S7, R_S5, FPU + 4);
-			self.em.stw(R_S6, R_S5, FPU + 8);
-			// A zero first operand can become nonzero after addition.
-			if m != Mnemonic::Fmul {
-				self.em.lbz(R_S1, R_CPU, TOP);
-				self.em.li(R_S0, TAG_VALID as i16);
-				self.em.add(R_S1, R_CPU, R_S1);
-				self.em.stb(R_S0, R_S1, TAGS);
-			}
+		// Products of two binary32 normals have at most 48 significant
+		// bits. For sums allow 24 + exponent gap + one carry bit.
+		self.em.lhz(R_S0, R_CPU, CW);
+		self.em.andi_dot(R_S0, R_S0, 0x200);
+		guards.push(self.em.beq_placeholder());
+		if m != Mnemonic::Fmul {
+			self.em.sub(R_S1, R_S6, R_S7);
+			self.em.addi(R_S1, R_S1, 28);
+			self.em.cmplwi(R_S1, 56);
+			guards.push(self.em.bgt_placeholder());
+		}
+		match m {
+			Mnemonic::Fmul => self.em.fmul(0, 0, 1),
+			Mnemonic::Fadd => self.em.fadd(0, 0, 1),
+			Mnemonic::Fsub => self.em.fsub(0, 0, 1),
+			_ => self.em.fsub(0, 1, 0),
+		}
+		// Every nonzero result here is normal in binary64. Leave exact
+		// cancellation and signed zeros to the general rounding path.
+		self.em.stfd(0, R_CPU, OFF_SCRATCH_F64);
+		self.em.lwz(R_S0, R_CPU, OFF_SCRATCH_F64 + 4);
+		self.em.lwz(R_S1, R_CPU, OFF_SCRATCH_F64);
+		self.em.rlwinm_dot(R_S6, R_S0, 12, 21, 31);
+		guards.push(self.em.beq_placeholder());
+		self.em.addi(R_S6, R_S6, 16383 - 1023);
+		self.em.rlwimi(R_S6, R_S0, 16, 16, 16);
+		self.em.slwi(R_S7, R_S0, 11);
+		self.em.oris(R_S7, R_S7, 0x8000);
+		self.em.rlwimi(R_S7, R_S1, 11, 21, 31);
+		self.em.slwi(R_S1, R_S1, 11);
+		self.em.stw(R_S1, R_S5, FPU);
+		self.em.stw(R_S7, R_S5, FPU + 4);
+		self.em.stw(R_S6, R_S5, FPU + 8);
+		// A zero first operand can become nonzero after addition.
+		if m != Mnemonic::Fmul {
+			self.em.lbz(R_S1, R_CPU, TOP);
+			self.em.li(R_S0, TAG_VALID as i16);
+			self.em.add(R_S1, R_CPU, R_S1);
+			self.em.stb(R_S0, R_S1, TAGS);
 		}
 		self.x87_finish_memory();
 		let resume = self.em.len();

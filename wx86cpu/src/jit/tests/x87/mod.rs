@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+mod compare;
+mod convert;
+
 use super::{
 	CODE_BASE, CompileOutcome, ContextPpc, CpuState, JitHelpers, Memory, MockHost, PpcVm,
 	STACK_TOP, TEB_ADDR, TestMem, VM_CODE_VA, VM_EXIT_VA, VM_HELPER_MAT_FLAGS_VA, VM_X87_VA,
@@ -402,10 +405,14 @@ fn inline_fld_fild_fst_and_fstp_run_without_helper_and_match_tier0() {
 		let VmStop::Exit(_) = vm.run(VM_CODE_VA, &mut cpu, &mut mem, &block.code, &[]) else {
 			panic!("unexpected fault");
 		};
-		assert_eq!(vm.x87_calls, 0, "expected inline x87 for ({f32_in}, {i32_in}, {f64_in})");
+		assert_eq!(
+			vm.x87_calls, 0,
+			"expected inline x87 for ({f32_in}, {i32_in}, {f64_in})"
+		);
 	}
 
-	// Verify exact tie-to-even / sticky bit / overflow-to-Inf cases for fstp m32.
+	// Verify exact tie-to-even / sticky bit / overflow-to-Inf cases for fstp
+	// m32.
 	for &bits in &[
 		// exact tie, LSB even -> round down (SW_PE, !SW_C1)
 		0x3FFF_8000_0080_0000_0000u128,

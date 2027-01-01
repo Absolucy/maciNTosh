@@ -795,7 +795,7 @@ impl CpuState {
 						MemorySize::Int64 | MemorySize::Float64 => u128::from(mem.read_u64(addr)),
 						_ => read_tbyte(mem, addr),
 					};
-					Some(self.fpu.load_bits(size, raw))
+					Some(self.fpu.load_bits(m, size, raw))
 				} else {
 					None
 				};

@@ -2221,6 +2221,20 @@ fn packed_x87_compare_matches_interpreter_and_retains_fault_state() {
 	let block = table
 		.lookup(CODE_BASE, 0, MEM_SIZE as u32, 0, helpers)
 		.unwrap();
+	let compare_state = |cpu: &CpuState, reference: &CpuState| {
+		assert_eq!(cpu.eip, reference.eip);
+		assert_eq!(cpu.regs, reference.regs);
+		assert_eq!(cpu.get_eflags(), reference.get_eflags());
+		assert_eq!(cpu.tsc, reference.tsc);
+		let (a, b) = (&cpu.fpu, &reference.fpu);
+		assert_eq!(a.regs, b.regs);
+		assert_eq!(a.tags, b.tags);
+		assert_eq!((a.top, a.cw, a.sw_flags), (b.top, b.cw, b.sw_flags));
+		assert_eq!(
+			(a.fip, a.fcs, a.fop, a.fdp, a.fds, a.cr0_npx_state),
+			(b.fip, b.fcs, b.fop, b.fdp, b.fds, b.cr0_npx_state),
+		);
+	};
 	for &(a, b) in &[
 		(0.0, -0.0),
 		(1.25, -1.0),
@@ -2247,20 +2261,20 @@ fn packed_x87_compare_matches_interpreter_and_retains_fault_state() {
 			panic!("unexpected fault")
 		};
 		assert_eq!(exit.next_eip, reference.eip);
-		assert_eq!(cpu.regs, reference.regs);
-		assert_eq!(cpu.get_eflags(), reference.get_eflags());
-		assert_eq!(cpu.fpu.status_word(), reference.fpu.status_word());
-		assert_eq!(cpu.fpu.regs, reference.fpu.regs);
-		assert_eq!(cpu.fpu.tags, reference.fpu.tags);
-		assert_eq!(cpu.fpu.fip, reference.fpu.fip);
-		assert_eq!(cpu.fpu.fdp, reference.fpu.fdp);
-		assert_eq!(cpu.tsc, reference.tsc);
+		compare_state(&cpu, &reference);
 	}
+	mem.write_u32(STACK_TOP + 4, (-3.25f32).to_bits());
+	let mut reference = CpuState::new(STACK_TOP, TEB_ADDR);
 	let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
-	cpu.regs[1] = 0x000F_0000;
-	let VmStop::Fault { iar } =
-		PpcVm::default().run(VM_CODE_VA, &mut cpu, &mut mem, &block.code, &[])
-	else {
+	for c in [&mut reference, &mut cpu] {
+		c.eip = CODE_BASE;
+		c.regs[1] = 0x000F_0000;
+		c.tsc = u64::MAX;
+		c.fpu.push_bits(1 << 79);
+	}
+	reference.step(&mut mem, &mut MockHost::default());
+	let mut vm = PpcVm::default();
+	let VmStop::Fault { iar } = vm.run(VM_CODE_VA, &mut cpu, &mut mem, &block.code, &[]) else {
 		panic!("expected fault on FCOMP")
 	};
 	assert_eq!(
@@ -2272,8 +2286,17 @@ fn packed_x87_compare_matches_interpreter_and_retains_fault_state() {
 			.x86_eip,
 		CODE_BASE + 4
 	);
-	assert_eq!(cpu.fpu.fip, CODE_BASE);
-	assert!(!cpu.fpu.is_empty(0));
+	let ctx = ContextPpc {
+		gpr: vm.gpr,
+		iar: iar - VM_CODE_VA,
+		// SAFETY: CONTEXT contains only numbers.
+		..unsafe { core::mem::zeroed() }
+	};
+	// An external write between the fault and rollback must not change the
+	// value already fetched by FLD.
+	mem.write_u32(STACK_TOP + 4, f32::NAN.to_bits());
+	assert!(rollback_from_ppc_context(&mut cpu, &ctx, &block.faults));
+	compare_state(&cpu, &reference);
 }
 
 #[test]

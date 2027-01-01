@@ -341,12 +341,23 @@ pub(crate) fn compile_for<T: BlockTarget>(
 			}
 			DecodedStep::Insn(ref insn) => {
 				if T::WOWPPC
-					&& insn.mnemonic() == Mnemonic::Fld
-					&& let Some(DecodedStep::Insn(next)) = steps.get(i + 1)
-					&& c.try_x87_pair(insn, next)
+					&& matches!(insn.mnemonic(), Mnemonic::Fild | Mnemonic::Fld)
+					&& let Some(len) = c.try_x87_store_pair(insn, &steps[i + 1..])
 				{
-					i += 2;
+					i += len;
 					continue;
+				}
+				if T::WOWPPC && insn.mnemonic() == Mnemonic::Fld {
+					if let Some(len) = c.try_fld_compare(insn, &steps[i + 1..]) {
+						i += len;
+						continue;
+					}
+					if let Some(DecodedStep::Insn(next)) = steps.get(i + 1)
+						&& c.try_fld_arithmetic(insn, next)
+					{
+						i += 2;
+						continue;
+					}
 				}
 				if insn.mnemonic() == Mnemonic::Mov
 					&& let Some(extra) =
@@ -354,6 +365,13 @@ pub(crate) fn compile_for<T: BlockTarget>(
 				{
 					i += extra + 1;
 					continue;
+				}
+				if insn.mnemonic() == Mnemonic::Test
+					&& let [DecodedStep::Insn(branch)] = &steps[i + 1..]
+					&& c.try_byte_test_branch(insn, branch)
+				{
+					terminated = true;
+					break;
 				}
 				if let Some(DecodedStep::Insn(high)) = steps.get(i + 1)
 					&& matches!(high.mnemonic(), Mnemonic::Adc | Mnemonic::Sbb)

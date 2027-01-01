@@ -93,7 +93,10 @@ pub const CODE_CACHE_BYTES: usize = if cfg!(feature = "wowppc") {
 	DISPATCH_TABLE_LEN / 2 * 256
 };
 
-// Lazy flag opcodes kept in `R_LAZY_OP` (r25).
+// Lazy flag opcodes occupy the low half of `R_LAZY_OP` (r25). During a
+// faultable access in a fused x87 pair, the high half holds the byte
+// distance back to FLD m32 or FILD m32, with bit 15 set for the latter.
+const PENDING_FILD: u16 = 1 << 15;
 pub const LAZY_NONE: u32 = 0;
 pub const LAZY_ADD8: u32 = 1;
 pub const LAZY_ADD16: u32 = 2;
@@ -453,13 +456,26 @@ pub fn rollback_from_ppc_context_with_helper(
 	for i in 0..8 {
 		cpu.regs[i] = ctx.gpr[ppc::x86_gpr(i) as usize];
 	}
+	cpu.eip = faults[idx].x86_eip;
+	let lazy = ctx.gpr[ppc::R_LAZY_OP as usize];
+	// r5 and r6 hold the first address and raw bits even on the unaligned
+	// byte path. The intervening PUSH may already have changed the source.
+	let pending = (lazy >> 16) as u16;
+	if pending != 0 {
+		crate::cpu::fpu::block::recover_load(
+			cpu,
+			pending & PENDING_FILD != 0,
+			cpu.eip.wrapping_sub(u32::from(pending & !PENDING_FILD)),
+			ctx.gpr[ppc::R_S2 as usize],
+			ctx.gpr[ppc::R_S3 as usize],
+		);
+	}
 	cpu.eflags = materialize_flags(
 		ctx.gpr[ppc::R_EFLAGS as usize],
-		ctx.gpr[ppc::R_LAZY_OP as usize],
+		lazy & 0xffff,
 		ctx.gpr[ppc::R_LAZY_LHS as usize],
 		ctx.gpr[ppc::R_LAZY_RHS as usize],
 		ctx.gpr[ppc::R_LAZY_RES as usize],
 	);
-	cpu.eip = faults[idx].x86_eip;
 	true
 }

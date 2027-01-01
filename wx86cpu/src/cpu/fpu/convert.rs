@@ -4,14 +4,25 @@ use super::{
 	FpuState, SW_C1, SW_DE, SW_IE, SW_PE, SW_SF, X87_BIAS, X87_INDEFINITE_BITS, f32_to_x87_bits,
 	f64_to_x87, i32_to_x87_bits, x87_bits_to_f32, x87_to_f64,
 };
-use iced_x86::MemorySize;
+use iced_x86::{MemorySize, Mnemonic};
 use rustc_apfloat::{Float, Round, Status, ieee::X87DoubleExtended};
 
 const BIAS_DIFF: u32 = X87_BIAS - 1023;
 const FRACTION: u64 = (1 << 52) - 1;
 
 impl FpuState {
-	pub(super) fn load_bits(&mut self, size: MemorySize, raw: u128) -> u128 {
+	// FCOM(P) reports invalid before a denormal memory operand when
+	// ST(0) is NaN. Do not clear a sticky DE from an earlier instruction.
+	fn denormal_operand(&mut self, op: Mnemonic) {
+		if matches!(op, Mnemonic::Fcom | Mnemonic::Fcomp)
+			&& (self.is_empty(0) || self.st(0).is_nan())
+		{
+			return;
+		}
+		self.sw_flags |= SW_DE;
+	}
+
+	pub(super) fn load_bits(&mut self, op: Mnemonic, size: MemorySize, raw: u128) -> u128 {
 		let (bits, status) = match size {
 			MemorySize::Int16 => return i32_to_x87_bits(i32::from(raw as i16)),
 			MemorySize::Int32 => return i32_to_x87_bits(raw as i32),
@@ -22,7 +33,7 @@ impl FpuState {
 			}
 			MemorySize::Float32 => {
 				if (1..0x0080_0000).contains(&(raw as u32 & 0x7fff_ffff)) {
-					self.sw_flags |= SW_DE;
+					self.denormal_operand(op);
 				}
 				f32_to_x87_bits(raw as u32)
 			}
@@ -37,7 +48,7 @@ impl FpuState {
 					if raw as u64 & FRACTION == 0 {
 						return sign;
 					}
-					self.sw_flags |= SW_DE;
+					self.denormal_operand(op);
 				}
 				let (v, status) = f64_to_x87(raw as u64);
 				(v.to_bits(), status)

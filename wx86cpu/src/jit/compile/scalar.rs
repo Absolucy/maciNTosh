@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-use super::{BlockCompiler, BlockTarget, DecodedStep, reg_base_idx, reg_width};
+use super::{BlockCompiler, BlockTarget, DecodedStep, is_high_byte, reg_base_idx, reg_width};
 use crate::{
 	cpu::alu::Width,
 	jit::{
-		LAZY_ADD32, LAZY_DEC32, LAZY_INC32, LAZY_LOGIC32, LAZY_SUB32,
+		LAZY_ADD32, LAZY_DEC32, LAZY_INC32, LAZY_LOGIC8, LAZY_LOGIC32, LAZY_SUB32,
 		ppc::{R_EAX, R_LAZY_LHS, R_LAZY_RES, R_LAZY_RHS, R_S0, R_S4, x86_gpr},
 	},
 };
@@ -17,6 +17,53 @@ fn gpr(reg: Register) -> Option<u8> {
 }
 
 impl<T: BlockTarget> BlockCompiler<'_, T> {
+	/// Fuse TEST r8, imm8 with a terminal JE/JNE. CR0.EQ comes directly
+	/// from the mask. Preserve the byte result for flags at either exit.
+	pub(super) fn try_byte_test_branch(
+		&mut self,
+		test: &Instruction,
+		branch: &Instruction,
+	) -> bool {
+		let reg = test.op0_register();
+		if test.op1_kind() != OpKind::Immediate8
+			|| test.op0_kind() != OpKind::Register
+			|| reg_width(reg) != Width::B8
+			|| !matches!(branch.mnemonic(), Mnemonic::Je | Mnemonic::Jne)
+		{
+			return false;
+		}
+		let Some(idx) = reg_base_idx(reg) else {
+			return false;
+		};
+		let mask = test.immediate8();
+		let shift = if is_high_byte(reg) { 8 } else { 0 };
+		if mask != 0 && mask.leading_zeros() + mask.trailing_zeros() == mask.count_zeros() {
+			self.em.rlwinm_dot(
+				R_LAZY_RES,
+				x86_gpr(idx),
+				(32 - shift) & 31,
+				24 + mask.leading_zeros() as u8,
+				31 - mask.trailing_zeros() as u8,
+			);
+		} else {
+			self.em
+				.andi_dot(R_LAZY_RES, x86_gpr(idx), u16::from(mask) << shift);
+			if shift != 0 {
+				self.em.srwi(R_LAZY_RES, R_LAZY_RES, shift);
+			}
+		}
+		self.set_lazy_op(LAZY_LOGIC8);
+		let taken = if branch.mnemonic() == Mnemonic::Je {
+			self.em.beq_placeholder()
+		} else {
+			self.em.bne_placeholder()
+		};
+		self.emit_chain_exit(branch.next_ip32());
+		self.em.patch_here(taken);
+		self.emit_chain_exit(branch.near_branch32());
+		true
+	}
+
 	// A HIGHLOW operand might happen to be a mask at the preferred base.
 	// Leave it on the relocation-aware path.
 	fn literal(&self, instr: &Instruction) -> Option<u32> {

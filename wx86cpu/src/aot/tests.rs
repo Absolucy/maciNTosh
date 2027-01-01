@@ -1147,8 +1147,17 @@ int __stdcall entry(void) {
 	#[cfg(feature = "wowppc")]
 	{
 		let opt = dll_pe.optional_header();
-		let hdr = crate::wowppc::sidecar::file_header(&dll_raw).expect("valid block archive");
+		let mut hdr = crate::wowppc::sidecar::file_header(&dll_raw).expect("valid block archive");
 		let flags = AOT_FLAG_WOWPPC | super::AOT_FLAG_BLOCKS;
+		assert_eq!(hdr.version, super::BLOCK_VERSION);
+		for version in 3..=super::BLOCK_VERSION + 1 {
+			hdr.version = version;
+			assert_eq!(
+				mapped_fp.matches_target(&hdr, pe.image_base, flags),
+				(4..=super::BLOCK_VERSION).contains(&version)
+			);
+		}
+		hdr.version = super::BLOCK_VERSION;
 		assert!(mapped_fp.matches_target(&hdr, pe.image_base, flags));
 		assert!(!mapped_fp.matches_target(&hdr, pe.image_base, AOT_FLAG_WOWPPC));
 		assert_eq!(hdr.entry_count as usize, count);

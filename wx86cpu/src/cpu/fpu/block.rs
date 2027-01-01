@@ -134,6 +134,22 @@ pub(crate) fn encode(instr: &Instruction) -> i16 {
 	(bits | m) as i16
 }
 
+/// Retire the first instruction of a fused pair on a later memory fault.
+pub(crate) fn recover_load(cpu: &mut super::CpuState, integer: bool, ip: u32, addr: u32, bits: u32) {
+	let (op, size) = if integer {
+		(Mnemonic::Fild, MemorySize::Int32)
+	} else {
+		(Mnemonic::Fld, MemorySize::Float32)
+	};
+	let value = cpu.fpu.load_bits(op, size, u128::from(bits));
+	cpu.fpu.push_bits(value);
+	cpu.fpu.fip = ip;
+	cpu.fpu.fcs = cpu.cs;
+	cpu.fpu.fdp = addr;
+	cpu.fpu.fds = cpu.ds;
+	cpu.tsc = cpu.tsc.wrapping_add(1);
+}
+
 #[cfg(any(
 	test,
 	all(feature = "wowppc", target_arch = "powerpc", target_os = "windows")
@@ -174,7 +190,7 @@ pub(crate) extern "C" fn execute(
 		cpu.fpu.fdp = addr_or_flags;
 		cpu.fpu.fds = cpu.ds;
 		let raw = u128::from(lo) | u128::from(hi) << 32 | u128::from(ext) << 64;
-		Some(cpu.fpu.load_bits(size, raw))
+		Some(cpu.fpu.load_bits(m, size, raw))
 	} else {
 		if reads_flags(m) || writes_flags(m) {
 			cpu.eflags = addr_or_flags;
