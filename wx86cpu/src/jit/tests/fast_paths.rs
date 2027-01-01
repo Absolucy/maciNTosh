@@ -1489,14 +1489,17 @@ fn xp_sp1_msvcrt_heap_exports_forward_to_native_heap_with_cdecl_pop() {
 	mem.write_u32(msvcrt_base + 0x4D3B0, 1); // __active_heap = __SYSTEM_HEAP
 	mem.write_u32(msvcrt_base + 0x4C804, 0); // _newmode = 0
 
-	// 1. malloc(48) and malloc(0) -> RtlAllocateHeap(_crtheap, 0, size_or_1), cdecl pop=4
-	for (req, expected_sz) in [(48u32, 48u32), (0, 1)] {
-		let (cpu, stop, vm) = h.call_vm(
-			&mut mem,
-			FastExport::MsvcrtMalloc(msvcrt_base),
-			&[req],
-			|_, vm| vm.heap_ret = 0x2000_0040,
-		);
+	// realloc(NULL, n) uses malloc(n), including the one-byte minimum.
+	let malloc = FastExport::MsvcrtMalloc(msvcrt_base);
+	let realloc = FastExport::MsvcrtRealloc(msvcrt_base);
+	for (kind, request, expected_sz) in [
+		(malloc, &[48][..], 48),
+		(malloc, &[0][..], 1),
+		(realloc, &[0, 64][..], 64),
+		(realloc, &[0, 0][..], 1),
+		(realloc, &[0, 0xFFFF_FFE0][..], 0xFFFF_FFE0),
+	] {
+		let (cpu, stop, vm) = h.call_vm(&mut mem, kind, request, |_, vm| vm.heap_ret = 0x2000_0040);
 		assert!(matches!(stop, VmStop::Exit(e) if e.reason == EXIT_UNSIMULATE));
 		assert_eq!(vm.heap_calls.len(), 1);
 		let (desc, _, pop, _, args) = vm.heap_calls[0];
@@ -1504,31 +1507,23 @@ fn xp_sp1_msvcrt_heap_exports_forward_to_native_heap_with_cdecl_pop() {
 		assert_eq!(pop, 4);
 		assert_eq!(&args[..3], &[crtheap, 0, expected_sz]);
 		assert_eq!(cpu.regs[REG_EAX], 0x2000_0040);
+		assert_eq!(cpu.regs[REG_ESP], STACK_TOP - 0x40 + 4);
 	}
 
-	// 2. free(ptr) -> RtlFreeHeap(_crtheap, 0, ptr), free(NULL) returns inline
-	let (_, stop, vm) = h.call_vm(
-		&mut mem,
-		FastExport::MsvcrtFree(msvcrt_base),
-		&[0x1234_5678],
-		|_, _| {},
-	);
+	// free(ptr) -> RtlFreeHeap(_crtheap, 0, ptr), free(NULL) returns inline
+	let free = FastExport::MsvcrtFree(msvcrt_base);
+	let (_, stop, vm) = h.call_vm(&mut mem, free, &[0x1234_5678], |_, _| {});
 	assert!(matches!(stop, VmStop::Exit(e) if e.reason == EXIT_UNSIMULATE));
 	assert_eq!(vm.heap_calls.len(), 1);
 	assert_eq!(vm.heap_calls[0].0, heap_addrs.rtl_free_heap);
 	assert_eq!(vm.heap_calls[0].2, 4);
 	assert_eq!(&vm.heap_calls[0].4[..3], &[crtheap, 0, 0x1234_5678]);
 
-	let (_, stop, vm) = h.call_vm(
-		&mut mem,
-		FastExport::MsvcrtFree(msvcrt_base),
-		&[0],
-		|_, _| {},
-	);
+	let (_, stop, vm) = h.call_vm(&mut mem, free, &[0], |_, _| {});
 	assert!(matches!(stop, VmStop::Exit(e) if e.reason == EXIT_UNSIMULATE));
 	assert!(vm.heap_calls.is_empty());
 
-	// 3. calloc(5, 12) -> RtlAllocateHeap(_crtheap, HEAP_ZERO_MEMORY, 60)
+	// calloc(5, 12) -> RtlAllocateHeap(_crtheap, HEAP_ZERO_MEMORY, 60)
 	let (_, stop, vm) = h.call_vm(
 		&mut mem,
 		FastExport::MsvcrtCalloc(msvcrt_base),
@@ -1541,28 +1536,54 @@ fn xp_sp1_msvcrt_heap_exports_forward_to_native_heap_with_cdecl_pop() {
 	assert_eq!(vm.heap_calls[0].2, 4);
 	assert_eq!(&vm.heap_calls[0].4[..3], &[crtheap, 8, 60]);
 
-	// 4. realloc(ptr, 96) -> RtlReAllocateHeap(_crtheap, 0, ptr, 96)
-	let (_, stop, vm) = h.call_vm(
-		&mut mem,
-		FastExport::MsvcrtRealloc(msvcrt_base),
-		&[0x1234_5678, 96],
-		|_, _| {},
-	);
+	// realloc(ptr, 96) -> RtlReAllocateHeap(_crtheap, 0, ptr, 96)
+	let (cpu, stop, vm) = h.call_vm(&mut mem, realloc, &[0x1234_5678, 96], |_, vm| {
+		vm.heap_ret = 0x2000_0100;
+	});
 	assert!(matches!(stop, VmStop::Exit(e) if e.reason == EXIT_UNSIMULATE));
 	assert_eq!(vm.heap_calls.len(), 1);
 	assert_eq!(vm.heap_calls[0].0, heap_addrs.rtl_reallocate_heap);
 	assert_eq!(vm.heap_calls[0].2, 4);
 	assert_eq!(&vm.heap_calls[0].4[..4], &[crtheap, 0, 0x1234_5678, 96]);
+	assert_eq!(cpu.regs[REG_EAX], 0x2000_0100);
+	assert_eq!(cpu.regs[REG_ESP], STACK_TOP - 0x40 + 4);
 
-	// 5. Bail cases: SBH active (__active_heap == 3), _newmode != 0, huge size,
-	//    realloc(NULL, ...) and realloc(p, 0).
+	// realloc(p, 0) ignores _newmode and returns NULL even when the bridge
+	// exits directly to the dispatcher after a successful RtlFreeHeap.
+	for (newmode, flush) in [(0, false), (1, false), (0, true)] {
+		mem.write_u32(msvcrt_base + 0x4C804, newmode);
+		let (cpu, stop, vm) = h.call_vm(&mut mem, realloc, &[0x1234_5678, 0], |cpu, vm| {
+			cpu.regs[REG_EAX] = 0xDEAD_BEEF;
+			vm.heap_ret = 1;
+			vm.heap_flush_bail = flush;
+		});
+		let reason = if flush {
+			EXIT_DISPATCH
+		} else {
+			EXIT_UNSIMULATE
+		};
+		assert!(matches!(stop, VmStop::Exit(e) if e.reason == reason));
+		assert_eq!(vm.heap_calls.len(), 1);
+		let (desc, _, pop, _, args) = vm.heap_calls[0];
+		assert_eq!(desc, heap_addrs.rtl_free_heap);
+		assert_eq!(pop, 4);
+		assert_eq!(&args[..3], &[crtheap, 0, 0x1234_5678]);
+		assert_eq!(cpu.regs[REG_EAX], 0);
+		assert_eq!(cpu.regs[REG_ESP], STACK_TOP - 0x40 + 4);
+	}
+
+	// SBH, new-handler and oversized requests require the original CRT.
 	for (label, kind, args, active_heap, newmode) in [
-		("sbh_malloc", FastExport::MsvcrtMalloc(msvcrt_base), &[32u32][..], 3, 0),
-		("newmode_malloc", FastExport::MsvcrtMalloc(msvcrt_base), &[32][..], 1, 1),
-		("huge_malloc", FastExport::MsvcrtMalloc(msvcrt_base), &[0xFFFF_FFE1][..], 1, 0),
-		("sbh_free", FastExport::MsvcrtFree(msvcrt_base), &[0x1000][..], 3, 0),
-		("realloc_null", FastExport::MsvcrtRealloc(msvcrt_base), &[0, 32][..], 1, 0),
-		("realloc_zero", FastExport::MsvcrtRealloc(msvcrt_base), &[0x1000, 0][..], 1, 0),
+		("sbh_malloc", malloc, &[32][..], 3, 0),
+		("newmode_malloc", malloc, &[32][..], 1, 1),
+		("huge_malloc", malloc, &[0xFFFF_FFE1][..], 1, 0),
+		("sbh_free", free, &[0x1000][..], 3, 0),
+		("sbh_alloc", realloc, &[0, 32][..], 3, 0),
+		("sbh_release", realloc, &[0x1000, 0][..], 3, 0),
+		("newmode_alloc", realloc, &[0, 0][..], 1, 1),
+		("newmode_resize", realloc, &[0x1000, 32][..], 1, 1),
+		("huge_alloc", realloc, &[0, 0xFFFF_FFE1][..], 1, 0),
+		("huge_resize", realloc, &[0x1000, 0xFFFF_FFE1][..], 1, 0),
 	] {
 		mem.write_u32(msvcrt_base + 0x4D3B0, active_heap);
 		mem.write_u32(msvcrt_base + 0x4C804, newmode);
@@ -1572,6 +1593,15 @@ fn xp_sp1_msvcrt_heap_exports_forward_to_native_heap_with_cdecl_pop() {
 			"{label}"
 		);
 		assert!(vm.heap_calls.is_empty(), "{label}");
+	}
+
+	mem.write_u32(msvcrt_base + 0x4D3B0, 1);
+	mem.write_u32(msvcrt_base + 0x4C804, 0);
+	mem.write_u8(crtheap + 0x586, 2); // LFH
+	for args in [[0, 64], [0x1000, 0]] {
+		let (_, stop, vm) = h.call_vm(&mut mem, realloc, &args, |_, _| {});
+		assert!(matches!(stop, VmStop::Exit(e) if e.reason == EXIT_INTERPRET));
+		assert!(vm.heap_calls.is_empty());
 	}
 }
 

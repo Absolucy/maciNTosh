@@ -39,7 +39,7 @@ macro_rules! counters {
 
 counters!(
 	FULL, LINK, FLSH, INVA, RYLD, WYLD, FAUL, RETR, FORC, FALL, LOST, PROB, SIDE, MISS, CHNK, COMP,
-	SKIP, RACE, FAIL, LLVM, PTIM, ATIM, JTIM, ITIM, AINS, JINS, ABYT, JBYT
+	SKIP, RACE, FAIL, LLVM, PTIM, ATIM, JTIM, ITIM, AINS, JINS, ABYT, JBYT, RIDX, REST
 );
 
 pub(crate) static EXITS: [Counter; 7] = [const { Counter(AtomicU32::new(0)) }; 7];
@@ -115,10 +115,23 @@ pub(crate) struct Recording {
 	hot: Vec<Block>,
 	cold: Vec<Block>,
 	high_water: usize,
+	live_blocks: u32,
+	peak_blocks: u32,
+	longest_probe: u32,
+	total_probes: u32,
 	batch: Batch,
 }
 
 impl Recording {
+	// Only count new keys. Each insertion probes exactly the same slots as
+	// a subsequent successful lookup until the table is cleared.
+	pub fn dispatch_insert(&mut self, blocks: usize, probes: usize) {
+		self.live_blocks = blocks as u32;
+		self.peak_blocks = self.peak_blocks.max(self.live_blocks);
+		self.longest_probe = self.longest_probe.max(probes as u32);
+		self.total_probes += probes as u32;
+	}
+
 	pub fn installed_at(
 		&mut self,
 		eip: u32,
@@ -201,6 +214,7 @@ impl Recording {
 
 	pub fn reset_cache(&mut self) {
 		self.drain_cache();
+		self.live_blocks = 0;
 		self.hot.clear();
 		self.cold.clear();
 		self.high_water = 0;
@@ -231,6 +245,16 @@ impl Recording {
 		force: bool,
 	) -> Vec<Record> {
 		self.drain_cache();
+		// Preserve the peak even when a capacity flush preceded the checkpoint.
+		self.batch.push(
+			b"SLOT",
+			self.peak_blocks,
+			self.longest_probe,
+			self.total_probes,
+		);
+		self.peak_blocks = self.live_blocks;
+		self.longest_probe = 0;
+		self.total_probes = 0;
 		for (i, slot) in self.native.iter().enumerate() {
 			if slot.load(Relaxed) != 0 {
 				self.batch
@@ -278,6 +302,18 @@ impl Recording {
 mod tests {
 	use super::Recording;
 	use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+	#[test]
+	fn dispatch_peaks_survive_flushes_within_a_checkpoint() {
+		let mut p = Recording::default();
+		p.dispatch_insert(1, 1);
+		p.dispatch_insert(2, 2);
+		p.reset_cache();
+		p.dispatch_insert(1, 1);
+		let slot = u32::from_le_bytes(*b"SLOT");
+		assert!(p.snapshot(1, None, None, false).contains(&[slot, 2, 2, 4]));
+		assert!(p.snapshot(2, None, None, false).contains(&[slot, 1, 0, 0]));
+	}
 
 	#[test]
 	fn shared_probes_have_their_own_pc_buckets() {

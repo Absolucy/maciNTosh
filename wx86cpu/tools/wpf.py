@@ -14,7 +14,7 @@ from pathlib import Path
 
 ROW = struct.Struct("<4sIII")
 TIERS = ("AOT", "JIT", "NAT", "RETN", "INDR")
-EXITS = ("dispatch", "budget", "chain", "interpret", "BOP", "unsimulate")
+EXITS = ("dispatch", "budget", "chain", "interpret", "BOP", "unsimulate", "native_exc")
 TIMES = {"PTIM": "image probes", "ATIM": "packed lookup", "JTIM": "compile", "ITIM": "install"}
 HERE = Path(__file__).resolve().parent
 
@@ -197,6 +197,7 @@ def report(path, symbols, args):
     hotspots = collections.Counter()
     sites = collections.Counter()
     calls = collections.Counter()
+    peak_blocks = longest_probe = 0
     elapsed = 0
     cpu = None
     by_module = collections.Counter()
@@ -229,6 +230,9 @@ def report(path, symbols, args):
                     hotspots[f"{tag} shared dispatch{offset}"] += n
                 elif tag == "NAT":
                     hotspots[f"NAT {symbols.lookup(a)}"] += n
+                elif tag == "SLOT":
+                    peak_blocks = max(peak_blocks, a)
+                    longest_probe = max(longest_probe, b)
                 elif tag == "SITE":
                     sites[guest(modules, a)] += n
                 elif tag == "EXIT":
@@ -253,11 +257,14 @@ def report(path, symbols, args):
     for label, keys in [
         ("AOT", "PROB SIDE CHNK MISS AINS ABYT LLVM"),
         ("JIT", "COMP SKIP JINS JBYT LINK RACE FAIL"),
-        ("Cache", "INVA FLSH FULL RYLD WYLD"),
+        ("Cache", "INVA FLSH FULL RIDX REST RYLD WYLD"),
         ("Fallback", "FALL LOST FORC FAUL RETR"),
         ("Exits", " ".join(EXITS)),
     ]:
         print(f"{label:9} " + "  ".join(f"{k} {stats[k]:,}" for k in keys.split()))
+    if peak_blocks:
+        mean = ratio(stats["SLOT"], stats["AINS"] + stats["JINS"])
+        print(f"Dispatch  peak live blocks {peak_blocks:,}  probes per install {mean}  longest {longest_probe:,}")
     print("Wall ms   " + "  ".join(f"{label} {stats[k]*1000/hz:,.2f}" for k, label in TIMES.items()))
     ranking("Guest modules by share of captured samples", by_module, args.top, total)
     ranking("Hot PCs by share of captured samples", hotspots, args.top, total)

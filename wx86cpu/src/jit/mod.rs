@@ -36,9 +36,8 @@ use crate::cpu::{
 };
 use core::{ffi::c_void, mem::offset_of};
 
-// XP also translates the retail x86 system DLLs. Give its working set
-// room for the full BYOND + system DLL footprint without capacity flushes.
-pub(crate) const WOWPPC_DISPATCH_BITS: u32 = 17;
+// Keep the XP block index to half of the Sawtooth G4's 1 MiB L2.
+const WOWPPC_DISPATCH_BITS: u32 = 16;
 pub const DISPATCH_TABLE_BITS: u32 = if cfg!(feature = "wowppc") {
 	WOWPPC_DISPATCH_BITS
 } else {
@@ -60,7 +59,7 @@ pub(crate) const RETURN_SLOTS: usize = if cfg!(any(test, feature = "wowppc")) {
 	0
 };
 pub(crate) const INDIRECT_SLOTS: usize = if cfg!(any(test, feature = "wowppc")) {
-	512
+	256
 } else {
 	0
 };

@@ -113,7 +113,7 @@ pub unsafe extern "C" fn wowppc_fast_heap_handler(
 //   - r3..r7  = up to 5 x86 stdcall arguments (preserved untouched until bctrl)
 //   - r8      = native PPC ntdll.dll function descriptor ({ code_va, toc_va })
 //   - r9      = x86 entry_eip (used as ExceptionAddress if native SEH escapes)
-//   - r10     = pop_bytes ((argc + 1) * 4)
+//   - r10     = pop_bytes (low 15 bits), sign bit forces a zero return
 //   - r11     = x86 ret_eip (loaded from [R_ESP + 0] in the JIT stub)
 //   - r13     = TEB, r14..r31 = JIT registers, r2 = wowppc.dll TOC
 //   - JIT_LOCK reader lock held, cpu.jit_in_code == IN_JIT (1)
@@ -184,15 +184,19 @@ global_asm!(
 	// Normal return: restore wowppc TOC, in_native_call, and x86 stack limits.
 	"lwz 2, 56(1)",
 	"lwz 11, 84(1)",
+	"lwz 5, 64(1)",
 	"li 0, 0",
 	"stw 0, {off_thr_incall}(11)",
 	"lwz 9, 76(1)",
 	"lwz 10, 80(1)",
+	// A negative pop count requests NULL instead of RtlFreeHeap's BOOL.
+	"srawi 0, 5, 31",
+	"rlwinm 5, 5, 0, 17, 31",
 	"stw 9, {off_teb_sb}(13)",
 	"stw 10, {off_teb_sl}(13)",
-	// Commit x86 return value (EAX) and stdcall stack pop (ESP).
-	"mr 14, 3",
-	"lwz 5, 64(1)",
+	// Commit both results before a cache flush or suspend can send us
+	// directly to the dispatcher.
+	"andc 14, 3, 0",
 	"add 18, 18, 5",
 	// Relock JIT_LOCK reader lock.
 	"lwz 11, {off_fast_sc_ctx}(22)",

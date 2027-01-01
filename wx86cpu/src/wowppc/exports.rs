@@ -1307,18 +1307,28 @@ unsafe extern "C" fn sim_loop_body(raw_arg: *mut c_void) {
 		} else {
 			let cache = unsafe { (*core::ptr::addr_of!(JIT_CACHE)).as_ref() };
 			if let Some(cache) = cache
-				&& let Some(entry) = cache.lookup(eip)
+				&& let Some((entry, restore)) = cache.lookup_for_dispatch(eip)
 			{
 				let generation = cache.generation();
-				if let Some((expected, slot, target)) = chain
-					&& target == eip
-					&& expected == generation
-				{
+				let patch =
+					chain.filter(|&(expected, _, target)| target == eip && expected == generation);
+				if restore || patch.is_some() {
 					JIT_LOCK.unlock_read();
 					unsafe {
 						lock_write_nt();
 						if let Some(cache) = (*core::ptr::addr_of_mut!(JIT_CACHE)).as_mut() {
-							cache.patch_chain_slot(expected, slot, eip, entry, flush_icache_range);
+							if restore {
+								cache.restore_index(generation, eip, entry);
+							}
+							if let Some((expected, slot, _)) = patch {
+								cache.patch_chain_slot(
+									expected,
+									slot,
+									eip,
+									entry,
+									flush_icache_range,
+								);
+							}
 						}
 					}
 					JIT_LOCK.unlock_write();

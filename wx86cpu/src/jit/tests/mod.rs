@@ -490,7 +490,8 @@ impl PpcVm {
 				];
 				let desc = self.gpr[8];
 				let entry_eip = self.gpr[9];
-				let pop_bytes = self.gpr[10];
+				let pop_bytes = self.gpr[10] & i16::MAX as u32;
+				let zero_return = (self.gpr[10] as i32) < 0;
 				let ret_eip = self.gpr[11];
 				self.heap_calls
 					.push((desc, entry_eip, pop_bytes, ret_eip, args));
@@ -506,7 +507,8 @@ impl PpcVm {
 					self.gpr[5] = 0;
 					self.pc = VM_EXIT_VA;
 				} else {
-					self.gpr[crate::jit::ppc::R_EAX as usize] = self.heap_ret;
+					self.gpr[crate::jit::ppc::R_EAX as usize] =
+						if zero_return { 0 } else { self.heap_ret };
 					self.gpr[crate::jit::ppc::R_ESP as usize] =
 						self.gpr[crate::jit::ppc::R_ESP as usize].wrapping_add(pop_bytes);
 					self.gpr[3] = ret_eip;

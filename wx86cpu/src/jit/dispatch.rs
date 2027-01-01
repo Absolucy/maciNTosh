@@ -18,21 +18,22 @@ pub(super) enum ProbeMode {
 pub(super) fn emit_probe(em: &mut PpcEmitter, bits: u32, mode: ProbeMode) {
 	let l1 = match mode {
 		ProbeMode::GlobalOnly => None,
-		ProbeMode::Return => (RETURN_SLOTS != 0).then_some((OFF_RETURNS, RETURN_SLOTS, 9u8)),
-		ProbeMode::Indirect => (INDIRECT_SLOTS != 0).then_some((OFF_INDIRECTS, INDIRECT_SLOTS, 10u8)),
+		ProbeMode::Return => (RETURN_SLOTS != 0).then_some((OFF_RETURNS, RETURN_SLOTS)),
+		ProbeMode::Indirect => (INDIRECT_SLOTS != 0).then_some((OFF_INDIRECTS, INDIRECT_SLOTS)),
 	};
+	// Guest targets are byte addresses. Form the scaled index alongside the
+	// budget check. The non-recording add leaves CR0 intact for ble.
+	if let Some((_, slots)) = l1 {
+		em.rlwinm(R_S5, R_S0, 3, 29 - slots.ilog2() as u8, 28);
+	}
 	em.addic_dot(R_BUDGET, R_BUDGET, -1);
+	if l1.is_some() {
+		em.add(R_S5, R_CPU, R_S5);
+	}
 	let miss_budget = em.ble_placeholder();
-	if let Some((table_off, slots, shift)) = l1 {
-		// Predict the native continuation in a small per-thread L1 cache
-		// before probing the global dispatch table. XOR-folding avoids
-		// power-of-two aliasing; empty tags never hash to their own slot.
+	if let Some((table_off, _)) = l1 {
 		// Load the target and move it to CTR before the tag compare to hide
 		// CTR latency on MPC7400.
-		em.srwi(R_S5, R_S0, shift);
-		em.xor(R_S5, R_S0, R_S5);
-		em.rlwinm(R_S5, R_S5, 3, 29 - slots.ilog2() as u8, 28);
-		em.add(R_S5, R_CPU, R_S5);
 		em.lwz(R_S3, R_S5, table_off + 4);
 		em.lwz(R_S4, R_S5, table_off);
 		em.mtctr(R_S3);
@@ -53,7 +54,7 @@ pub(super) fn emit_probe(em: &mut PpcEmitter, bits: u32, mode: ProbeMode) {
 	em.cmpwi(R_S3, 0);
 	let miss_empty = em.beq_placeholder();
 	em.cmpw(R_S4, R_S0);
-	if let Some((table_off, _, _)) = l1 {
+	if let Some((table_off, _)) = l1 {
 		let collision = em.bne_placeholder();
 		em.stw(R_S0, R_S5, table_off);
 		em.stw(R_S3, R_S5, table_off + 4);
@@ -63,7 +64,14 @@ pub(super) fn emit_probe(em: &mut PpcEmitter, bits: u32, mode: ProbeMode) {
 		em.beqctr_taken();
 	}
 
-	em.addi(R_S1, R_S1, 8);
+	if cfg!(feature = "wowppc") {
+		// Byte offset for find_slot's odd stride. The offset is aligned, so
+		// the low three EIP bits cannot carry and are masked off below.
+		em.ori(R_S2, R_S0, 8);
+		em.add(R_S1, R_S1, R_S2);
+	} else {
+		em.addi(R_S1, R_S1, 8);
+	}
 	em.rlwinm(R_S1, R_S1, 0, mb, 28);
 	em.b_to(probe);
 

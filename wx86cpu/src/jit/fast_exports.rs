@@ -1339,7 +1339,7 @@ impl StubBuilder {
 	/// - `r3..r7` (`R_S0..R_S4`): up to 5 x86 stdcall arguments
 	/// - `r8` (`R_S5`): native PPC `ntdll.dll` descriptor pointer
 	/// - `r9` (`R_S6`): x86 `entry_eip`
-	/// - `r10` (`R_S7`): `pop_bytes = (argc + 1) * 4`
+	/// - `r10` (`R_S7`): low 15 bits are bytes to pop, sign bit forces EAX = 0
 	/// - `r11` (`R_S8`): x86 `ret_eip` (from `[R_ESP + 0]`)
 	fn emit_native_heap_call(
 		&mut self,
@@ -1465,11 +1465,26 @@ impl StubBuilder {
 		}
 	}
 
+	fn guard_msvcrt_size(&mut self, size: u8) {
+		const MAX_HEAP_REQ: u32 = 0xFFFF_FFE0;
+		self.em.li32(R_S5, MAX_HEAP_REQ);
+		self.em.cmplw(size, R_S5);
+		let too_big = self.em.bgt_placeholder();
+		self.cold_exits.push(too_big);
+	}
+
+	fn emit_msvcrt_min_size(&mut self) {
+		self.em.cmpwi(R_S2, 0);
+		let nz = self.em.bne_placeholder();
+		self.em.li(R_S2, 1);
+		self.em.patch_here(nz);
+	}
+
 	/// Fast path for retail XP SP1 `msvcrt.dll` (`TimeDateStamp 0x3d6dfa27`,
-	/// `SizeOfImage 0x53000`) `malloc`/`free`/`calloc`/`realloc` when
-	/// `__active_heap == 1` (`__SYSTEM_HEAP`) and `_newmode == 0`. Bypasses
-	/// `_SEH_prolog`/`_SEH_epilog` and forwards straight to `..wowppc_fast_heap`
-	/// with `cdecl` `pop_bytes = 4`.
+	/// `SizeOfImage 0x53000`) `malloc`/`free`/`calloc`/`realloc` on the system
+	/// heap with `_newmode == 0` for allocations and resizes. Bypasses
+	/// `_SEH_prolog`/`_SEH_epilog` and forwards straight to
+	/// `..wowppc_fast_heap` with `cdecl` `pop_bytes = 4`.
 	fn emit_msvcrt_heap_call(
 		&mut self,
 		msvcrt_base: u32,
@@ -1478,67 +1493,72 @@ impl StubBuilder {
 	) -> DispatchFixup {
 		const RVA_CRTHEAP: u32 = 0x4D3AC;
 		const RVA_NEWMODE: u32 = 0x4C804;
-		const MAX_HEAP_REQ: u32 = 0xFFFF_FFE0;
 		const HEAP_ZERO_MEMORY: i16 = 8;
 
 		self.guard_aligned(R_ESP);
+		self.fault();
+		self.em.lwz(R_S2, R_ESP, 4);
+		self.em.li(R_S7, 4); // cdecl: pop return address only
 
 		let mut free_null_ret = None;
-		let (desc_va, flags, check_newmode) = match op {
-			MsvcrtHeapOp::Malloc => {
-				self.fault();
-				self.em.lwz(R_S2, R_ESP, 4);
-				self.em.li32(R_S5, MAX_HEAP_REQ);
-				self.em.cmplw(R_S2, R_S5);
-				let too_big = self.em.bgt_placeholder();
-				self.cold_exits.push(too_big);
-				self.em.cmpwi(R_S2, 0);
-				let nz = self.em.bne_placeholder();
-				self.em.li(R_S2, 1);
-				self.em.patch_here(nz);
-				(heap.rtl_allocate_heap, 0i16, true)
+		let mut skip_newmode = None;
+		let desc_va = match op {
+			MsvcrtHeapOp::Malloc | MsvcrtHeapOp::Calloc => {
+				if matches!(op, MsvcrtHeapOp::Calloc) {
+					self.fault();
+					self.em.lwz(R_S3, R_ESP, 8);
+					self.em.mullw(R_S2, R_S2, R_S3);
+				}
+				self.guard_msvcrt_size(R_S2);
+				self.emit_msvcrt_min_size();
+				Some(heap.rtl_allocate_heap)
 			}
 			MsvcrtHeapOp::Free => {
-				self.fault();
-				self.em.lwz(R_S2, R_ESP, 4);
 				self.em.cmpwi(R_S2, 0);
 				free_null_ret = Some(self.em.beq_placeholder());
-				(heap.rtl_free_heap, 0i16, false)
-			}
-			MsvcrtHeapOp::Calloc => {
-				self.fault();
-				self.em.lwz(R_S2, R_ESP, 4);
-				self.fault();
-				self.em.lwz(R_S3, R_ESP, 8);
-				self.em.mullw(R_S2, R_S2, R_S3);
-				self.em.li32(R_S5, MAX_HEAP_REQ);
-				self.em.cmplw(R_S2, R_S5);
-				let too_big = self.em.bgt_placeholder();
-				self.cold_exits.push(too_big);
-				self.em.cmpwi(R_S2, 0);
-				let nz = self.em.bne_placeholder();
-				self.em.li(R_S2, 1);
-				self.em.patch_here(nz);
-				(heap.rtl_allocate_heap, HEAP_ZERO_MEMORY, true)
+				Some(heap.rtl_free_heap)
 			}
 			MsvcrtHeapOp::Realloc => {
 				self.fault();
-				self.em.lwz(R_S2, R_ESP, 4); // ptr
-				self.fault();
 				self.em.lwz(R_S3, R_ESP, 8); // size
+				self.guard_msvcrt_size(R_S3);
+
+				// realloc(NULL, n) is malloc(n), even when n == 0. Keep
+				// the selected descriptor in R_S4 across the HEAP guards.
 				self.em.cmpwi(R_S2, 0);
-				let null_ptr = self.em.beq_placeholder();
-				self.cold_exits.push(null_ptr);
+				let non_null = self.em.bne_placeholder();
+				self.em.mr(R_S2, R_S3);
+				self.emit_msvcrt_min_size();
+				self.em.li32(R_S4, heap.rtl_allocate_heap);
+				let malloc = self.em.b_placeholder();
+
+				// realloc(p, 0) frees p and returns NULL. Force EAX in the
+				// bridge since a cache flush can bypass the rest of this stub.
+				self.em.patch_here(non_null);
 				self.em.cmpwi(R_S3, 0);
-				let zero_sz = self.em.beq_placeholder();
-				self.cold_exits.push(zero_sz);
-				self.em.li32(R_S5, MAX_HEAP_REQ);
-				self.em.cmplw(R_S3, R_S5);
-				let too_big = self.em.bgt_placeholder();
-				self.cold_exits.push(too_big);
-				(heap.rtl_reallocate_heap, 0i16, true)
+				let resize = self.em.bne_placeholder();
+				self.em.li32(R_S4, heap.rtl_free_heap);
+				self.em.li(R_S7, i16::MIN | 4);
+				skip_newmode = Some(self.em.b_placeholder());
+
+				self.em.patch_here(resize);
+				self.em.li32(R_S4, heap.rtl_reallocate_heap);
+				self.em.patch_here(malloc);
+				None
 			}
 		};
+
+		if !matches!(op, MsvcrtHeapOp::Free) {
+			self.em.li32(R_S6, msvcrt_base.wrapping_add(RVA_NEWMODE));
+			self.fault();
+			self.em.lwz(R_S6, R_S6, 0);
+			self.em.cmpwi(R_S6, 0);
+			let has_newmode = self.em.bne_placeholder();
+			self.cold_exits.push(has_newmode);
+		}
+		if let Some(free) = skip_newmode {
+			self.em.patch_here(free);
+		}
 
 		// Verify __active_heap (+4 from _crtheap) == 1 (__SYSTEM_HEAP).
 		self.em.li32(R_S5, msvcrt_base.wrapping_add(RVA_CRTHEAP));
@@ -1548,26 +1568,24 @@ impl StubBuilder {
 		let not_sys_heap = self.em.bne_placeholder();
 		self.cold_exits.push(not_sys_heap);
 
-		if check_newmode {
-			self.em.li32(R_S6, msvcrt_base.wrapping_add(RVA_NEWMODE));
-			self.fault();
-			self.em.lwz(R_S6, R_S6, 0);
-			self.em.cmpwi(R_S6, 0);
-			let has_newmode = self.em.bne_placeholder();
-			self.cold_exits.push(has_newmode);
-		}
-
-		// Load _crtheap into R_S0 and flags into R_S1, then check XP HEAP guards.
 		self.fault();
 		self.em.lwz(R_S0, R_S5, 0);
+		let flags = if matches!(op, MsvcrtHeapOp::Calloc) {
+			HEAP_ZERO_MEMORY
+		} else {
+			0
+		};
 		self.em.li(R_S1, flags);
 		self.emit_heap_invariants(true);
 
 		self.fault();
 		self.em.lwz(R_S8, R_ESP, 0);
-		self.em.li32(R_S5, desc_va);
+		if let Some(desc) = desc_va {
+			self.em.li32(R_S5, desc);
+		} else {
+			self.em.mr(R_S5, R_S4);
+		}
 		self.em.li32(R_S6, self.entry_eip);
-		self.em.li(R_S7, 4); // cdecl: pop return address only
 		self.em.li32(R_S9, heap.bridge_code);
 		self.em.mtctr(R_S9);
 		self.em.bctrl();

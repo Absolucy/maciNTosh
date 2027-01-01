@@ -3,7 +3,7 @@
 extern crate alloc;
 
 use crate::jit::{
-	DISPATCH_TABLE_LEN, DispatchEntry, EXIT_BUDGET, FaultEntry, WOWPPC_DISPATCH_BITS,
+	DISPATCH_TABLE_BITS, DISPATCH_TABLE_LEN, DispatchEntry, EXIT_BUDGET, FaultEntry,
 	compile::{CHAIN_SLOT_INSNS, CompiledBlockBuf, IC_SLOT_FLAG, IC_SLOT_INSNS},
 	dispatch::{ProbeMode, emit_probe},
 	dispatch_index,
@@ -12,9 +12,20 @@ use crate::jit::{
 use alloc::{boxed::Box, vec::Vec};
 use core::sync::atomic::{AtomicU32, Ordering};
 
-// The generated probe loop relies on finding an empty slot. Keep the table
-// at most half full to keep collision chains short.
-const MAX_BLOCKS: usize = DISPATCH_TABLE_LEN / 2;
+// The generated probe loop needs an empty slot to terminate a miss. Reserve
+// a quarter of the XP table for collisions and keep NT4 at half load.
+const MAX_BLOCKS: usize = if cfg!(feature = "wowppc") {
+	DISPATCH_TABLE_LEN * 3 / 4
+} else {
+	DISPATCH_TABLE_LEN / 2
+};
+// Retain XP's v7 bound on resident translations, including direct links
+// that keep running without an entry in the current dispatch table.
+const MAX_RESIDENT_BLOCKS: usize = if cfg!(feature = "wowppc") {
+	DISPATCH_TABLE_LEN
+} else {
+	MAX_BLOCKS
+};
 
 // Divide large caches into 32 KiB (8-page) super-chunks of 6 hot pages +
 // 2 cold pages. Every hot->cold `bc` stays within signed 16-bit displacement
@@ -105,6 +116,8 @@ impl MrswLock {
 struct BlockRecord {
 	x86_eip: u32,
 	x86_end: u32,
+	#[cfg(feature = "wowppc")]
+	ppc_entry: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -134,6 +147,9 @@ pub struct JitCache {
 	generation: u32,
 	indirect: [Option<usize>; 2],
 	dispatch: Box<[DispatchEntry; DISPATCH_TABLE_LEN]>,
+	dispatch_used: usize,
+	#[cfg(feature = "wowppc")]
+	sorted_blocks: usize,
 	blocks: Vec<BlockRecord>,
 	chain_slots: Vec<ChainSlotRecord>,
 	ic_slots: Vec<IcSlotRecord>,
@@ -165,6 +181,9 @@ impl JitCache {
 			generation: 1,
 			indirect: [None; 2],
 			dispatch,
+			dispatch_used: 0,
+			#[cfg(feature = "wowppc")]
+			sorted_blocks: 0,
 			blocks: Vec::with_capacity(512),
 			chain_slots: Vec::with_capacity(512),
 			ic_slots: Vec::with_capacity(256),
@@ -235,21 +254,80 @@ impl JitCache {
 	}
 
 	#[inline]
-	fn find_slot(&self, x86_eip: u32) -> usize {
+	fn find_slot(&self, x86_eip: u32) -> (usize, usize) {
 		let mut slot = dispatch_index(x86_eip);
+		// Linear probing clusters densely packed XP DLL code. Any odd stride
+		// visits every slot in a power-of-two table. Keep emit_probe in sync.
+		let step = if cfg!(feature = "wowppc") {
+			(x86_eip as usize >> 3) | 1
+		} else {
+			1
+		};
+		let mut probes = 1;
 		loop {
 			let entry = self.dispatch[slot];
 			if entry.ppc_entry == 0 || entry.x86_eip == x86_eip {
-				return slot;
+				return (slot, probes);
 			}
-			slot = (slot + 1) & (DISPATCH_TABLE_LEN - 1);
+			slot = (slot + step) & (DISPATCH_TABLE_LEN - 1);
+			probes += 1;
 		}
 	}
 
 	#[must_use]
 	pub fn lookup(&self, x86_eip: u32) -> Option<u32> {
-		let entry = self.dispatch[self.find_slot(x86_eip)];
-		(entry.ppc_entry != 0).then_some(entry.ppc_entry)
+		self.lookup_for_dispatch(x86_eip).map(|(entry, _)| entry)
+	}
+
+	/// The second result tells the dispatcher to restore a resident block
+	/// to the generated probes under the writer lock.
+	pub(crate) fn lookup_for_dispatch(&self, x86_eip: u32) -> Option<(u32, bool)> {
+		let (slot, _) = self.find_slot(x86_eip);
+		let entry = self.dispatch[slot];
+		if entry.ppc_entry != 0 {
+			return Some((entry.ppc_entry, false));
+		}
+		#[cfg(feature = "wowppc")]
+		if let Ok(i) =
+			self.blocks[..self.sorted_blocks].binary_search_by_key(&x86_eip, |b| b.x86_eip)
+		{
+			return Some((self.blocks[i].ppc_entry, true));
+		}
+		None
+	}
+
+	fn index_block(&mut self, x86_eip: u32, ppc_entry: u32) -> usize {
+		#[cfg(feature = "wowppc")]
+		if self.dispatch_used == MAX_BLOCKS {
+			// Keep the code, patched links, fault maps and per-thread hits.
+			// Sort the invalidation records once, then repopulate the index
+			// only for blocks that still need to go through the dispatcher.
+			self.blocks.sort_unstable_by_key(|b| b.x86_eip);
+			self.sorted_blocks = self.blocks.len();
+			self.dispatch.fill(DispatchEntry::default());
+			self.dispatch_used = 0;
+			#[cfg(feature = "hw-profile")]
+			crate::wowppc::profile::RIDX.inc();
+		}
+		let (slot, probes) = self.find_slot(x86_eip);
+		self.dispatch[slot] = DispatchEntry { x86_eip, ppc_entry };
+		self.dispatch_used += 1;
+		probes
+	}
+
+	#[cfg(all(
+		feature = "wowppc",
+		any(test, all(target_arch = "powerpc", target_os = "windows"))
+	))]
+	pub(crate) fn restore_index(&mut self, generation: u32, x86_eip: u32, ppc_entry: u32) {
+		// Another writer could have flushed the code or handled this miss
+		// while we were switching from the read lock to the write lock.
+		if self.generation == generation && self.dispatch[self.find_slot(x86_eip).0].ppc_entry == 0
+		{
+			self.index_block(x86_eip, ppc_entry);
+			#[cfg(feature = "hw-profile")]
+			crate::wowppc::profile::REST.inc();
+		}
 	}
 
 	/// Only installed targets can populate the per-thread L1 dispatch tables.
@@ -292,6 +370,11 @@ impl JitCache {
 		self.hot_faults.clear();
 		self.cold_faults.clear();
 		self.dispatch.fill(DispatchEntry::default());
+		self.dispatch_used = 0;
+		#[cfg(feature = "wowppc")]
+		{
+			self.sorted_blocks = 0;
+		}
 		self.generation = self.generation.wrapping_add(1);
 		if self.generation == 0 {
 			self.generation = 1;
@@ -373,7 +456,7 @@ impl JitCache {
 			} else {
 				ProbeMode::Indirect
 			};
-			emit_probe(&mut em, WOWPPC_DISPATCH_BITS, mode);
+			emit_probe(&mut em, DISPATCH_TABLE_BITS, mode);
 			if em.len() & 1 != 0 {
 				em.nop();
 			}
@@ -387,20 +470,25 @@ impl JitCache {
 		let mut stub = need_stub
 			.filter(|&is_ret| self.indirect[is_ret as usize].is_none())
 			.map(build_stub);
-		let mut stub_len = stub.as_ref().map_or(0, Vec::len);
+		// Both shared probes start on a 32-byte instruction cache line. Every
+		// chunk has the same alignment, but a new chunk needs fresh padding.
+		let base_word = self.code_base_va as usize / 4;
+		let stub_start = |used: usize| (base_word + used).next_multiple_of(8) - base_word;
+		let hot_end = |used: usize, stub: Option<&[u32]>| {
+			stub.map_or(used, |code| stub_start(used) + code.len()) + hot_len
+		};
+		let end = hot_end(self.hot_in_chunk, stub.as_deref());
 
 		let (reset, advance_chunk) = if split {
 			if hot_len > HOT_WORDS || cold_len > COLD_WORDS {
 				return None;
 			}
 			let num_chunks = self.code_cap_words / CHUNK_WORDS;
-			if self.blocks.len() >= MAX_BLOCKS {
+			if self.blocks.len() >= MAX_RESIDENT_BLOCKS {
 				(true, false)
-			} else if self.hot_in_chunk + stub_len + hot_len <= HOT_WORDS
-				&& self.cold_in_chunk + cold_len <= COLD_WORDS
-			{
+			} else if end <= HOT_WORDS && self.cold_in_chunk + cold_len <= COLD_WORDS {
 				(false, false)
-			} else if self.chunk_idx + 1 < num_chunks && stub_len + hot_len <= HOT_WORDS {
+			} else if self.chunk_idx + 1 < num_chunks && hot_end(0, stub.as_deref()) <= HOT_WORDS {
 				(false, true)
 			} else {
 				(true, false)
@@ -409,8 +497,7 @@ impl JitCache {
 			if hot_len > self.code_cap_words {
 				return None;
 			}
-			let need_reset = self.blocks.len() >= MAX_BLOCKS
-				|| self.hot_in_chunk + stub_len + hot_len > self.code_cap_words;
+			let need_reset = self.blocks.len() >= MAX_RESIDENT_BLOCKS || end > self.code_cap_words;
 			(need_reset, false)
 		};
 
@@ -418,16 +505,14 @@ impl JitCache {
 			if let Some(is_ret) = need_stub
 				&& stub.is_none()
 			{
-				let s = build_stub(is_ret);
-				stub_len = s.len();
-				stub = Some(s);
+				stub = Some(build_stub(is_ret));
 			}
 			let cap = if split {
 				HOT_WORDS
 			} else {
 				self.code_cap_words
 			};
-			if stub_len + hot_len > cap {
+			if hot_end(0, stub.as_deref()) > cap {
 				return None;
 			}
 			#[cfg(feature = "hw-profile")]
@@ -446,8 +531,12 @@ impl JitCache {
 		};
 		let hot_flush_start_word = chunk_base + self.hot_in_chunk;
 		if let (Some(code), Some(is_ret)) = (stub, need_stub) {
+			self.hot_in_chunk = stub_start(self.hot_in_chunk);
 			let stub_word = chunk_base + self.hot_in_chunk;
 			unsafe {
+				for word in hot_flush_start_word..stub_word {
+					self.code_base.add(word).write(0x6000_0000);
+				}
 				core::ptr::copy_nonoverlapping(
 					code.as_ptr(),
 					self.code_base.add(stub_word),
@@ -556,18 +645,17 @@ impl JitCache {
 			}
 		}
 
+		let _probes = self.index_block(buf.entry_eip, ppc_entry);
 		self.blocks.push(BlockRecord {
 			x86_eip: buf.entry_eip,
 			x86_end: buf.end_eip,
-		});
-		let slot = self.find_slot(buf.entry_eip);
-		self.dispatch[slot] = DispatchEntry {
-			x86_eip: buf.entry_eip,
+			#[cfg(feature = "wowppc")]
 			ppc_entry,
-		};
+		});
 
 		#[cfg(feature = "hw-profile")]
 		if let Some(profile) = &mut self.profile {
+			profile.dispatch_insert(self.blocks.len(), _probes);
 			profile.installed_at(
 				buf.entry_eip,
 				hot_start * 4,
@@ -812,8 +900,121 @@ fn relocate_branch_word(
 
 #[cfg(test)]
 mod tests {
-	use super::JitCache;
-	use crate::jit::compile::{ChainSlotDesc, CompiledBlockBuf, LEGACY_SLOT_INSNS};
+	use super::{CHUNK_WORDS, HOT_WORDS, JitCache};
+	use crate::jit::compile::{ChainSlotDesc, CompiledBlockBuf, DispatchFixup, LEGACY_SLOT_INSNS};
+
+	fn test_block(eip: u32, words: usize, ret: Option<bool>) -> CompiledBlockBuf {
+		CompiledBlockBuf {
+			entry_eip: eip,
+			end_eip: eip + 1,
+			code: vec![0x6000_0000; words],
+			cold_offset: words,
+			faults: Vec::new(),
+			chain_slots: Vec::new(),
+			dispatch: ret.map(|is_return| DispatchFixup { word: 0, is_return }),
+			ic_slot: None,
+		}
+	}
+
+	#[test]
+	#[cfg(feature = "wowppc")]
+	fn dense_xp_modules_keep_short_probes_at_three_quarters_load() {
+		const BLOCKS: usize = 49_152;
+		assert_eq!(super::DISPATCH_TABLE_LEN, 65_536);
+		assert_eq!(super::MAX_BLOCKS, BLOCKS);
+		let mut code = vec![0; 17 * CHUNK_WORDS];
+		let mut cache = JitCache::new(code.as_mut_ptr(), 0x7000_0000, code.len());
+		let generation = cache.generation();
+		// Twelve DLLs with the same dense mix of byte-granular block starts.
+		// Their low address bits overlap, as do entire runs of home slots.
+		let address = |i: u32| {
+			let offset = i & 4095;
+			let base = 0x1000_0000 + ((i >> 12) << 24);
+			base + offset * 7 + (offset.wrapping_mul(0x9e37_79b9) >> 30)
+		};
+		let mut probes = Vec::with_capacity(BLOCKS);
+		for i in 0..BLOCKS as u32 {
+			let eip = address(i);
+			let entry = cache
+				.install_block(test_block(eip, 2, None), |_, _| {})
+				.unwrap();
+			assert_eq!(cache.lookup(eip), Some(entry));
+			probes.push(cache.find_slot(eip).1);
+		}
+		assert_eq!(cache.generation(), generation);
+		probes.sort_unstable();
+		assert!(probes.iter().sum::<usize>() < 3 * BLOCKS);
+		assert!(probes[BLOCKS * 99 / 100] <= 16);
+		assert!(cache.lookup(address(BLOCKS as u32)).is_none());
+	}
+
+	#[test]
+	#[cfg(feature = "wowppc")]
+	fn full_index_preserves_code_and_reactivates_old_targets_once() {
+		use super::{MAX_BLOCKS, MAX_RESIDENT_BLOCKS};
+		const BASE: u32 = 0x7000_0000;
+		let mut code = vec![0; 22 * CHUNK_WORDS];
+		let mut cache = JitCache::new(code.as_mut_ptr(), BASE, code.len());
+		let generation = cache.generation();
+		// Use descending keys so the sorted prefix differs from install order.
+		let install = |cache: &mut JitCache, i: usize| {
+			let eip = 0x8000_0000 - i as u32;
+			cache
+				.install_block(test_block(eip, 2, None), |_, _| {})
+				.unwrap()
+		};
+		let first = install(&mut cache, 0);
+		for i in 1..=MAX_BLOCKS {
+			install(&mut cache, i);
+		}
+		assert_eq!(cache.generation(), generation);
+		assert_eq!(cache.dispatch_used, 1);
+		assert_eq!(cache.lookup_for_dispatch(0x8000_0000), Some((first, true)));
+		assert_eq!(install(&mut cache, 0), first);
+		for _ in 0..2 {
+			cache.restore_index(generation, 0x8000_0000, first);
+		}
+		assert_eq!(cache.dispatch_used, 2);
+		assert_eq!(cache.lookup_for_dispatch(0x8000_0000), Some((first, false)));
+		for i in MAX_BLOCKS + 1..MAX_RESIDENT_BLOCKS {
+			install(&mut cache, i);
+		}
+		assert_eq!(cache.generation(), generation);
+		assert_eq!(cache.blocks.len(), MAX_RESIDENT_BLOCKS);
+		assert_eq!(install(&mut cache, MAX_RESIDENT_BLOCKS), BASE);
+		assert_ne!(cache.generation(), generation);
+		cache.restore_index(generation, 0x8000_0000, first);
+		assert_eq!(cache.lookup(0x8000_0000), None);
+		assert_eq!(cache.dispatch_used, 1);
+	}
+
+	#[test]
+	fn shared_probes_align_and_account_for_padding_at_chunk_boundaries() {
+		const BASE: u32 = 0x7000_0000;
+		let mut code = vec![0; CHUNK_WORDS * 2];
+		let mut cache = JitCache::new(code.as_mut_ptr(), BASE, code.len());
+		let install = |cache: &mut JitCache, block| cache.install_block(block, |_, _| {}).unwrap();
+		// Leave just enough room for the stub and block without padding.
+		let words = (install(&mut cache, test_block(1, 2, Some(true))) - BASE) as usize / 4;
+		cache.flush_all();
+		install(&mut cache, test_block(2, HOT_WORDS - words - 2, None));
+		let generation = cache.generation();
+		install(&mut cache, test_block(3, 2, Some(true)));
+		assert_eq!(cache.indirect[1], Some(CHUNK_WORDS));
+		install(&mut cache, test_block(4, 2, Some(false)));
+		let indirect = cache.indirect[0].unwrap();
+		assert_eq!(indirect, (CHUNK_WORDS + words + 2).next_multiple_of(8));
+		assert_eq!(cache.generation(), generation);
+
+		// A small flat buffer may start part way through a line. Reject a
+		// block that cannot fit even after a reset without writing past it.
+		let mut flat = JitCache::new(code.as_mut_ptr(), BASE + 8, words + 2);
+		assert_eq!(
+			flat.install_block(test_block(1, 2, Some(true)), |_, _| {}),
+			None
+		);
+		assert!(flat.code_slice().is_empty());
+	}
 
 	fn patch(displacement: i32) -> [u32; LEGACY_SLOT_INSNS] {
 		const BASE: u32 = 0x7000_0000;

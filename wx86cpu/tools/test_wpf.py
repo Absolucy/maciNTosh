@@ -20,9 +20,12 @@ class ReportTests(unittest.TestCase):
         rows = [
             (b"WPF1", 23, 0x400000, 100), (b"INIT", 0, 0, 8388608),
             (b"MAP ", 1, 0, 0), (b"TIME", 0, 0, 0),
-            *module(b"test.exe"), (b"AOT ", 0x400018, 8, 1), (b"TIME", 500, 0, 0),
+            *module(b"test.exe"), (b"AOT ", 0x400018, 8, 1),
+            (b"SLOT", 15, 5, 20), (b"TIME", 500, 0, 0),
             (b"JIT ", 0x400018, 16, 2), *module(b"next.dll"),
+            (b"SLOT", 8, 3, 5), (b"JINS", 0, 0, 2), (b"TIME", 750, 0, 0),
             (b"AOT ", 0x400018, 0, 3), (b"NAT ", 4096, 0, 5),
+            (b"SLOT", 9, 1, 1), (b"AINS", 0, 0, 1), (b"EXIT", 6, 0, 1),
             (b"RETN", 0, 40, 6), (b"INDR", 0, 48, 4),
             (b"CPU ", 500, 1000, 0), (b"STOP", 1000, 0, 1),
         ]
@@ -45,6 +48,8 @@ class ReportTests(unittest.TestCase):
         self.assertIn("timestamp mismatch", text)
         self.assertIn("1 records dropped", text)
         self.assertIn("user 1,000 ms", text)
+        self.assertIn("peak live blocks 9  probes per install 2.000  longest 3", text)
+        self.assertIn("native_exc 1", text)
 
     def test_pmu_uses_selected_deltas_and_group_local_denominators(self):
         def counters(step):

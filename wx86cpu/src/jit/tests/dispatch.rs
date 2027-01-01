@@ -10,7 +10,7 @@ use crate::{
 		REG_EDX,
 		flags::{CF, DF},
 	},
-	jit::{EXIT_DISPATCH, RETURN_SLOTS},
+	jit::{EXIT_DISPATCH, INDIRECT_SLOTS, RETURN_SLOTS},
 };
 
 #[test]
@@ -105,10 +105,8 @@ fn predicted_returns_validate_real_stack_values_and_flushes() {
 	let ret = offline_block(&mut mem, &[0xc2, 8, 0]);
 	let entry = cache.install_block(ret, |_, _| {}).unwrap();
 	let a = 0x2000;
-	// With XOR folding `(eip ^ (eip >> 9)) & 511`, `a + 512` no longer
-	// aliases `a`, whereas `a + 513` hashes to the exact same slot.
-	let non_alias = a + RETURN_SLOTS as u32;
-	let alias = non_alias + 1;
+	let non_alias = a + 1;
+	let alias = a + RETURN_SLOTS as u32;
 	for address in [a, non_alias, alias] {
 		let mut target = offline_block(&mut mem, &[0xc4, 0xc4, 0xfe, 0, 0, 0, 0, 0]);
 		target.entry_eip = address;
@@ -135,6 +133,7 @@ fn predicted_returns_validate_real_stack_values_and_flushes() {
 	let cold = run(&cache, &mut cpu, &mut mem, entry, a, EXIT_UNSIMULATE);
 	let warm = run(&cache, &mut cpu, &mut mem, entry, a, EXIT_UNSIMULATE);
 	assert!(warm < cold);
+	assert_eq!(cpu.returns[0][0], a);
 	assert_eq!(
 		run(&cache, &mut cpu, &mut mem, entry, non_alias, EXIT_UNSIMULATE),
 		cold
@@ -148,6 +147,7 @@ fn predicted_returns_validate_real_stack_values_and_flushes() {
 		run(&cache, &mut cpu, &mut mem, entry, alias, EXIT_UNSIMULATE),
 		cold
 	);
+	assert_eq!(cpu.returns[0][0], alias);
 	assert_eq!(
 		run(&cache, &mut cpu, &mut mem, entry, alias, EXIT_UNSIMULATE),
 		warm
@@ -169,8 +169,7 @@ fn indirect_jumps_use_l1_cache_and_reset_on_flush() {
 	let jmp = offline_block(&mut mem, &[0xff, 0xe0]);
 	let entry = cache.install_block(jmp, |_, _| {}).unwrap();
 	let a = 0x3000;
-	// `(eip ^ (eip >> 10)) & 511`: `0x3401` hashes to the same slot as `0x3000`.
-	let alias = 0x3401;
+	let alias = a + INDIRECT_SLOTS as u32;
 	for address in [a, alias] {
 		let mut target = offline_block(&mut mem, &[0xc4, 0xc4, 0xfe, 0, 0, 0, 0, 0]);
 		target.entry_eip = address;
@@ -195,10 +194,12 @@ fn indirect_jumps_use_l1_cache_and_reset_on_flush() {
 	let cold = run(&cache, &mut cpu, &mut mem, entry, a, EXIT_UNSIMULATE);
 	let warm = run(&cache, &mut cpu, &mut mem, entry, a, EXIT_UNSIMULATE);
 	assert!(warm < cold);
+	assert_eq!(cpu.indirects[0][0], a);
 	assert_eq!(
 		run(&cache, &mut cpu, &mut mem, entry, alias, EXIT_UNSIMULATE),
 		cold
 	);
+	assert_eq!(cpu.indirects[0][0], alias);
 	assert_eq!(
 		run(&cache, &mut cpu, &mut mem, entry, alias, EXIT_UNSIMULATE),
 		warm
@@ -208,6 +209,38 @@ fn indirect_jumps_use_l1_cache_and_reset_on_flush() {
 	let jmp = offline_block(&mut mem, &[0xff, 0xe0]);
 	let entry = cache.install_block(jmp, |_, _| {}).unwrap();
 	run(&cache, &mut cpu, &mut mem, entry, alias, EXIT_DISPATCH);
+}
+
+#[test]
+fn shared_probes_expire_the_budget_before_a_warm_hit() {
+	use crate::jit::{BLOCK_BUDGET, EXIT_BUDGET, ppc::R_BUDGET};
+	for bytes in [&[0xff, 0xe0][..], &[0xc3][..]] {
+		let mut code = [0; 128];
+		let mut cache = JitCache::new(code.as_mut_ptr(), VM_CODE_VA, code.len());
+		let mut mem = TestMem::new();
+		let mut cpu = CpuState::new(STACK_TOP, TEB_ADDR);
+		let block = offline_block(&mut mem, bytes);
+		let is_return = block.dispatch.unwrap().is_return;
+		let entry = cache.install_block(block, |_, _| {}).unwrap();
+		cache.prepare_returns(&mut cpu);
+		cpu.regs[REG_EAX] = CODE_BASE;
+		for i in 0..BLOCK_BUDGET {
+			mem.write_u32(STACK_TOP + i * 4, CODE_BASE);
+		}
+		let table =
+			unsafe { core::slice::from_raw_parts(cache.dispatch_table_ptr(), DISPATCH_TABLE_LEN) };
+		let mut vm = PpcVm::default();
+		let VmStop::Exit(exit) = vm.run(entry, &mut cpu, &mut mem, cache.code_slice(), table)
+		else {
+			panic!("unexpected fault")
+		};
+		assert_eq!((exit.reason, exit.next_eip), (EXIT_BUDGET, CODE_BASE));
+		assert_eq!(vm.gpr[R_BUDGET as usize], 0);
+		assert_eq!(
+			cpu.regs[REG_ESP],
+			STACK_TOP + u32::from(is_return) * 4 * BLOCK_BUDGET
+		);
+	}
 }
 
 #[test]
