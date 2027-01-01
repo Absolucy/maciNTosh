@@ -47,6 +47,12 @@ Use the XP SP1 x86 CD (`en_windows_xp_sp1.iso`) for `C:\WINDOWS\SysWOW32`. The S
 
 When moving from the SP3 setup, rebuild the PowerXP kernel, user-mode loader, `win32k`, `win32gui` and this DLL together. Rebuild the disk or USB image to pick up the original SP1 window layouts and the x86 Winsock forwarder. To check GUI input, open Run in Explorer, launch `C:\WINDOWS\SysWOW32\notepad.exe` and type in the edit control.
 
+### XP image and data section mappings
+
+Update `wowppc.dll` for x86 programs that use transacted OLE compound files. Retail XP SP1 `ole32.dll` reserves address space while creating a document. Reading the first page before it was committed used to raise an access violation at the shared syscall gate (`0x7FFE0306`). The `NtMapViewOfSection` handler now checks the target process's mapping type and protection before examining any PE fields. Only committed, accessible image views need machine-type translation. Reserved pages and data files keep the kernel's original result.
+
+The PowerXP COM test creates a transacted file with `StgCreateDocfile`, writes a stream, commits the file and reopens it to verify the bytes. This passed on a QEMU 7400 with both the native PowerPC and retail x86 OLE libraries. Existing AOT sidecars need no rebuild for this fix.
+
 ### XP guest heap reuse
 
 Build `wowppc.dll` normally and replace the native copy under `C:\WINDOWS\system32` offline, or rebuild the PowerXP image. The change works with existing AOT sidecars and live JIT code. Keep the original x86 `SysWOW32\ntdll.dll`. For profiling, use the new `build/wowppc.dll` and keep its matching link map.

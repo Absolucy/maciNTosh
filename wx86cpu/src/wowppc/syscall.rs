@@ -762,51 +762,13 @@ pub unsafe fn dispatch_int2e(thread: *mut WowPpcThread) -> SyscallAction {
 		}
 
 		SYS_MAP_VIEW_OF_SECTION => {
-			// Swap machine-type mismatch semantics between PPC (0x01F0) and
-			// i386 (0x014C): i386 images are native for an x86 process, while
-			// PPC images are foreign.
-			let base_out_ptr = unsafe { read_unaligned(args.add(2)) } as *const u32;
-			let view_sz_ptr = unsafe { read_unaligned(args.add(6)) } as *const u32;
-			let st = unsafe { raw_syscall(num, args, words) };
-			if st >= 0 && !base_out_ptr.is_null() {
-				let mapped_base = unsafe { read_unaligned(base_out_ptr) };
-				let view_sz = if !view_sz_ptr.is_null() {
-					unsafe { read_unaligned(view_sz_ptr) }
-				} else {
-					0
-				};
-				if mapped_base >= 0x0001_0000
-					&& view_sz >= 0x1000
-					&& unsafe { read_unaligned(mapped_base as *const u16) } == 0x5A4D
-				{
-					let e_lfanew = unsafe { read_unaligned((mapped_base + 0x3C) as *const u32) };
-					if e_lfanew < 0x1000
-						&& e_lfanew + 64 <= view_sz
-						&& unsafe { read_unaligned((mapped_base + e_lfanew) as *const u32) }
-							== 0x0000_4550
-					{
-						let pe = mapped_base + e_lfanew;
-						let machine = unsafe { read_unaligned((pe + 4) as *const u16) };
-						if st == 0x4000_000E && machine == 0x014C {
-							let pref_base = unsafe { read_unaligned((pe + 24 + 28) as *const u32) };
-							if mapped_base == pref_base {
-								STATUS_SUCCESS
-							} else {
-								0x4000_0003 // STATUS_IMAGE_NOT_AT_BASE
-							}
-						} else if machine == 0x01F0 {
-							0x4000_000E // STATUS_IMAGE_MACHINE_TYPE_MISMATCH
-						} else {
-							st
-						}
-					} else {
-						st
-					}
-				} else {
-					st
-				}
+			let process = unsafe { read_unaligned(args.add(1)) } as *mut c_void;
+			let base_out = unsafe { read_unaligned(args.add(2)) } as *const u32;
+			let status = unsafe { raw_syscall(num, args, words) };
+			if status >= 0 && !base_out.is_null() {
+				super::image::guest_map_status(process, unsafe { read_unaligned(base_out) }, status)
 			} else {
-				st
+				status
 			}
 		}
 

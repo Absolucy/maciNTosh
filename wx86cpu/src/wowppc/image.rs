@@ -7,8 +7,8 @@ extern crate alloc;
 
 use super::{
 	CURRENT_PROCESS, FILE_EXECUTE, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ,
-	FILE_SYNCHRONOUS_IO_NONALERT, IoStatusBlock, MEM_COMMIT, OBJ_CASE_INSENSITIVE,
-	ObjectAttributes, PAGE_GUARD, SEC_IMAGE, SECTION_ALL_ACCESS, SYNCHRONIZE, UnicodeString,
+	FILE_SYNCHRONOUS_IO_NONALERT, IoStatusBlock, MemoryInfo, OBJ_CASE_INSENSITIVE,
+	ObjectAttributes, SEC_IMAGE, SECTION_ALL_ACCESS, SYNCHRONIZE, UnicodeString,
 	nt::{
 		NtClose, NtCreateSection, NtMapViewOfSection, NtOpenFile, NtProtectVirtualMemory,
 		NtQueryVirtualMemory, NtReadVirtualMemory, NtUnmapViewOfSection,
@@ -20,13 +20,23 @@ use crate::aot::{
 	AOT_FLAG_BLOCKS, AOT_FLAG_WOWPPC, AotHeader, blocks::BlockTable, fingerprint_pe_view,
 };
 use alloc::vec::Vec;
-use core::{ffi::c_void, mem::size_of, ops::Range, ptr::null_mut};
-use pelite::pe32::PeView;
+use core::{
+	ffi::c_void,
+	mem::{MaybeUninit, size_of},
+	ops::Range,
+	ptr::null_mut,
+};
+use pelite::{
+	Pod,
+	image::{
+		IMAGE_DOS_HEADER, IMAGE_DOS_SIGNATURE, IMAGE_NT_HEADERS_SIGNATURE, IMAGE_NT_HEADERS32,
+	},
+	pe32::PeView,
+};
 
 const MEMORY_BASIC_INFORMATION: u32 = 0;
 const MEMORY_MAPPED_FILENAME_INFORMATION: u32 = 2;
 const SEC_COMMIT: u32 = 0x0800_0000;
-const PAGE_NOACCESS: u32 = 1;
 const PAGE_READONLY: u32 = 2;
 const PAGE_EXECUTE_READ: u32 = 0x20;
 const PAGE_WRITECOPY: u32 = 8;
@@ -144,10 +154,7 @@ impl MappedImage {
 		let mut addr = base;
 		while addr < end {
 			let info = query(addr)?;
-			if info.allocation_base != base
-				|| info.state != MEM_COMMIT
-				|| info.protect & (PAGE_NOACCESS | PAGE_GUARD) != 0
-			{
+			if info.allocation_base != base || !info.readable() {
 				return None;
 			}
 			addr = info.end()?;
@@ -191,18 +198,6 @@ impl MappedImage {
 	}
 }
 
-#[repr(C)]
-#[derive(Default)]
-struct MemoryInfo {
-	base: u32,
-	allocation_base: u32,
-	allocation_protect: u32,
-	region_size: u32,
-	state: u32,
-	protect: u32,
-	kind: u32,
-}
-
 impl MemoryInfo {
 	fn end(&self) -> Option<u32> {
 		self.base
@@ -230,10 +225,14 @@ impl MemoryInfo {
 }
 
 fn query(addr: u32) -> Option<MemoryInfo> {
+	query_process(CURRENT_PROCESS, addr)
+}
+
+fn query_process(process: *mut c_void, addr: u32) -> Option<MemoryInfo> {
 	let mut info = MemoryInfo::default();
 	let status = unsafe {
 		NtQueryVirtualMemory(
-			CURRENT_PROCESS,
+			process,
 			addr as *const c_void,
 			MEMORY_BASIC_INFORMATION,
 			core::ptr::from_mut(&mut info).cast(),
@@ -242,6 +241,43 @@ fn query(addr: u32) -> Option<MemoryInfo> {
 		)
 	};
 	(status >= 0).then_some(info)
+}
+
+// NtQueryVirtualMemory describes the view at one instant. The guest can
+// unmap it on another thread, and the target may be a different process.
+// Have NT probe and copy the headers instead of dereferencing guest pointers.
+fn read_header<T: Pod>(process: *mut c_void, addr: u32) -> Option<T> {
+	let mut header = MaybeUninit::<T>::uninit();
+	let mut copied = 0;
+	let status = unsafe {
+		NtReadVirtualMemory(
+			process,
+			addr as *const c_void,
+			header.as_mut_ptr().cast(),
+			size_of::<T>(),
+			&mut copied,
+		)
+	};
+	// Every bit pattern is valid for a Pod and the complete header was copied.
+	(status >= 0 && copied == size_of::<T>()).then(|| unsafe { header.assume_init() })
+}
+
+pub(super) fn guest_map_status(process: *mut c_void, base: u32, status: i32) -> i32 {
+	let Some(info) = query_process(process, base) else {
+		return status;
+	};
+	info.guest_status(base, status, || {
+		let dos = read_header::<IMAGE_DOS_HEADER>(process, base)?;
+		let end = dos
+			.e_lfanew
+			.checked_add(size_of::<IMAGE_NT_HEADERS32>() as u32)?;
+		if dos.e_magic != IMAGE_DOS_SIGNATURE || end > info.region_size {
+			return None;
+		}
+		let pe = read_header::<IMAGE_NT_HEADERS32>(process, base.checked_add(dos.e_lfanew)?)?;
+		(pe.Signature == IMAGE_NT_HEADERS_SIGNATURE)
+			.then_some((pe.FileHeader.Machine, pe.OptionalHeader.ImageBase))
+	})
 }
 
 pub(super) fn allocation(addr: u32) -> Option<Range<u32>> {

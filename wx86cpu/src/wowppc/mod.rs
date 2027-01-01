@@ -190,6 +190,56 @@ pub struct IoStatusBlock {
 	pub information: usize,
 }
 
+#[cfg(any(test, all(target_arch = "powerpc", target_os = "windows")))]
+#[repr(C)]
+#[derive(Default)]
+struct MemoryInfo {
+	base: u32,
+	allocation_base: u32,
+	allocation_protect: u32,
+	region_size: u32,
+	state: u32,
+	protect: u32,
+	kind: u32,
+}
+
+#[cfg(any(test, all(target_arch = "powerpc", target_os = "windows")))]
+impl MemoryInfo {
+	fn readable(&self) -> bool {
+		const PAGE_NOACCESS: u32 = 1;
+		self.state == MEM_COMMIT && self.protect & (PAGE_NOACCESS | PAGE_GUARD) == 0
+	}
+
+	/// Translate the kernel's PPC machine check for x86 image mappings.
+	/// Data views may be reserved (OLE storage), guarded or contain a PE
+	/// opened as an ordinary file. Never probe those views for an image.
+	fn guest_status(
+		&self,
+		base: u32,
+		status: i32,
+		headers: impl FnOnce() -> Option<(u16, u32)>,
+	) -> i32 {
+		const IMAGE_MACHINE_TYPE_MISMATCH: i32 = 0x4000_000E;
+		const IMAGE_NOT_AT_BASE: i32 = 0x4000_0003;
+		if self.kind != SEC_IMAGE || self.allocation_base != base || !self.readable() {
+			return status;
+		}
+		match headers() {
+			Some((pelite::image::IMAGE_FILE_MACHINE_I386, preferred))
+				if status == IMAGE_MACHINE_TYPE_MISMATCH =>
+			{
+				if preferred == base {
+					STATUS_SUCCESS
+				} else {
+					IMAGE_NOT_AT_BASE
+				}
+			}
+			Some((0x01F0, _)) => IMAGE_MACHINE_TYPE_MISMATCH,
+			_ => status,
+		}
+	}
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct InitialTeb {
@@ -420,6 +470,37 @@ mod tests {
 		FNID_START, InitialTeb, PENDING_THREAD_MAGIC, PendingThread, UserPfnTable, X86Context,
 	};
 	use core::ptr::null_mut;
+
+	#[test]
+	fn guest_machine_check_only_reads_committed_images() {
+		use super::{MEM_COMMIT, MEM_RESERVE, MemoryInfo, PAGE_GUARD, PAGE_READWRITE, SEC_IMAGE};
+
+		const BASE: u32 = 0x10000;
+		const MISMATCH: i32 = 0x4000_000E;
+		const MAPPED: u32 = 0x40000;
+		let mut view = MemoryInfo {
+			allocation_base: BASE,
+			kind: MAPPED,
+			state: MEM_RESERVE,
+			..MemoryInfo::default()
+		};
+		let forbid_read = || panic!("unexpected header read");
+		assert_eq!(view.guest_status(BASE, 0, forbid_read), 0);
+		view.state = MEM_COMMIT;
+		view.protect = PAGE_READWRITE;
+		assert_eq!(view.guest_status(BASE, 0, forbid_read), 0);
+		view.kind = SEC_IMAGE;
+		view.protect |= PAGE_GUARD;
+		assert_eq!(view.guest_status(BASE, 0, forbid_read), 0);
+		view.protect = PAGE_READWRITE;
+		assert_eq!(view.guest_status(BASE, MISMATCH, || None), MISMATCH);
+		assert_eq!(view.guest_status(BASE, MISMATCH, || Some((0x14c, BASE))), 0);
+		assert_eq!(
+			view.guest_status(BASE, MISMATCH, || Some((0x14c, 0x20000))),
+			0x4000_0003
+		);
+		assert_eq!(view.guest_status(BASE, 0, || Some((0x1f0, BASE))), MISMATCH);
+	}
 
 	#[test]
 	fn guest_heap_only_changes_the_stock_decommit_policy() {
