@@ -307,7 +307,7 @@ static VOID UsbHidOnReport(PVOID Context, const UCHAR *Data, ULONG Length) {
     }
 }
 
-static VOID UsbInitHub(PUSB_DEVICE Dev) {
+static BOOLEAN UsbInitHub(PUSB_DEVICE Dev) {
     USB_HUB_DESCRIPTOR hubDesc;
     ULONG got = 0;
     NTSTATUS status;
@@ -330,7 +330,7 @@ static VOID UsbInitHub(PUSB_DEVICE Dev) {
     if (!NT_SUCCESS(status) || got < sizeof(hubDesc)) {
         DbgPrint("[macusb] OHCI#%u dev %u: GET_DESCRIPTOR(Hub) failed (%08x, got=%u)\n",
             Dev->Controller->Index, Dev->Address, status, got);
-        return;
+        return FALSE;
     }
 
     Dev->IsHub = TRUE;
@@ -350,6 +350,7 @@ static VOID UsbInitHub(PUSB_DEVICE Dev) {
         UsbHubSetPortFeature(Dev, (USHORT)p, USB_HUB_FEAT_PORT_POWER);
     }
     OhciSleepMs(Dev->HubPowerOnDelayMs);
+    return TRUE;
 }
 
 static VOID UsbParseConfigAndBind(PUSB_DEVICE Dev, const UCHAR *CfgBuf, ULONG CfgLen) {
@@ -546,66 +547,43 @@ UCHAR UsbEnumerateDevice(
     PUSB_DEVICE dev;
     NTSTATUS status;
 
-    // Steps 1-3: Address-0 GET_DESCRIPTOR(8), SET_ADDRESS, and full GET_DESCRIPTOR(18).
-    // Retry with progressive settle delays for slow USB 1.1 devices, NEC hubs, and Philips chips.
+    // Each attempt starts with a port reset. Once SET_ADDRESS has been
+    // issued, the device may no longer answer requests to address zero.
     newAddr = UsbAllocAddress(Hc);
     if (newAddr == 0) {
         DbgPrint("[macusb] OHCI#%u no free USB addresses\n", Hc->Index);
         return 0;
     }
 
-    {
-        static const ULONG kBackoffMs[3] = { 20u, 50u, 100u };
-        ULONG attempt;
-        BOOLEAN gotDevDesc = FALSE;
+    status = UsbGetDescriptor(
+        Hc, 0, LowSpeed, 8,
+        USB_DIR_IN | USB_TYPE_STANDARD | USB_RECIP_DEVICE,
+        USB_DESC_DEVICE, 0, 0, devDescPrefix, sizeof(devDescPrefix), &got
+        );
+    if (!NT_SUCCESS(status) || got < sizeof(devDescPrefix) || devDescPrefix[7] == 0) {
+        DbgPrint("[macusb] OHCI#%u hub=%u port=%u: GET_DESCRIPTOR(8) failed (%08x, got=%u)\n",
+            Hc->Index, ParentHubAddr, ParentPort, status, got);
+        return 0;
+    }
+    mps0 = devDescPrefix[7];
 
-        for (attempt = 0; attempt < 3; attempt++) {
-            if (attempt > 0) {
-                OhciSleepMs(kBackoffMs[attempt]);
-            }
+    status = UsbSetAddress(Hc, LowSpeed, mps0, newAddr);
+    if (!NT_SUCCESS(status)) {
+        DbgPrint("[macusb] OHCI#%u hub=%u port=%u: SET_ADDRESS(%u) failed (%08x)\n",
+            Hc->Index, ParentHubAddr, ParentPort, newAddr, status);
+        return 0;
+    }
+    OhciSleepMs(15);
 
-            RtlZeroMemory(devDescPrefix, sizeof(devDescPrefix));
-            got = 0;
-            status = UsbGetDescriptor(
-                Hc, 0, LowSpeed, 8,
-                USB_DIR_IN | USB_TYPE_STANDARD | USB_RECIP_DEVICE,
-                USB_DESC_DEVICE, 0, 0,
-                devDescPrefix, 8, &got
-                );
-            if (!NT_SUCCESS(status) || got < 8 || devDescPrefix[7] == 0) {
-                DbgPrint("[macusb] OHCI#%u hub=%u port=%u: GET_DESCRIPTOR(8) try %u failed (%08x, got=%u)\n",
-                    Hc->Index, ParentHubAddr, ParentPort, attempt + 1, status, got);
-                continue;
-            }
-            mps0 = devDescPrefix[7];
-
-            status = UsbSetAddress(Hc, LowSpeed, mps0, newAddr);
-            if (!NT_SUCCESS(status)) {
-                DbgPrint("[macusb] OHCI#%u hub=%u port=%u: SET_ADDRESS(%u) try %u failed (%08x)\n",
-                    Hc->Index, ParentHubAddr, ParentPort, newAddr, attempt + 1, status);
-                continue;
-            }
-            OhciSleepMs(15);
-
-            RtlZeroMemory(&devDesc, sizeof(devDesc));
-            got = 0;
-            status = UsbGetDescriptor(
-                Hc, newAddr, LowSpeed, mps0,
-                USB_DIR_IN | USB_TYPE_STANDARD | USB_RECIP_DEVICE,
-                USB_DESC_DEVICE, 0, 0,
-                &devDesc, sizeof(devDesc), &got
-                );
-            if (NT_SUCCESS(status) && got >= sizeof(devDesc)) {
-                gotDevDesc = TRUE;
-                break;
-            }
-            DbgPrint("[macusb] OHCI#%u dev %u: GET_DESCRIPTOR(18) try %u failed (%08x, got=%u)\n",
-                Hc->Index, newAddr, attempt + 1, status, got);
-        }
-
-        if (!gotDevDesc) {
-            return 0;
-        }
+    status = UsbGetDescriptor(
+        Hc, newAddr, LowSpeed, mps0,
+        USB_DIR_IN | USB_TYPE_STANDARD | USB_RECIP_DEVICE,
+        USB_DESC_DEVICE, 0, 0, &devDesc, sizeof(devDesc), &got
+        );
+    if (!NT_SUCCESS(status) || got < sizeof(devDesc) || devDesc.bNumConfigurations == 0) {
+        DbgPrint("[macusb] OHCI#%u dev %u: invalid device descriptor (%08x, got=%u)\n",
+            Hc->Index, newAddr, status, got);
+        return 0;
     }
 
     dev = (PUSB_DEVICE)ExAllocatePoolWithTag(NonPagedPool, sizeof(USB_DEVICE), 'BSUM');
@@ -625,7 +603,6 @@ UCHAR UsbEnumerateDevice(
     dev->DeviceClass = devDesc.bDeviceClass;
     dev->DeviceSubClass = devDesc.bDeviceSubClass;
     dev->DeviceProtocol = devDesc.bDeviceProtocol;
-    Hc->Devices[newAddr] = dev;
 
     // Step 4: Query supported language ID and Manufacturer / Product strings.
     {
@@ -651,10 +628,6 @@ UCHAR UsbEnumerateDevice(
         dev->Product
         );
 
-    if (devDesc.bNumConfigurations == 0) {
-        return newAddr;
-    }
-
     // Step 5: Read Configuration Descriptor header, then full total length.
     RtlZeroMemory(&cfgHdr, sizeof(cfgHdr));
     status = UsbGetDescriptor(
@@ -663,16 +636,17 @@ UCHAR UsbEnumerateDevice(
         USB_DESC_CONFIGURATION, 0, 0,
         &cfgHdr, sizeof(cfgHdr), &got
         );
-    if (!NT_SUCCESS(status) || got < sizeof(cfgHdr)) {
+    if (!NT_SUCCESS(status) || got < sizeof(cfgHdr) ||
+        cfgHdr.bDescriptorType != USB_DESC_CONFIGURATION || cfgHdr.bConfigurationValue == 0) {
         DbgPrint("[macusb] OHCI#%u dev %u: GET_DESCRIPTOR(Config hdr) failed (%08x, got=%u)\n",
             Hc->Index, newAddr, status, got);
-        return newAddr;
+        goto failed;
     }
 
     {
         USHORT totalLen = UsbReadLe16((const UCHAR *)&cfgHdr.wTotalLength);
         if (totalLen < sizeof(cfgHdr)) {
-            totalLen = sizeof(cfgHdr);
+            goto failed;
         }
         if (totalLen > sizeof(cfgBuf)) {
             totalLen = sizeof(cfgBuf);
@@ -685,10 +659,10 @@ UCHAR UsbEnumerateDevice(
             USB_DESC_CONFIGURATION, 0, 0,
             cfgBuf, totalLen, &got
             );
-        if (!NT_SUCCESS(status) || got < sizeof(cfgHdr)) {
-            DbgPrint("[macusb] OHCI#%u dev %u: GET_DESCRIPTOR(Config %u B) failed (%08x)\n",
-                Hc->Index, newAddr, totalLen, status);
-            return newAddr;
+        if (!NT_SUCCESS(status) || got < totalLen) {
+            DbgPrint("[macusb] OHCI#%u dev %u: GET_DESCRIPTOR(Config %u B) failed (%08x, got=%u)\n",
+                Hc->Index, newAddr, totalLen, status, got);
+            goto failed;
         }
 
         // Step 6: Activate configuration.
@@ -696,19 +670,22 @@ UCHAR UsbEnumerateDevice(
         if (!NT_SUCCESS(status)) {
             DbgPrint("[macusb] OHCI#%u dev %u: SET_CONFIGURATION(%u) failed (%08x)\n",
                 Hc->Index, newAddr, cfgHdr.bConfigurationValue, status);
-            return newAddr;
+            goto failed;
         }
 
-        // Step 7: Walk interfaces/endpoints and bind HID boot devices.
+        if (dev->DeviceClass == USB_CLASS_HUB && !UsbInitHub(dev)) {
+            goto failed;
+        }
+
+        // Publish only configured devices. Interface binding can start I/O.
+        Hc->Devices[newAddr] = dev;
         UsbParseConfigAndBind(dev, cfgBuf, got);
     }
-
-    // Step 8: If this device is an external USB hub, initialize its downstream ports.
-    if (dev->DeviceClass == USB_CLASS_HUB) {
-        UsbInitHub(dev);
-    }
-
     return newAddr;
+
+failed:
+    ExFreePool(dev);
+    return 0;
 }
 
 VOID UsbDetachDevice(POHCI_CONTROLLER Hc, UCHAR DevAddr) {
@@ -726,9 +703,9 @@ VOID UsbDetachDevice(POHCI_CONTROLLER Hc, UCHAR DevAddr) {
     // Recursively detach any downstream devices if this was a hub.
     if (dev->IsHub) {
         for (i = 0; i < dev->HubNumPorts; i++) {
-            if (dev->HubPortDevAddr[i] != 0) {
-                UsbDetachDevice(Hc, dev->HubPortDevAddr[i]);
-                dev->HubPortDevAddr[i] = 0;
+            if (dev->HubPorts[i].Address != 0) {
+                UsbDetachDevice(Hc, dev->HubPorts[i].Address);
+                dev->HubPorts[i].Address = 0;
             }
         }
     }
@@ -805,70 +782,94 @@ VOID UsbSetAllKeyboardLeds(POHCI_CONTROLLER Hc, UCHAR LedMask) {
     }
 }
 
+// A connected port with no address needs a fresh reset even if the device
+// never disconnects. Bound retries so a broken device cannot monopolize the
+// input poll thread. A real disconnect/reconnect starts a new retry budget.
+BOOLEAN UsbPortNeedsReset(
+    POHCI_CONTROLLER Hc,
+    PUSB_PORT Port,
+    BOOLEAN Connected,
+    BOOLEAN Enabled,
+    BOOLEAN Changed
+    )
+{
+    if (Changed || !Connected) {
+        Port->Attempts = 0;
+    }
+    if (Port->Address != 0) {
+        if (!Changed && Connected && Enabled) {
+            Port->Attempts = 0;
+            return FALSE;
+        }
+        UsbDetachDevice(Hc, Port->Address);
+        Port->Address = 0;
+    }
+    if (!Connected || Port->Attempts >= 4u) {
+        return FALSE;
+    }
+    Port->Attempts++;
+    return TRUE;
+}
+
+static BOOLEAN UsbResetHubPort(PUSB_DEVICE Hub, USHORT Port, PUSHORT Status) {
+    ULONG wait;
+    if (!NT_SUCCESS(UsbHubSetPortFeature(Hub, Port, USB_HUB_FEAT_PORT_RESET))) {
+        return FALSE;
+    }
+
+    for (wait = 0; wait < 100; wait++) {
+        OhciSleepMs(5);
+        if (!NT_SUCCESS(UsbHubGetPortStatus(Hub, Port, Status, NULL)) ||
+            (*Status & USB_HUB_PS_CONNECTION) == 0) {
+            return FALSE;
+        }
+        if ((*Status & USB_HUB_PS_RESET) == 0) {
+            UsbHubClearPortFeature(Hub, Port, USB_HUB_FEAT_C_PORT_RESET);
+            OhciSleepMs(100);
+            return (BOOLEAN)(NT_SUCCESS(UsbHubGetPortStatus(Hub, Port, Status, NULL)) &&
+                (*Status & (USB_HUB_PS_CONNECTION | USB_HUB_PS_ENABLE | USB_HUB_PS_RESET)) ==
+                (USB_HUB_PS_CONNECTION | USB_HUB_PS_ENABLE));
+        }
+    }
+    return FALSE;
+}
+
 VOID UsbPollHubs(POHCI_CONTROLLER Hc) {
     ULONG devIdx;
 
     for (devIdx = 1; devIdx < OHCI_MAX_USB_DEVICES; devIdx++) {
         PUSB_DEVICE hub = Hc->Devices[devIdx];
-        ULONG p;
+        USHORT port;
         if (hub == NULL || !hub->IsHub) {
             continue;
         }
 
-        for (p = 0; p < hub->HubNumPorts; p++) {
-            USHORT portStatus = 0, portChange = 0;
-            BOOLEAN connected;
-            ULONG waitMs;
+        for (port = 1; port <= hub->HubNumPorts; port++) {
+            PUSB_PORT state = &hub->HubPorts[port - 1];
+            USHORT ps, change;
+            BOOLEAN changed;
 
-            if (!NT_SUCCESS(UsbHubGetPortStatus(hub, (USHORT)(p + 1), &portStatus, &portChange))) {
+            if (!NT_SUCCESS(UsbHubGetPortStatus(hub, port, &ps, &change))) {
                 continue;
             }
 
-            connected = (BOOLEAN)((portStatus & USB_HUB_PS_CONNECTION) != 0);
-            if ((portChange & USB_HUB_PS_CONNECTION) == 0 && connected == hub->HubPortConnected[p]) {
+            changed = (BOOLEAN)((change & USB_HUB_PS_CONNECTION) != 0);
+            if (changed) {
+                UsbHubClearPortFeature(hub, port, USB_HUB_FEAT_C_PORT_CONN);
+            }
+            if (!UsbPortNeedsReset(Hc, state,
+                    (BOOLEAN)((ps & USB_HUB_PS_CONNECTION) != 0),
+                    (BOOLEAN)((ps & USB_HUB_PS_ENABLE) != 0), changed)) {
                 continue;
             }
-
-            if ((portChange & USB_HUB_PS_CONNECTION) != 0) {
-                UsbHubClearPortFeature(hub, (USHORT)(p + 1), USB_HUB_FEAT_C_PORT_CONN);
+            if (UsbResetHubPort(hub, port, &ps)) {
+                state->Address = UsbEnumerateDevice(Hc, hub->Address, (UCHAR)port,
+                    (BOOLEAN)((ps & USB_HUB_PS_LOW_SPEED) != 0));
             }
-
-            if (hub->HubPortDevAddr[p] != 0) {
-                DbgPrint("[macusb] OHCI#%u hub %u port %u detached (dev %u)\n",
-                    Hc->Index, hub->Address, p + 1, hub->HubPortDevAddr[p]);
-                UsbDetachDevice(Hc, hub->HubPortDevAddr[p]);
-                hub->HubPortDevAddr[p] = 0;
-            }
-
-            hub->HubPortConnected[p] = connected;
-            if (!connected) {
-                continue;
-            }
-
-            DbgPrint("[macusb] OHCI#%u hub %u port %u connected (st=%04x), resetting...\n",
-                Hc->Index, hub->Address, p + 1, portStatus);
-
-            if (!NT_SUCCESS(UsbHubSetPortFeature(hub, (USHORT)(p + 1), USB_HUB_FEAT_PORT_RESET))) {
-                continue;
-            }
-
-            for (waitMs = 0; waitMs < 100; waitMs++) {
-                OhciSleepMs(5);
-                if (!NT_SUCCESS(UsbHubGetPortStatus(hub, (USHORT)(p + 1), &portStatus, &portChange))) {
-                    break;
-                }
-                if ((portStatus & USB_HUB_PS_RESET) == 0) {
-                    break;
-                }
-            }
-            UsbHubClearPortFeature(hub, (USHORT)(p + 1), USB_HUB_FEAT_C_PORT_RESET);
-            OhciSleepMs(20);
-
-            if (NT_SUCCESS(UsbHubGetPortStatus(hub, (USHORT)(p + 1), &portStatus, &portChange)) &&
-                (portStatus & (USB_HUB_PS_CONNECTION | USB_HUB_PS_ENABLE)) ==
-                (USB_HUB_PS_CONNECTION | USB_HUB_PS_ENABLE)) {
-                BOOLEAN lowSpeed = (BOOLEAN)((portStatus & USB_HUB_PS_LOW_SPEED) != 0);
-                hub->HubPortDevAddr[p] = UsbEnumerateDevice(Hc, hub->Address, (UCHAR)(p + 1), lowSpeed);
+            if (state->Address == 0) {
+                UsbHubClearPortFeature(hub, port, USB_HUB_FEAT_PORT_ENABLE);
+                DbgPrint("[macusb] OHCI#%u hub %u port %u enumeration failed (attempt %u)\n",
+                    Hc->Index, hub->Address, port, state->Attempts);
             }
         }
     }

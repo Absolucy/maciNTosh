@@ -49,6 +49,7 @@
 #define USB_FEAT_ENDPOINT_HALT      0x00u
 
 // Hub class port features & status bits.
+#define USB_HUB_FEAT_PORT_ENABLE    0x01u
 #define USB_HUB_FEAT_PORT_RESET     0x04u
 #define USB_HUB_FEAT_PORT_POWER     0x08u
 #define USB_HUB_FEAT_C_PORT_CONN    0x10u
@@ -162,8 +163,7 @@ typedef struct _USB_DEVICE {
     BOOLEAN IsHub;
     ULONG HubNumPorts;
     ULONG HubPowerOnDelayMs;
-    BOOLEAN HubPortConnected[USB_MAX_HUB_PORTS];
-    UCHAR HubPortDevAddr[USB_MAX_HUB_PORTS];
+    USB_PORT HubPorts[USB_MAX_HUB_PORTS];
 
     // Active HID boot interfaces on this device.
     ULONG NumHidInterfaces;
@@ -171,6 +171,14 @@ typedef struct _USB_DEVICE {
 } USB_DEVICE, *PUSB_DEVICE;
 
 // Enumeration & hub polling entry points.
+BOOLEAN UsbPortNeedsReset(
+    POHCI_CONTROLLER Hc,
+    PUSB_PORT Port,
+    BOOLEAN Connected,
+    BOOLEAN Enabled,
+    BOOLEAN Changed
+    );
+
 UCHAR UsbEnumerateDevice(
     POHCI_CONTROLLER Hc,
     UCHAR ParentHubAddr,

@@ -1317,113 +1317,80 @@ VOID OhciDrainDoneQueue(POHCI_CONTROLLER Hc) {
 }
 
 static BOOLEAN OhciResetRootPort(POHCI_CONTROLLER Hc, ULONG PortIdx) {
-    ULONG ps;
-    ULONG waitMs;
+    ULONG reg = OHCI_REG_RH_PORT_STATUS(PortIdx);
+    ULONG ps, pulse, wait;
+    USHORT start = (USHORT)OhciRead32(Hc->MmioBase, OHCI_REG_FM_NUMBER);
 
-    ps = OhciRead32(Hc->MmioBase, OHCI_REG_RH_PORT_STATUS(PortIdx));
-    if ((ps & OHCI_RHPS_CCS) == 0) {
-        return FALSE;
-    }
-
-    // Clear any stale CSC/PRSC before reset.
-    OhciWrite32(Hc->MmioBase, OHCI_REG_RH_PORT_STATUS(PortIdx),
-        OHCI_RHPS_CSC | OHCI_RHPS_PRSC);
-
-    // Assert port reset.
-    OhciWrite32(Hc->MmioBase, OHCI_REG_RH_PORT_STATUS(PortIdx), OHCI_RHPS_PRS);
-
-    // Wait for PortResetStatus to clear (instant on QEMU, ~10-50 ms on real hardware).
-    for (waitMs = 0; waitMs < 100; waitMs++) {
-        ps = OhciRead32(Hc->MmioBase, OHCI_REG_RH_PORT_STATUS(PortIdx));
-        if ((ps & OHCI_RHPS_PRS) == 0) {
-            break;
-        }
-        OhciSleepMs(5);
-    }
-
-    // Clear reset status change (and any connect change raised during reset).
-    OhciWrite32(Hc->MmioBase, OHCI_REG_RH_PORT_STATUS(PortIdx), OHCI_RHPS_PRSC);
-    OhciSleepMs(20);
-
-    ps = OhciRead32(Hc->MmioBase, OHCI_REG_RH_PORT_STATUS(PortIdx));
-    if ((ps & OHCI_RHPS_PES) == 0) {
-        // Some controllers need an explicit SetPortEnable if not auto-enabled.
-        OhciWrite32(Hc->MmioBase, OHCI_REG_RH_PORT_STATUS(PortIdx), OHCI_RHPS_PES);
-        OhciSleepMs(10);
-        ps = OhciRead32(Hc->MmioBase, OHCI_REG_RH_PORT_STATUS(PortIdx));
-    }
-
-    return (BOOLEAN)((ps & (OHCI_RHPS_CCS | OHCI_RHPS_PES)) == (OHCI_RHPS_CCS | OHCI_RHPS_PES));
-}
-
-VOID OhciScanRootHub(POHCI_CONTROLLER Hc, BOOLEAN ForceScan) {
-    ULONG intrStatus;
-    ULONG port;
-
-    intrStatus = OhciRead32(Hc->MmioBase, OHCI_REG_INTR_STATUS);
-    if ((intrStatus & OHCI_INTR_RHSC) != 0) {
-        OhciWrite32(Hc->MmioBase, OHCI_REG_INTR_STATUS, OHCI_INTR_RHSC);
-        ForceScan = TRUE;
-    }
-
-    if (!ForceScan) {
-        // Still check quickly if any port has CSC set or disagrees with tracked state.
-        BOOLEAN anyChange = FALSE;
-        for (port = 0; port < Hc->NumPorts; port++) {
-            ULONG ps = OhciRead32(Hc->MmioBase, OHCI_REG_RH_PORT_STATUS(port));
-            BOOLEAN connected = (BOOLEAN)((ps & OHCI_RHPS_CCS) != 0);
-            if ((ps & OHCI_RHPS_CSC) != 0 || connected != Hc->PortConnected[port]) {
-                anyChange = TRUE;
+    // As in ARC, give a device left active by firmware 50 ms of root port
+    // reset signaling. OHCI normally generates 10 ms per pulse. Poll briefly
+    // between pulses to avoid a scheduler tick's gap, and bound both loops
+    // in case the frame counter stops or an emulator resets instantly.
+    for (pulse = 0; pulse < 5; pulse++) {
+        OhciWrite32(Hc->MmioBase, reg, OHCI_RHPS_PRSC);
+        OhciWrite32(Hc->MmioBase, reg, OHCI_RHPS_PRS);
+        for (wait = 0; wait < 200; wait++) {
+            ps = OhciRead32(Hc->MmioBase, reg);
+            if ((ps & OHCI_RHPS_CCS) == 0) {
+                return FALSE;
+            }
+            if ((ps & OHCI_RHPS_PRS) == 0) {
                 break;
             }
+            KeStallExecutionProcessor(500);
         }
-        if (!anyChange) {
-            return;
+        if (wait == 200) {
+            return FALSE;
+        }
+        if ((USHORT)(OhciRead32(Hc->MmioBase, OHCI_REG_FM_NUMBER) - start) >= 50u) {
+            break;
         }
     }
 
+    OhciWrite32(Hc->MmioBase, reg, OHCI_RHPS_PRSC);
+    OhciSleepMs(100);
+
+    ps = OhciRead32(Hc->MmioBase, reg);
+    if ((ps & (OHCI_RHPS_CCS | OHCI_RHPS_PES)) == OHCI_RHPS_CCS) {
+        // Some controllers need an explicit SetPortEnable if not auto-enabled.
+        OhciWrite32(Hc->MmioBase, reg, OHCI_RHPS_PES);
+        OhciSleepMs(10);
+        ps = OhciRead32(Hc->MmioBase, reg);
+    }
+
+    return (BOOLEAN)((ps & (OHCI_RHPS_CCS | OHCI_RHPS_PES | OHCI_RHPS_PRS)) ==
+                     (OHCI_RHPS_CCS | OHCI_RHPS_PES));
+}
+
+VOID OhciScanRootHub(POHCI_CONTROLLER Hc) {
+    ULONG port;
+
+    OhciWrite32(Hc->MmioBase, OHCI_REG_INTR_STATUS, OHCI_INTR_RHSC);
     for (port = 0; port < Hc->NumPorts; port++) {
-        ULONG ps = OhciRead32(Hc->MmioBase, OHCI_REG_RH_PORT_STATUS(port));
+        PUSB_PORT state = &Hc->Ports[port];
+        ULONG reg = OHCI_REG_RH_PORT_STATUS(port);
+        ULONG ps = OhciRead32(Hc->MmioBase, reg);
         BOOLEAN connected = (BOOLEAN)((ps & OHCI_RHPS_CCS) != 0);
+        BOOLEAN enabled = (BOOLEAN)((ps & OHCI_RHPS_PES) != 0);
         BOOLEAN csc = (BOOLEAN)((ps & OHCI_RHPS_CSC) != 0);
 
-        if (!csc && connected == Hc->PortConnected[port]) {
-            continue;
-        }
-
-        // Clear CSC.
         if (csc) {
-            OhciWrite32(Hc->MmioBase, OHCI_REG_RH_PORT_STATUS(port), OHCI_RHPS_CSC);
+            OhciWrite32(Hc->MmioBase, reg, OHCI_RHPS_CSC);
         }
-
-        // Detach old device if one was tracked on this port.
-        if (Hc->PortDevAddr[port] != 0) {
-            DbgPrint("[macusb] OHCI#%u root port %u detached (dev %u)\n",
-                Hc->Index, port + 1, Hc->PortDevAddr[port]);
-            UsbDetachDevice(Hc, Hc->PortDevAddr[port]);
-            Hc->PortDevAddr[port] = 0;
-        }
-
-        Hc->PortConnected[port] = connected;
-        if (!connected) {
+        if (!UsbPortNeedsReset(Hc, state, connected, enabled, csc)) {
             continue;
         }
 
-        DbgPrint("[macusb] OHCI#%u root port %u connected (status=%08x), resetting...\n",
-            Hc->Index, port + 1, ps);
-
-        if (!OhciResetRootPort(Hc, port)) {
-            ps = OhciRead32(Hc->MmioBase, OHCI_REG_RH_PORT_STATUS(port));
-            DbgPrint("[macusb] OHCI#%u root port %u reset/enable failed (status=%08x)\n",
-                Hc->Index, port + 1, ps);
-            continue;
+        if (OhciResetRootPort(Hc, port)) {
+            ps = OhciRead32(Hc->MmioBase, reg);
+            state->Address = UsbEnumerateDevice(Hc, 0, (UCHAR)(port + 1),
+                (BOOLEAN)((ps & OHCI_RHPS_LSDA) != 0));
         }
-
-        ps = OhciRead32(Hc->MmioBase, OHCI_REG_RH_PORT_STATUS(port));
-        {
-            BOOLEAN lowSpeed = (BOOLEAN)((ps & OHCI_RHPS_LSDA) != 0);
-            UCHAR addr = UsbEnumerateDevice(Hc, 0, (UCHAR)(port + 1), lowSpeed);
-            Hc->PortDevAddr[port] = addr;
+        if (state->Address == 0) {
+            // ClearPortEnable: don't let a failed device answer at address
+            // zero or at a recycled address while we enumerate another port.
+            OhciWrite32(Hc->MmioBase, reg, OHCI_RHPS_CCS);
+            DbgPrint("[macusb] OHCI#%u root port %u enumeration failed (attempt %u)\n",
+                Hc->Index, port + 1, state->Attempts);
         }
     }
 }

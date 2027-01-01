@@ -140,7 +140,7 @@ static VOID MacUsbPollThread(PVOID Context) {
 
             if ((tick % 100u) == 0) {
                 OhciCheckHealth(hc);
-                OhciScanRootHub(hc, FALSE);
+                OhciScanRootHub(hc);
             }
             if ((tick % 200u) == 100u) {
                 UsbPollHubs(hc);
@@ -233,7 +233,9 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
             continue;
         }
 
-        OhciScanRootHub(&g_Controllers[i], TRUE);
+        // Give failed ports a second reset before NT looks for its boot disk.
+        OhciScanRootHub(&g_Controllers[i]);
+        OhciScanRootHub(&g_Controllers[i]);
         UsbPollHubs(&g_Controllers[i]);
         UsbPollHubs(&g_Controllers[i]);
     }

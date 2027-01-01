@@ -105,7 +105,7 @@ Gossamer firmware and loaders are retained from upstream. The newer Mac99 driver
 
 - **`halunin.dll` (`halunin/`):** Mac99/Uni-North HAL with boot framebuffer, MPIC interrupt controller, all three Uni-North PCI buses (AGP in PCI mode), PMU/ADB, serial kernel debugging, disk-backed ARC environment variables, and bugcheck diagnostics.
 - **`atapimio.sys` (`crates/atapimio/`):** Open-source Rust Mac-IO IDE / ATA-6 SCSI miniport driver with DBDMA and LBA48 support.
-- **`macusb.sys` (`macusbdrv/`):** OHCI USB stack supporting multiple controllers, USB hubs, HID keyboards and mice, hot-plug and media-swap USB mass storage, USB topology reporting for `macpanel`, and the text-mode setup ramdisk.
+- **`macusb.sys` (`macusbdrv/`):** OHCI USB stack supporting multiple controllers, USB hubs, HID keyboards and mice, hot-plug and media-swap USB mass storage, USB topology reporting for `macpanel`, and the text-mode setup ramdisk. If a device fails to enumerate, the driver resets its port and makes up to four attempts on both root and external hubs. This lets a keyboard and mouse receiver recover from a transient boot failure without a replug.
 - **`r128mp.sys` and `r128disp.dll` (`r128drv/`, `r128disp/`):** ATI Rage 128, Rage 128 Pro, and Rage 128 Mobility M3/M4 miniport and display driver with 2D hardware acceleration, hardware cursor, mode switching, and DAC gamma ramp control.
 - **`macsnd.sys` and `macsnd.dll` (`macsnddrv/`):** Apple KeyLargo/Heathrow DAVBus audio driver for AWACS/Screamer codecs, exposing WinMM wave playback, master/wave mixer controls, and speaker/headphone jack routing.
 - **`gmacdrv.sys` (`gmacdrv/`):** Apple GMAC (SunGEM) Ethernet NDIS 4 miniport driver.

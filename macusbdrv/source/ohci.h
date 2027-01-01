@@ -203,6 +203,11 @@ typedef struct _OHCI_INTR_SLOT {
 
 struct _USB_DEVICE;
 
+typedef struct _USB_PORT {
+    UCHAR Address; // Zero until configuration succeeds.
+    UCHAR Attempts;
+} USB_PORT, *PUSB_PORT;
+
 typedef struct _OHCI_CONTROLLER {
     ULONG Index;
     ULONG PciBus;
@@ -225,8 +230,7 @@ typedef struct _OHCI_CONTROLLER {
 
     ULONG NumPorts;
     ULONG PowerOnDelayMs;
-    BOOLEAN PortConnected[OHCI_MAX_ROOT_PORTS];
-    UCHAR PortDevAddr[OHCI_MAX_ROOT_PORTS];
+    USB_PORT Ports[OHCI_MAX_ROOT_PORTS];
 
     struct _USB_DEVICE *Devices[OHCI_MAX_USB_DEVICES];
     OHCI_INTR_SLOT IntrSlots[OHCI_MAX_INTR_SLOTS];
@@ -299,4 +303,4 @@ VOID OhciCloseIntrEndpoint(POHCI_CONTROLLER Hc, LONG SlotIndex);
 VOID OhciClearIntrHalt(POHCI_CONTROLLER Hc, LONG SlotIndex, BOOLEAN ResetToggle);
 VOID OhciDrainDoneQueue(POHCI_CONTROLLER Hc);
 VOID OhciCheckHealth(POHCI_CONTROLLER Hc);
-VOID OhciScanRootHub(POHCI_CONTROLLER Hc, BOOLEAN ForceScan);
+VOID OhciScanRootHub(POHCI_CONTROLLER Hc);
